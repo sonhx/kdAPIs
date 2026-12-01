@@ -1,0 +1,892 @@
+package com.kpi;
+
+import jakarta.annotation.PostConstruct;
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.usermodel.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.sql.Types;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * KpiD802Controller - Combined REST endpoints for KPI D8.02 & KPI D8.03 (P. Giáo vụ)
+ * - D8.02: "Tỷ lệ GV sử dụng LMS thường xuyên" = GV truy cập > 1 lần/tuần / tổng GV × 100%
+ * - D8.03: "Tỷ lệ SV truy cập LMS trung bình mỗi tuần" = SV truy cập > 1 lần/tuần / tổng SV × 100%
+ * Excel workbook has 2 data tabs ("D8.02 - Giang vien", "D8.03 - Sinh vien") + "Huong dan" tab.
+ * Chu kỳ: Học kỳ (Semester, cycle_id = 6, e.g. TERM_2025-2026_HK1)
+ */
+@RestController
+@RequestMapping({"/api/kpi/d802", "/kpi/d802", "/api/kpi/d803", "/kpi/d803"})
+public class KpiD802Controller {
+
+    private static final Logger log = LoggerFactory.getLogger(KpiD802Controller.class);
+    private static final String TEMPLATE_FILENAME = "mau_d802_d803_truy_cap_lms.xlsx";
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired(required = false)
+    private kpiExtend kpiExtendService;
+
+    @PostConstruct
+    public void initTable() {
+        // Table dbo.kpi_d802_d803_lms_usage is managed via migration V54.
+    }
+
+    private String normalizeSchoolYear(String raw) {
+        if (raw == null) return null;
+        Matcher m = Pattern.compile("(\\d{4})\\s*[-_–]\\s*(\\d{4})").matcher(raw.trim());
+        return m.find() ? (m.group(1) + "-" + m.group(2)) : null;
+    }
+
+    private String normalizeSemester(String raw) {
+        if (raw == null) return null;
+        String clean = raw.trim().toUpperCase();
+        if (clean.isEmpty()) return null;
+        if (clean.matches("^(HK)?1$") || clean.contains("SEMESTER_1") || clean.contains("HỌC KỲ 1") || clean.contains("HOC KY 1")) {
+            return "HK1";
+        }
+        if (clean.matches("^(HK)?2$") || clean.contains("SEMESTER_2") || clean.contains("HỌC KỲ 2") || clean.contains("HOC KY 2")) {
+            return "HK2";
+        }
+        if (clean.matches("^(HK)?3$") || clean.contains("SEMESTER_3") || clean.contains("HỌC KỲ 3") || clean.contains("HOC KY 3")
+                || clean.contains("HÈ") || clean.contains("HE") || clean.contains("SUMMER")) {
+            return "HK3";
+        }
+        Matcher m = Pattern.compile("HK\\s*([123])").matcher(clean);
+        return m.find() ? ("HK" + m.group(1)) : null;
+    }
+
+    private String normalizePeriod(String period, String fallbackPeriodCode) {
+        if (period != null && !period.trim().isEmpty()) {
+            String clean = period.trim().toUpperCase();
+            String sy = normalizeSchoolYear(clean);
+            String sem = normalizeSemester(clean);
+            if (sy != null && sem != null) {
+                return "TERM_" + sy + "_" + sem;
+            }
+            if (clean.startsWith("TERM_") || clean.startsWith("SEMESTER_")) {
+                return clean;
+            }
+            if (sy != null) {
+                return "TERM_" + sy + "_HK1";
+            }
+            return clean;
+        }
+        if (fallbackPeriodCode != null && !fallbackPeriodCode.isEmpty()) {
+            return fallbackPeriodCode;
+        }
+        return "TERM_2025-2026_HK1";
+    }
+
+    private String normalizeKpiCode(String kpiCode) {
+        if (kpiCode != null && kpiCode.trim().equalsIgnoreCase("D8.03")) {
+            return "D8.03";
+        }
+        return "D8.02";
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. GET /kpi/d802/template & /kpi/d803/template
+    // -------------------------------------------------------------------------
+    @GetMapping("/template")
+    public ResponseEntity<byte[]> downloadTemplate() {
+        try {
+            String[] possiblePaths = {
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
+                "public/templates/" + TEMPLATE_FILENAME
+            };
+            for (String p : possiblePaths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    byte[] data = Files.readAllBytes(Paths.get(p));
+                    return buildXlsxDownloadResponse(data);
+                }
+            }
+            byte[] dynamicData = buildFallbackWorkbook();
+            return buildXlsxDownloadResponse(dynamicData);
+        } catch (Exception e) {
+            log.error("Error downloading D8.02/D8.03 template", e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+        headers.setContentLength(data.length);
+        return ResponseEntity.ok().headers(headers).body(data);
+    }
+
+    private byte[] buildFallbackWorkbook() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            String[][] semesters = {
+                {"1", "HK1", "2024-2025"}, {"2", "HK2", "2024-2025"},
+                {"3", "HK1", "2025-2026"}, {"4", "HK2", "2025-2026"}, {"5", "HK3", "2025-2026"},
+                {"6", "HK1", "2026-2027"}, {"7", "HK2", "2026-2027"}, {"8", "HK3", "2026-2027"}
+            };
+            createFallbackDataSheet(wb, "D8.02 - Giang vien",
+                    "KE KHAI KPI D8.02 - TY LE GIANG VIEN SU DUNG LMS THUONG XUYEN",
+                    "So GV truy cap > 1 lan/tuan (*)", "Tong so GV (*)", "Ty le D8.02 (%)", semesters);
+            createFallbackDataSheet(wb, "D8.03 - Sinh vien",
+                    "KE KHAI KPI D8.03 - TY LE SINH VIEN TRUY CAP LMS TRUNG BINH MOI TUAN",
+                    "So SV truy cap > 1 lan/tuan (*)", "Tong so SV (*)", "Ty le D8.03 (%)", semesters);
+            XSSFSheet info = wb.createSheet("Huong dan");
+            info.setColumnWidth(0, 24000);
+            String[] lines = {
+                "HUONG DAN SU DUNG BIEU MAU DUNG CHUNG KPI D8.02 & D8.03",
+                "1. Sheet 1 (D8.02 - Giang vien): Nhap So GV truy cap > 1 lan/tuan va Tong so GV theo hoc ky.",
+                "2. Sheet 2 (D8.03 - Sinh vien): Nhap So SV truy cap > 1 lan/tuan va Tong so SV theo hoc ky.",
+                "3. Tai len file Excel de he thong tu dong tinh ty le % va dong bo ca hai chi so."
+            };
+            for (int i = 0; i < lines.length; i++) {
+                info.createRow(i).createCell(0).setCellValue(lines[i]);
+            }
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private void createFallbackDataSheet(XSSFWorkbook wb, String sheetName, String title,
+                                         String activeHeader, String totalHeader, String rateHeader, String[][] semesters) {
+        XSSFSheet sheet = wb.createSheet(sheetName);
+        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
+        sheet.createRow(0).createCell(0).setCellValue(title);
+        Row hdr = sheet.createRow(3);
+        String[] headers = {"STT", "Hoc ky (*)", "Nam hoc (*)", activeHeader, totalHeader, rateHeader, "Ghi chu"};
+        for (int i = 0; i < headers.length; i++) {
+            hdr.createCell(i).setCellValue(headers[i]);
+        }
+        for (int i = 0; i < semesters.length; i++) {
+            int rIdx = 4 + i;
+            Row r = sheet.createRow(rIdx);
+            r.createCell(0).setCellValue(Integer.parseInt(semesters[i][0]));
+            r.createCell(1).setCellValue(semesters[i][1]);
+            r.createCell(2).setCellValue(semesters[i][2]);
+            int excelRow = rIdx + 1;
+            r.createCell(5).setCellFormula(
+                    "IF(AND(ISNUMBER(E" + excelRow + "),E" + excelRow + ">0,ISNUMBER(D" + excelRow + ")),ROUND(D" + excelRow + "/E" + excelRow + "*100,2),\"\")"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. POST /kpi/d802/upload & /kpi/d803/upload
+    //    Parses both "D8.02 - Giang vien" and "D8.03 - Sinh vien" tabs
+    // -------------------------------------------------------------------------
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<String> uploadUsageExcel(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "kpi_code", defaultValue = "D8.02") String kpiCode,
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+        JSONObject result = new JSONObject();
+        String activeKpi = normalizeKpiCode(kpiCode);
+        try {
+            if (file == null || file.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", "Vui lòng chọn tệp Excel (.xlsx) hợp lệ.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
+            String batchId = UUID.randomUUID().toString();
+
+            Map<String, LmsUsageRecord> mergedMap = new LinkedHashMap<>();
+            List<String> validationErrors = new ArrayList<>();
+
+            try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
+                FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+
+                Sheet lecturerSheet = findSheetByKeywords(workbook, new String[]{"d8.02", "d802", "giang vien", "giảng viên", "gv"}, 0);
+                Sheet studentSheet = findSheetByKeywords(workbook, new String[]{"d8.03", "d803", "sinh vien", "sinh viên", "sv"}, 1);
+
+                if (lecturerSheet == null && studentSheet == null) {
+                    result.put("status", "ERROR");
+                    result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho D8.02 hoặc D8.03.");
+                    return ResponseEntity.badRequest().body(result.toString());
+                }
+
+                if (lecturerSheet != null) {
+                    parseUsageSheet(lecturerSheet, evaluator, true, mergedMap, validationErrors);
+                }
+                if (studentSheet != null && studentSheet != lecturerSheet) {
+                    parseUsageSheet(studentSheet, evaluator, false, mergedMap, validationErrors);
+                }
+            }
+
+            if (!validationErrors.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", String.join(" ", validationErrors));
+                result.put("errors", new JSONArray(validationErrors));
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            if (mergedMap.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong 2 tab D8.02 & D8.03.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            String lastPeriodCode = null;
+            for (LmsUsageRecord rec : mergedMap.values()) {
+                rec.fileName = originalFilename;
+                rec.batchId = batchId;
+                upsertUsageRecord(rec, "EXCEL_UPLOAD", uploadedBy, true);
+                syncRecordToKpiDataPoints(rec, "EXCEL_UPLOAD", originalFilename);
+                lastPeriodCode = rec.periodCode;
+            }
+
+            invalidateKpiCache();
+
+            String targetPeriod = normalizePeriod(period, lastPeriodCode);
+            JSONObject responsePayload = buildDataResponse(targetPeriod, activeKpi);
+            responsePayload.put("status", "SUCCESS");
+            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI D8.02 & D8.03 thành công (" + mergedMap.size() + " học kỳ).");
+            responsePayload.put("uploaded_count", mergedMap.size());
+            responsePayload.put("batch_id", batchId);
+            responsePayload.put("file_name", originalFilename);
+
+            return ResponseEntity.ok(responsePayload.toString());
+        } catch (Exception e) {
+            log.error("Error processing D8.02/D8.03 Excel upload", e);
+            result.put("status", "ERROR");
+            result.put("message", "Lỗi đọc tệp Excel: " + e.getMessage());
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+    }
+
+    private Sheet findSheetByKeywords(Workbook wb, String[] keywords, int fallbackIdx) {
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String name = wb.getSheetName(i).toLowerCase();
+            if (name.contains("huong dan") || name.contains("hướng dẫn") || name.contains("huongdan")) {
+                continue;
+            }
+            for (String kw : keywords) {
+                if (name.contains(kw)) {
+                    return wb.getSheetAt(i);
+                }
+            }
+        }
+        if (fallbackIdx >= 0 && fallbackIdx < wb.getNumberOfSheets()) {
+            String name = wb.getSheetName(fallbackIdx).toLowerCase();
+            if (!name.contains("huong dan") && !name.contains("hướng dẫn") && !name.contains("huongdan")) {
+                return wb.getSheetAt(fallbackIdx);
+            }
+        }
+        return null;
+    }
+
+    private void parseUsageSheet(Sheet sheet, FormulaEvaluator evaluator, boolean isLecturerTab,
+                                 Map<String, LmsUsageRecord> mergedMap, List<String> validationErrors) {
+        int headerRowIdx = -1;
+        int colStt = 0;
+        int colSem = 1;
+        int colYear = 2;
+        int colActive = 3;
+        int colTotal = 4;
+        int colNotes = 6;
+
+        for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            boolean foundSem = false;
+            boolean foundYear = false;
+            for (int c = 0; c < row.getLastCellNum(); c++) {
+                String val = getCellString(row.getCell(c), evaluator).toLowerCase();
+                if (val.contains("học kỳ") || val.contains("hoc ky")) foundSem = true;
+                if (val.contains("năm học") || val.contains("nam hoc")) foundYear = true;
+            }
+            if (foundSem && foundYear) {
+                headerRowIdx = r;
+                for (int c = 0; c < row.getLastCellNum(); c++) {
+                    String val = getCellString(row.getCell(c), evaluator).toLowerCase();
+                    if (val.contains("stt")) colStt = c;
+                    else if (val.contains("học kỳ") || val.contains("hoc ky")) colSem = c;
+                    else if (val.contains("năm học") || val.contains("nam hoc")) colYear = c;
+                    else if (val.contains("truy cập") || val.contains("truy cap")) colActive = c;
+                    else if ((val.contains("tổng") || val.contains("tong")) && !val.contains("tỷ lệ") && !val.contains("%")) colTotal = c;
+                    else if (val.contains("ghi chú") || val.contains("ghi chu")) colNotes = c;
+                }
+                break;
+            }
+        }
+
+        if (headerRowIdx < 0) {
+            headerRowIdx = 3; // Default 0-based row 3 (Excel row 4)
+        }
+
+        String tabLabel = isLecturerTab ? "Tab D8.02 (GV)" : "Tab D8.03 (SV)";
+
+        for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+
+            String sttRaw = getCellString(row.getCell(colStt), evaluator);
+            String semRaw = getCellString(row.getCell(colSem), evaluator);
+            String yearRaw = getCellString(row.getCell(colYear), evaluator);
+
+            if (sttRaw.toLowerCase().startsWith("ghi chú") || semRaw.toLowerCase().startsWith("ghi chú")) {
+                break;
+            }
+
+            String semester = normalizeSemester(semRaw);
+            String schoolYear = normalizeSchoolYear(yearRaw);
+            if (semester == null || schoolYear == null) {
+                continue;
+            }
+
+            String activeStr = getCellString(row.getCell(colActive), evaluator);
+            String totalStr = getCellString(row.getCell(colTotal), evaluator);
+            String rowNote = getCellString(row.getCell(colNotes), evaluator);
+
+            // Skip unfilled semester rows
+            if (activeStr.isEmpty() && totalStr.isEmpty()) {
+                continue;
+            }
+
+            Integer activeVal = parseNonNegativeInt(row.getCell(colActive), evaluator);
+            Integer totalVal = parseNonNegativeInt(row.getCell(colTotal), evaluator);
+            Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
+
+            if (activeVal == null || totalVal == null) {
+                validationErrors.add(tabLabel + " - " + semester + " (" + schoolYear + "): Số truy cập và Tổng số phải là số nguyên không âm.");
+                continue;
+            }
+            if (totalVal <= 0) {
+                validationErrors.add(tabLabel + " - " + semester + " (" + schoolYear + "): Tổng số phải lớn hơn 0.");
+                continue;
+            }
+            if (activeVal > totalVal) {
+                validationErrors.add(tabLabel + " - " + semester + " (" + schoolYear + "): Số truy cập (" + activeVal + ") không được vượt quá Tổng số (" + totalVal + ").");
+                continue;
+            }
+
+            double rate = Math.round(((double) activeVal / totalVal) * 10000.0) / 100.0;
+            String periodCode = "TERM_" + schoolYear + "_" + semester;
+
+            LmsUsageRecord rec = mergedMap.computeIfAbsent(periodCode, k -> {
+                LmsUsageRecord nr = new LmsUsageRecord();
+                nr.periodCode = periodCode;
+                nr.semester = semester;
+                nr.schoolYear = schoolYear;
+                nr.rowOrder = sttVal != null ? sttVal : (mergedMap.size() + 1);
+                return nr;
+            });
+
+            if (isLecturerTab) {
+                rec.activeLecturers = activeVal;
+                rec.totalLecturers = totalVal;
+                rec.lecturerRate = rate;
+                rec.lecturerNotes = rowNote;
+            } else {
+                rec.activeStudents = activeVal;
+                rec.totalStudents = totalVal;
+                rec.studentRate = rate;
+                rec.studentNotes = rowNote;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. POST /kpi/d802/save & /kpi/d803/save
+    //    Quick summary input from the modal
+    // -------------------------------------------------------------------------
+    @PostMapping("/save")
+    public ResponseEntity<String> saveManualSummary(@RequestBody String body) {
+        JSONObject res = new JSONObject();
+        try {
+            JSONObject payload = new JSONObject(body != null && !body.isBlank() ? body : "{}");
+            String activeKpi = normalizeKpiCode(payload.optString("kpi_code", "D8.02"));
+            String periodCode = normalizePeriod(payload.optString("period", ""), null);
+
+            String[] parts = extractSemesterAndYear(periodCode);
+            String semester = parts[0];
+            String schoolYear = parts[1];
+
+            Integer totalLecturers = payload.has("total_lecturers") && !payload.isNull("total_lecturers") && !payload.optString("total_lecturers", "").isBlank()
+                    ? payload.getInt("total_lecturers") : null;
+            Integer activeLecturers = payload.has("active_lecturers") && !payload.isNull("active_lecturers") && !payload.optString("active_lecturers", "").isBlank()
+                    ? payload.getInt("active_lecturers") : null;
+            Integer totalStudents = payload.has("total_students") && !payload.isNull("total_students") && !payload.optString("total_students", "").isBlank()
+                    ? payload.getInt("total_students") : null;
+            Integer activeStudents = payload.has("active_students") && !payload.isNull("active_students") && !payload.optString("active_students", "").isBlank()
+                    ? payload.getInt("active_students") : null;
+
+            boolean hasLecturerPair = totalLecturers != null || activeLecturers != null;
+            boolean hasStudentPair = totalStudents != null || activeStudents != null;
+
+            if (!hasLecturerPair && !hasStudentPair) {
+                res.put("status", "ERROR");
+                res.put("message", "Vui lòng nhập ít nhất số liệu cho Giảng viên (D8.02) hoặc Sinh viên (D8.03).");
+                return ResponseEntity.badRequest().body(res.toString());
+            }
+
+            if (hasLecturerPair) {
+                if (totalLecturers == null || activeLecturers == null || totalLecturers <= 0 || activeLecturers < 0 || activeLecturers > totalLecturers) {
+                    res.put("status", "ERROR");
+                    res.put("message", "Số liệu GV (D8.02) không hợp lệ: Tổng GV > 0 và 0 ≤ Số GV đạt ≤ Tổng GV.");
+                    return ResponseEntity.badRequest().body(res.toString());
+                }
+            }
+            if (hasStudentPair) {
+                if (totalStudents == null || activeStudents == null || totalStudents <= 0 || activeStudents < 0 || activeStudents > totalStudents) {
+                    res.put("status", "ERROR");
+                    res.put("message", "Số liệu SV (D8.03) không hợp lệ: Tổng SV > 0 và 0 ≤ Số SV đạt ≤ Tổng SV.");
+                    return ResponseEntity.badRequest().body(res.toString());
+                }
+            }
+
+            Integer uploadedBy = payload.has("uploaded_by") && !payload.isNull("uploaded_by") ? payload.optInt("uploaded_by") : null;
+            String batchId = UUID.randomUUID().toString();
+
+            LmsUsageRecord rec = new LmsUsageRecord();
+            rec.periodCode = periodCode;
+            rec.semester = semester;
+            rec.schoolYear = schoolYear;
+            rec.rowOrder = 1;
+            if (hasLecturerPair) {
+                rec.totalLecturers = totalLecturers;
+                rec.activeLecturers = activeLecturers;
+                rec.lecturerRate = Math.round(((double) activeLecturers / totalLecturers) * 10000.0) / 100.0;
+            }
+            if (hasStudentPair) {
+                rec.totalStudents = totalStudents;
+                rec.activeStudents = activeStudents;
+                rec.studentRate = Math.round(((double) activeStudents / totalStudents) * 10000.0) / 100.0;
+            }
+            rec.notes = payload.optString("notes", "");
+            rec.fileName = "Nhập trực tiếp trên hệ thống";
+            rec.batchId = batchId;
+
+            upsertUsageRecord(rec, "MANUAL_SUMMARY", uploadedBy, true);
+            syncRecordToKpiDataPoints(rec, "MANUAL_SUMMARY", null);
+            invalidateKpiCache();
+
+            JSONObject responsePayload = buildDataResponse(periodCode, activeKpi);
+            responsePayload.put("status", "SUCCESS");
+            responsePayload.put("message", "Đã lưu và đồng bộ số liệu D8.02 & D8.03 thành công.");
+            return ResponseEntity.ok(responsePayload.toString());
+        } catch (Exception e) {
+            log.error("Error saving manual D8.02/D8.03 data", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi lưu số liệu D8.02 & D8.03: " + e.getMessage());
+            return ResponseEntity.badRequest().body(res.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. GET /kpi/d802/data & /kpi/d803/data
+    // -------------------------------------------------------------------------
+    @GetMapping("/data")
+    public ResponseEntity<String> getUsageData(
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "kpi_code", defaultValue = "D8.02") String kpiCode) {
+        try {
+            String normalizedPeriod = normalizePeriod(period, null);
+            String activeKpi = normalizeKpiCode(kpiCode);
+            JSONObject response = buildDataResponse(normalizedPeriod, activeKpi);
+            response.put("status", "SUCCESS");
+            return ResponseEntity.ok(response.toString());
+        } catch (Exception e) {
+            log.error("Error fetching D8.02/D8.03 data", e);
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", "Lỗi tải dữ liệu D8.02/D8.03: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(err.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. DELETE /kpi/d802/data & /kpi/d803/data
+    // -------------------------------------------------------------------------
+    @DeleteMapping("/data")
+    public ResponseEntity<String> deleteUsageData(@RequestParam(value = "period", required = false) String period) {
+        JSONObject res = new JSONObject();
+        try {
+            String normalizedPeriod = normalizePeriod(period, null);
+            int deleted = jdbcTemplate.update("DELETE FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ?", normalizedPeriod);
+            res.put("status", "SUCCESS");
+            res.put("deleted", deleted);
+            res.put("period_code", normalizedPeriod);
+            return ResponseEntity.ok(res.toString());
+        } catch (Exception e) {
+            log.error("Error deleting D8.02/D8.03 data", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi xóa dữ liệu D8.02/D8.03: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(res.toString());
+        }
+    }
+
+    private void upsertUsageRecord(LmsUsageRecord rec, String sourceMode, Integer uploadedBy, boolean preserveOtherSide) {
+        List<Map<String, Object>> existing = jdbcTemplate.queryForList(
+                "SELECT TOP 1 id, total_lecturers, active_lecturers, lecturer_rate, lecturer_notes, " +
+                "total_students, active_students, student_rate, student_notes " +
+                "FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ?",
+                rec.periodCode
+        );
+
+        if (!existing.isEmpty()) {
+            Map<String, Object> old = existing.get(0);
+            if (preserveOtherSide) {
+                if (rec.totalLecturers == null && old.get("total_lecturers") != null) {
+                    rec.totalLecturers = ((Number) old.get("total_lecturers")).intValue();
+                    rec.activeLecturers = old.get("active_lecturers") != null ? ((Number) old.get("active_lecturers")).intValue() : null;
+                    rec.lecturerRate = old.get("lecturer_rate") != null ? ((Number) old.get("lecturer_rate")).doubleValue() : null;
+                    rec.lecturerNotes = Objects.toString(old.get("lecturer_notes"), "");
+                }
+                if (rec.totalStudents == null && old.get("total_students") != null) {
+                    rec.totalStudents = ((Number) old.get("total_students")).intValue();
+                    rec.activeStudents = old.get("active_students") != null ? ((Number) old.get("active_students")).intValue() : null;
+                    rec.studentRate = old.get("student_rate") != null ? ((Number) old.get("student_rate")).doubleValue() : null;
+                    rec.studentNotes = Objects.toString(old.get("student_notes"), "");
+                }
+            }
+            long id = ((Number) old.get("id")).longValue();
+            jdbcTemplate.update(
+                "UPDATE dbo.kpi_d802_d803_lms_usage SET " +
+                "semester = ?, school_year = ?, row_order = ?, " +
+                "total_lecturers = ?, active_lecturers = ?, lecturer_rate = ?, lecturer_notes = ?, " +
+                "total_students = ?, active_students = ?, student_rate = ?, student_notes = ?, " +
+                "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, " +
+                "uploaded_by = ?, updated_at = SYSDATETIME(), batch_id = ? " +
+                "WHERE id = ?",
+                ps -> {
+                    ps.setString(1, rec.semester);
+                    ps.setString(2, rec.schoolYear);
+                    ps.setInt(3, rec.rowOrder);
+                    setNullableInt(ps, 4, rec.totalLecturers);
+                    setNullableInt(ps, 5, rec.activeLecturers);
+                    setNullableDecimal(ps, 6, rec.lecturerRate);
+                    ps.setString(7, rec.lecturerNotes);
+                    setNullableInt(ps, 8, rec.totalStudents);
+                    setNullableInt(ps, 9, rec.activeStudents);
+                    setNullableDecimal(ps, 10, rec.studentRate);
+                    ps.setString(11, rec.studentNotes);
+                    ps.setString(12, sourceMode);
+                    ps.setString(13, buildCombinedNotes(rec));
+                    ps.setString(14, rec.fileName);
+                    setNullableInt(ps, 15, uploadedBy);
+                    ps.setString(16, rec.batchId);
+                    ps.setLong(17, id);
+                }
+            );
+        } else {
+            jdbcTemplate.update(
+                "INSERT INTO dbo.kpi_d802_d803_lms_usage " +
+                "(period_code, semester, school_year, row_order, " +
+                "total_lecturers, active_lecturers, lecturer_rate, lecturer_notes, " +
+                "total_students, active_students, student_rate, student_notes, " +
+                "source_mode, validation_status, notes, file_name, uploaded_by, batch_id) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'OK', ?, ?, ?, ?)",
+                ps -> {
+                    ps.setString(1, rec.periodCode);
+                    ps.setString(2, rec.semester);
+                    ps.setString(3, rec.schoolYear);
+                    ps.setInt(4, rec.rowOrder);
+                    setNullableInt(ps, 5, rec.totalLecturers);
+                    setNullableInt(ps, 6, rec.activeLecturers);
+                    setNullableDecimal(ps, 7, rec.lecturerRate);
+                    ps.setString(8, rec.lecturerNotes);
+                    setNullableInt(ps, 9, rec.totalStudents);
+                    setNullableInt(ps, 10, rec.activeStudents);
+                    setNullableDecimal(ps, 11, rec.studentRate);
+                    ps.setString(12, rec.studentNotes);
+                    ps.setString(13, sourceMode);
+                    ps.setString(14, buildCombinedNotes(rec));
+                    ps.setString(15, rec.fileName);
+                    setNullableInt(ps, 16, uploadedBy);
+                    ps.setString(17, rec.batchId);
+                }
+            );
+        }
+    }
+
+    private String buildCombinedNotes(LmsUsageRecord rec) {
+        if (rec.notes != null && !rec.notes.isBlank()) {
+            return rec.notes;
+        }
+        List<String> parts = new ArrayList<>();
+        if (rec.lecturerNotes != null && !rec.lecturerNotes.isBlank()) {
+            parts.add("GV: " + rec.lecturerNotes);
+        }
+        if (rec.studentNotes != null && !rec.studentNotes.isBlank()) {
+            parts.add("SV: " + rec.studentNotes);
+        }
+        return String.join(" | ", parts);
+    }
+
+    private void syncRecordToKpiDataPoints(LmsUsageRecord rec, String entrySource, String fileName) {
+        String prefix = fileName != null ? String.format("[Từ tệp \"%s\"]: ", fileName) : "[Nhập trực tiếp]: ";
+        if (rec.lecturerRate != null && rec.totalLecturers != null && rec.activeLecturers != null) {
+            String note = String.format(
+                "%s%s (%s) có %,d / %,d GV truy cập LMS > 1 lần/tuần → Tỷ lệ D8.02: %.2f%%.",
+                prefix, rec.semester, rec.schoolYear, rec.activeLecturers, rec.totalLecturers, rec.lecturerRate
+            );
+            syncToKpiDataPoints("D8.02", rec.periodCode, rec.lecturerRate, note, entrySource);
+        }
+        if (rec.studentRate != null && rec.totalStudents != null && rec.activeStudents != null) {
+            String note = String.format(
+                "%s%s (%s) có %,d / %,d SV truy cập LMS > 1 lần/tuần → Tỷ lệ D8.03: %.2f%%.",
+                prefix, rec.semester, rec.schoolYear, rec.activeStudents, rec.totalStudents, rec.studentRate
+            );
+            syncToKpiDataPoints("D8.03", rec.periodCode, rec.studentRate, note, entrySource);
+        }
+    }
+
+    private void syncToKpiDataPoints(String kpiCode, String periodCode, double actualValue, String notes, String entrySource) {
+        try {
+            Integer kpiId = null;
+            try {
+                kpiId = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 kpi_id FROM dbo.kpi_definitions WHERE kpi_code = ? AND (is_deleted = 0 OR is_deleted IS NULL)",
+                    Integer.class, kpiCode
+                );
+            } catch (Exception ignore) {}
+
+            if (kpiId == null) {
+                log.warn("KPI definition {} not found in dbo.kpi_definitions; skipping kpi_data_points sync.", kpiCode);
+                return;
+            }
+
+            Integer periodId = null;
+            try {
+                periodId = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 period_id FROM dbo.period_instances WHERE period_code = ? AND cycle_id = 6",
+                    Integer.class, periodCode
+                );
+            } catch (Exception ignore) {}
+
+            if (periodId == null) {
+                log.info("No matching period_id in dbo.period_instances for {}; skipping kpi_data_points sync for {}.", periodCode, kpiCode);
+                return;
+            }
+
+            String checkSql = "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL ORDER BY data_id DESC";
+            List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(checkSql, kpiId, periodId);
+
+            if (!existingRows.isEmpty()) {
+                int dataId = ((Number) existingRows.get(0).get("data_id")).intValue();
+                jdbcTemplate.update(
+                    "UPDATE dbo.kpi_data_points SET actual_value = ?, updated_at = GETDATE(), notes = ?, entry_source = ?, updated_by_system = 'KpiD802Controller', is_auto_locked = 1 WHERE data_id = ?",
+                    actualValue, notes, entrySource, dataId
+                );
+            } else {
+                jdbcTemplate.update(
+                    "INSERT INTO dbo.kpi_data_points (kpi_id, period_id, actual_value, updated_at, status_id, notes, entry_source, updated_by_system, is_auto_locked) VALUES (?, ?, ?, GETDATE(), 5, ?, ?, 'KpiD802Controller', 1)",
+                    kpiId, periodId, actualValue, notes, entrySource
+                );
+            }
+        } catch (Exception e) {
+            log.warn("Could not sync KPI {} ({}) to kpi_data_points: {}", kpiCode, periodCode, e.getMessage());
+        }
+    }
+
+    private JSONObject buildDataResponse(String targetPeriod, String activeKpi) {
+        JSONObject res = new JSONObject();
+        res.put("kpi_code", activeKpi);
+        res.put("active_period", targetPeriod);
+
+        List<Map<String, Object>> dbRows = jdbcTemplate.queryForList(
+            "SELECT id, period_code, semester, school_year, row_order, " +
+            "total_lecturers, active_lecturers, lecturer_rate, lecturer_notes, " +
+            "total_students, active_students, student_rate, student_notes, " +
+            "source_mode, validation_status, notes, file_name, batch_id, uploaded_at " +
+            "FROM dbo.kpi_d802_d803_lms_usage ORDER BY school_year ASC, semester ASC"
+        );
+
+        JSONArray rowsArr = new JSONArray();
+        JSONObject activeRow = null;
+        JSONObject latestRow = null;
+        String latestFileName = null;
+        String latestUploadedAt = null;
+        String latestBatchId = null;
+
+        for (Map<String, Object> row : dbRows) {
+            JSONObject jo = new JSONObject();
+            String pCode = Objects.toString(row.get("period_code"), "");
+            jo.put("id", row.get("id"));
+            jo.put("period_code", pCode);
+            jo.put("semester", Objects.toString(row.get("semester"), ""));
+            jo.put("school_year", Objects.toString(row.get("school_year"), ""));
+            jo.put("row_order", row.get("row_order"));
+
+            putNullableInt(jo, "total_lecturers", row.get("total_lecturers"));
+            putNullableInt(jo, "active_lecturers", row.get("active_lecturers"));
+            putNullableDouble(jo, "lecturer_rate", row.get("lecturer_rate"));
+            jo.put("lecturer_notes", Objects.toString(row.get("lecturer_notes"), ""));
+
+            putNullableInt(jo, "total_students", row.get("total_students"));
+            putNullableInt(jo, "active_students", row.get("active_students"));
+            putNullableDouble(jo, "student_rate", row.get("student_rate"));
+            jo.put("student_notes", Objects.toString(row.get("student_notes"), ""));
+
+            jo.put("source_mode", Objects.toString(row.get("source_mode"), "EXCEL_UPLOAD"));
+            jo.put("validation_status", Objects.toString(row.get("validation_status"), "OK"));
+            jo.put("notes", Objects.toString(row.get("notes"), ""));
+            jo.put("file_name", Objects.toString(row.get("file_name"), ""));
+            jo.put("batch_id", Objects.toString(row.get("batch_id"), ""));
+            jo.put("uploaded_at", row.get("uploaded_at") != null ? row.get("uploaded_at").toString() : "");
+            rowsArr.put(jo);
+
+            if (pCode.equalsIgnoreCase(targetPeriod)) {
+                activeRow = jo;
+            }
+            latestRow = jo;
+            latestFileName = jo.optString("file_name", null);
+            latestUploadedAt = jo.optString("uploaded_at", null);
+            latestBatchId = jo.optString("batch_id", null);
+        }
+
+        JSONObject selected = activeRow != null ? activeRow : latestRow;
+        res.put("rows", rowsArr);
+        if (selected != null) {
+            Object d802Rate = selected.opt("lecturer_rate");
+            Object d803Rate = selected.opt("student_rate");
+            Object activeRate = "D8.03".equals(activeKpi) ? d803Rate : d802Rate;
+
+            res.put("active_row", selected);
+            res.put("active_period_code", selected.getString("period_code"));
+            res.put("active_d802_rate", d802Rate != null ? d802Rate : JSONObject.NULL);
+            res.put("active_d803_rate", d803Rate != null ? d803Rate : JSONObject.NULL);
+            res.put("active_rate", activeRate != null ? activeRate : JSONObject.NULL);
+
+            String fileSrc = selected.optString("file_name", "Excel");
+            if ("D8.03".equals(activeKpi) && selected.opt("student_rate") != JSONObject.NULL) {
+                res.put("calc_note", String.format(
+                    "[Từ \"%s\"]: %s (%s) có %,d / %,d SV truy cập LMS > 1 lần/tuần → Tỷ lệ D8.03: %.2f%%.",
+                    fileSrc, selected.getString("semester"), selected.getString("school_year"),
+                    selected.optInt("active_students", 0), selected.optInt("total_students", 0),
+                    selected.optDouble("student_rate", 0.0)
+                ));
+            } else if ("D8.02".equals(activeKpi) && selected.opt("lecturer_rate") != JSONObject.NULL) {
+                res.put("calc_note", String.format(
+                    "[Từ \"%s\"]: %s (%s) có %,d / %,d GV truy cập LMS > 1 lần/tuần → Tỷ lệ D8.02: %.2f%%.",
+                    fileSrc, selected.getString("semester"), selected.getString("school_year"),
+                    selected.optInt("active_lecturers", 0), selected.optInt("total_lecturers", 0),
+                    selected.optDouble("lecturer_rate", 0.0)
+                ));
+            }
+        } else {
+            res.put("active_rate", JSONObject.NULL);
+        }
+
+        if (latestFileName != null && !latestFileName.isEmpty()) res.put("file_name", latestFileName);
+        if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
+        if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
+
+        return res;
+    }
+
+    private String[] extractSemesterAndYear(String periodCode) {
+        String sem = normalizeSemester(periodCode);
+        String sy = normalizeSchoolYear(periodCode);
+        return new String[]{ sem != null ? sem : "HK1", sy != null ? sy : "2025-2026" };
+    }
+
+    private void invalidateKpiCache() {
+        if (kpiExtendService != null) {
+            try {
+                kpiExtendService.invalidateKpisWithAssignmentsCache();
+            } catch (Exception ignore) {}
+        }
+    }
+
+    private void setNullableInt(java.sql.PreparedStatement ps, int idx, Integer val) throws java.sql.SQLException {
+        if (val != null) ps.setInt(idx, val);
+        else ps.setNull(idx, Types.INTEGER);
+    }
+
+    private void setNullableDecimal(java.sql.PreparedStatement ps, int idx, Double val) throws java.sql.SQLException {
+        if (val != null) ps.setBigDecimal(idx, BigDecimal.valueOf(val));
+        else ps.setNull(idx, Types.DECIMAL);
+    }
+
+    private void putNullableInt(JSONObject jo, String key, Object val) {
+        if (val != null) jo.put(key, ((Number) val).intValue());
+        else jo.put(key, JSONObject.NULL);
+    }
+
+    private void putNullableDouble(JSONObject jo, String key, Object val) {
+        if (val != null) jo.put(key, ((Number) val).doubleValue());
+        else jo.put(key, JSONObject.NULL);
+    }
+
+    private String getCellString(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return "";
+        try {
+            CellValue cv = evaluator.evaluate(cell);
+            if (cv == null) return "";
+            return switch (cv.getCellType()) {
+                case STRING -> cv.getStringValue().trim();
+                case NUMERIC -> {
+                    double d = cv.getNumberValue();
+                    yield (d == Math.floor(d)) ? String.valueOf((long) d) : String.valueOf(d);
+                }
+                case BOOLEAN -> String.valueOf(cv.getBooleanValue());
+                default -> "";
+            };
+        } catch (Exception e) {
+            return cell.toString().trim();
+        }
+    }
+
+    private Integer parseNonNegativeInt(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return null;
+        try {
+            CellValue cv = evaluator.evaluate(cell);
+            if (cv == null) return null;
+            if (cv.getCellType() == CellType.NUMERIC) {
+                double d = cv.getNumberValue();
+                return d < 0 ? null : (int) Math.round(d);
+            }
+            if (cv.getCellType() == CellType.STRING) {
+                String s = cv.getStringValue().replaceAll("[,\\s]", "").trim();
+                if (s.isEmpty()) return null;
+                int v = Integer.parseInt(s);
+                return v >= 0 ? v : null;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static class LmsUsageRecord {
+        int rowOrder;
+        String periodCode;
+        String semester;
+        String schoolYear;
+        Integer totalLecturers;
+        Integer activeLecturers;
+        Double lecturerRate;
+        String lecturerNotes;
+        Integer totalStudents;
+        Integer activeStudents;
+        Double studentRate;
+        String studentNotes;
+        String notes;
+        String fileName;
+        String batchId;
+    }
+}
