@@ -46,6 +46,9 @@ public class KpiT110Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBaseMetricService kpiBaseMetricService;
+
     @PostConstruct
     public void initTable() {
         // Tables dbo.kpi_t110_award_summary and dbo.kpi_t110_award_details are managed via migration V52.
@@ -456,7 +459,11 @@ public class KpiT110Controller {
             }
             String periodCode = "SCHOOLYEAR_" + schoolYear;
 
-            int totalStudents = req.optInt("total_students", 0);
+            Integer resolvedStudents = req.optInt("total_students", 0);
+            if (kpiBaseMetricService != null) {
+                resolvedStudents = kpiBaseMetricService.resolveDenominator("TOTAL_STUDENTS", periodCode, resolvedStudents);
+            }
+            int totalStudents = resolvedStudents != null ? resolvedStudents : 0;
             int awardStudents = req.optInt("award_winning_students", 0);
             int totalAwards = req.optInt("total_awards", awardStudents);
             int intlAwards = req.optInt("international_awards", 0);

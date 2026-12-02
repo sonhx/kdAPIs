@@ -45,6 +45,9 @@ public class KpiG203Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBaseMetricService kpiBaseMetricService;
+
     @PostConstruct
     public void initTable() {
         // Table dbo.kpi_g203_qa_obe_training is managed via migration V58.
@@ -328,6 +331,9 @@ public class KpiG203Controller {
 
             Integer totalLecturers = payload.has("total_lecturers") && !payload.isNull("total_lecturers") && !payload.optString("total_lecturers").isBlank()
                     ? payload.optInt("total_lecturers", -1) : null;
+            if (kpiBaseMetricService != null) {
+                totalLecturers = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, totalLecturers);
+            }
             Integer trainedLecturers = payload.has("trained_lecturers") && !payload.isNull("trained_lecturers") && !payload.optString("trained_lecturers").isBlank()
                     ? payload.optInt("trained_lecturers", -1) : null;
 

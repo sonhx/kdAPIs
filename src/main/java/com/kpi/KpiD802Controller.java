@@ -47,6 +47,9 @@ public class KpiD802Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBaseMetricService kpiBaseMetricService;
+
     @PostConstruct
     public void initTable() {
         // Table dbo.kpi_d802_d803_lms_usage is managed via migration V54.
@@ -435,6 +438,15 @@ public class KpiD802Controller {
 
             boolean hasLecturerPair = totalLecturers != null || activeLecturers != null;
             boolean hasStudentPair = totalStudents != null || activeStudents != null;
+
+            if (kpiBaseMetricService != null) {
+                if (hasLecturerPair) {
+                    totalLecturers = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, totalLecturers);
+                }
+                if (hasStudentPair) {
+                    totalStudents = kpiBaseMetricService.resolveDenominator("TOTAL_STUDENTS", periodCode, totalStudents);
+                }
+            }
 
             if (!hasLecturerPair && !hasStudentPair) {
                 res.put("status", "ERROR");

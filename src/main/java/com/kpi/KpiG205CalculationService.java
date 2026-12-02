@@ -26,6 +26,9 @@ public class KpiG205CalculationService {
     private kpiExtend kpiExtendService;
 
     @Autowired(required = false)
+    private KpiBaseMetricService kpiBaseMetricService;
+
+    @Autowired(required = false)
     private OpenAlexService openAlexService;
 
 	/*@jakarta.annotation.PostConstruct
@@ -156,15 +159,23 @@ public class KpiG205CalculationService {
                 }
             }
 
-            // 3. Count total active lecturers from personnel table
-            String totalLecturersSql = 
-                "SELECT COUNT(*) FROM personnel " +
-                "WHERE (isDeleted = 0 OR isDeleted IS NULL) " +
-                "  AND trangThai = N'Đang làm việc' " +
-                "  AND tenChucVu LIKE N'%Giảng viên%'";
+            // 3. Count total active lecturers (prefer TTKT-approved FULLTIME_LECTURERS base metric when available)
+            Integer totalLecturers = 0;
+            if (kpiBaseMetricService != null) {
+                totalLecturers = kpiBaseMetricService.getApprovedMetricForDate("FULLTIME_LECTURERS", refDate)
+                    .map(KpiBaseMetricService.ApprovedBaseMetric::intValue)
+                    .orElse(0);
+            }
+            if (totalLecturers == null || totalLecturers <= 0) {
+                String totalLecturersSql = 
+                    "SELECT COUNT(*) FROM personnel " +
+                    "WHERE (isDeleted = 0 OR isDeleted IS NULL) " +
+                    "  AND trangThai = N'Đang làm việc' " +
+                    "  AND tenChucVu LIKE N'%Giảng viên%'";
 
-            Integer totalLecturers = jdbcTemplate.queryForObject(totalLecturersSql, Integer.class);
-            if (totalLecturers == null) totalLecturers = 0;
+                totalLecturers = jdbcTemplate.queryForObject(totalLecturersSql, Integer.class);
+                if (totalLecturers == null) totalLecturers = 0;
+            }
 
             // 4. Calculate ratio (total works / total lecturers) and round up to 1 digit after the decimal point
             double ratio = totalLecturers > 0 ? (totalWorks * 1.0 / totalLecturers) : 0.0;

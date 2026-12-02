@@ -46,6 +46,9 @@ public class KpiH401Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBaseMetricService kpiBaseMetricService;
+
     @PostConstruct
     public void initTable() {
         // Table dbo.kpi_h401_h406_student_support is managed via migration V56.
@@ -390,6 +393,9 @@ public class KpiH401Controller {
 
             Integer totalStudents = payload.has("total_students") && !payload.isNull("total_students") && !payload.optString("total_students").isBlank()
                     ? payload.optInt("total_students", -1) : null;
+            if (kpiBaseMetricService != null) {
+                totalStudents = kpiBaseMetricService.resolveDenominator("TOTAL_STUDENTS", periodCode, totalStudents);
+            }
             Integer advisingStudents = payload.has("advising_students") && !payload.isNull("advising_students") && !payload.optString("advising_students").isBlank()
                     ? payload.optInt("advising_students", -1) : null;
             Integer clubStudents = payload.has("club_students") && !payload.isNull("club_students") && !payload.optString("club_students").isBlank()

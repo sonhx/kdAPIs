@@ -24,6 +24,9 @@ public class KpiN306CalculationService {
     @Autowired
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBaseMetricService kpiBaseMetricService;
+
     /**
      * Trigger initial calculation on application startup so live data points are available immediately.
      */
@@ -102,15 +105,23 @@ public class KpiN306CalculationService {
             // Get or create period_instance ID for current period
             int periodId = kpiExtendService.getOrCreatePeriodInstance(cycleId, cycleType, refDate);
 
-            // 2. Count total current lecturers (trangThai = N'Đang làm việc')
-            String totalLecturersSql = 
-                "SELECT COUNT(*) FROM personnel " +
-                "WHERE (isDeleted = 0 OR isDeleted IS NULL) " +
-                "  AND trangThai = N'Đang làm việc' " +
-                "  AND tenChucVu LIKE N'%Giảng viên%'";
-            
-            Integer totalLecturers = jdbcTemplate.queryForObject(totalLecturersSql, Integer.class);
-            if (totalLecturers == null) totalLecturers = 0;
+            // 2. Count total current lecturers (prefer TTKT-approved FULLTIME_LECTURERS base metric when available)
+            Integer totalLecturers = 0;
+            if (kpiBaseMetricService != null) {
+                totalLecturers = kpiBaseMetricService.getApprovedMetricForDate("FULLTIME_LECTURERS", refDate)
+                    .map(KpiBaseMetricService.ApprovedBaseMetric::intValue)
+                    .orElse(0);
+            }
+            if (totalLecturers == null || totalLecturers <= 0) {
+                String totalLecturersSql = 
+                    "SELECT COUNT(*) FROM personnel " +
+                    "WHERE (isDeleted = 0 OR isDeleted IS NULL) " +
+                    "  AND trangThai = N'Đang làm việc' " +
+                    "  AND tenChucVu LIKE N'%Giảng viên%'";
+                
+                totalLecturers = jdbcTemplate.queryForObject(totalLecturersSql, Integer.class);
+                if (totalLecturers == null) totalLecturers = 0;
+            }
 
             // 3. Count cited current lecturers (matched against openalex_authors / openalex_works)
             String citedLecturersSql = 

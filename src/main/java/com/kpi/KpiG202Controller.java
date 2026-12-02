@@ -50,6 +50,9 @@ public class KpiG202Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBaseMetricService kpiBaseMetricService;
+
     @PostConstruct
     public void initTable() {
         // Tables dbo.kpi_g202_g207_summary and dbo.kpi_g202_g207_lecturer_details are managed via migration V53.
@@ -771,7 +774,11 @@ public class KpiG202Controller {
             String periodCode = "SCHOOLYEAR_" + schoolYear;
             String activeKpi = normalizeKpiCode(req.optString("kpi_code", "G2.02"));
 
-            int totalLecturers = req.optInt("total_lecturers", 0);
+            Integer resolvedTotal = req.optInt("total_lecturers", 0);
+            if (kpiBaseMetricService != null) {
+                resolvedTotal = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, resolvedTotal);
+            }
+            int totalLecturers = resolvedTotal != null ? resolvedTotal : 0;
             int nvspCount = req.optInt("nvsp_certified_lecturers", 0);
             int flCount = req.optInt("fl_certified_lecturers", 0);
             String notes = req.optString("notes", "");
