@@ -92,6 +92,14 @@ public class KpiBaseMetricCascadeService {
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
                 "G2.03", "dbo.kpi_g203_qa_obe_training", "total_lecturers", "trained_lecturers", "trained_rate", 7, false
             );
+            cascadeSingleRateTable(
+                results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
+                "G2.06", "dbo.kpi_g206_intl_conference_summary", "total_lecturers", "participating_lecturers", "participation_rate", 7, false
+            );
+            cascadeSingleRateTable(
+                results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
+                "G2.08", "dbo.kpi_g208_digital_cert_summary", "total_lecturers", "certified_lecturers", "certified_rate", 7, false
+            );
             cascadeDualRateTable(
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
                 "G2.02", "G2.07", "dbo.kpi_g202_g207_summary", "total_lecturers",
