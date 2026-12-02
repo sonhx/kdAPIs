@@ -43,6 +43,9 @@ public class KpiBaseMetricCascadeService {
     @Autowired(required = false)
     private KpiN306CalculationService kpiN306Service;
 
+    @Autowired(required = false)
+    private KpiQ701CalculationService kpiQ701Service;
+
     private Object toNVarChar(String val) {
         return val == null ? null : new SqlParameterValue(Types.NVARCHAR, val);
     }
@@ -98,6 +101,10 @@ public class KpiBaseMetricCascadeService {
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
                 "D8.02", "dbo.kpi_d802_d803_lms_usage", "total_lecturers", "active_lecturers", "lecturer_rate", 6, true
             );
+            cascadeSingleRateTable(
+                results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
+                "Q7.05", "dbo.kpi_q705_teaching_load_summary", "total_lecturers", "qualified_lecturers", "qualified_rate", 7, false
+            );
         } else if ("TOTAL_STUDENTS".equals(code)) {
             cascadeSingleRateTable(
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
@@ -120,8 +127,15 @@ public class KpiBaseMetricCascadeService {
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
                 "T1.10", "dbo.kpi_t110_award_summary", "total_students", "award_winning_students", "award_rate", 7, false
             );
+            cascadeQ701Composite(results, baseLogId, code, basePeriodCode, oldBaseValue, newBaseValue, actorId, actorName);
         } else if ("FULLTIME_LECTURERS".equals(code)) {
             cascadeAutoCalculationServices(results, baseLogId, code, basePeriodCode, oldBaseValue, newBaseValue, actorId, actorName);
+            cascadeQ701Composite(results, baseLogId, code, basePeriodCode, oldBaseValue, newBaseValue, actorId, actorName);
+        } else if ("TOTAL_EMPLOYEES".equals(code)) {
+            cascadeSingleRateTable(
+                results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
+                "Q7.06", "dbo.kpi_q706_task_completion_summary", "total_employees", "completed_employees", "completion_rate", 7, false
+            );
         }
 
         boolean anyUpdated = results.stream().anyMatch(r -> "UPDATED".equals(r.get("outcome")));
@@ -361,6 +375,54 @@ public class KpiBaseMetricCascadeService {
             log.warn("Auto-service cascade failed for {}: {}", kpiCode, e.getMessage());
             recordCascade(results, baseLogId, metricCode, basePeriodCode, kpiCode, basePeriodCode,
                 oldBaseValue, newBaseValue, null, null, "ERROR", "Lỗi tính lại tự động: " + e.getMessage(), actorId, actorName);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Composite Base-Metric KPI: Q7.01 = FULLTIME_LECTURERS / TOTAL_STUDENTS (raw decimal)
+    // -------------------------------------------------------------------------
+    private void cascadeQ701Composite(
+        List<Map<String, Object>> results, Long baseLogId, String metricCode, String basePeriodCode,
+        BigDecimal oldBaseValue, BigDecimal newBaseValue, Integer actorId, String actorName
+    ) {
+        if (kpiQ701Service == null) return;
+        try {
+            JSONObject res = kpiQ701Service.calculateAndSaveQ701(basePeriodCode);
+            if (res == null) return;
+            String st = res.optString("status", "");
+            String kpiPeriodCode = res.optString("period_code", basePeriodCode);
+            BigDecimal oldKpi = res.has("oldActualValue") && !res.isNull("oldActualValue")
+                ? new BigDecimal(res.get("oldActualValue").toString()) : null;
+            BigDecimal newKpi = res.has("actual_value") && !res.isNull("actual_value")
+                ? new BigDecimal(res.get("actual_value").toString()) : null;
+            String msg = res.optString("message", "");
+
+            if ("SUCCESS".equalsIgnoreCase(st)) {
+                recordCascade(results, baseLogId, metricCode, basePeriodCode, "Q7.01", kpiPeriodCode,
+                    oldBaseValue, newBaseValue, oldKpi, newKpi, "UPDATED",
+                    msg.isEmpty() ? ("Đã tự động tính lại Q7.01" + (newKpi != null ? String.format(" (%.4f)", newKpi.doubleValue()) : "")) : msg,
+                    actorId, actorName);
+            } else if ("SKIPPED_LOCKED".equalsIgnoreCase(st)) {
+                recordCascade(results, baseLogId, metricCode, basePeriodCode, "Q7.01", kpiPeriodCode,
+                    oldBaseValue, newBaseValue, oldKpi, oldKpi, "SKIPPED_LOCKED",
+                    msg.isEmpty() ? "KPI Q7.01 kỳ này đang bị khóa sổ (is_auto_locked = 1)." : msg,
+                    actorId, actorName);
+            } else if ("WAITING_DEPENDENCY".equalsIgnoreCase(st)) {
+                recordCascade(results, baseLogId, metricCode, basePeriodCode, "Q7.01", kpiPeriodCode,
+                    oldBaseValue, newBaseValue, oldKpi, oldKpi, "SKIPPED_WAITING",
+                    msg.isEmpty() ? "Đang chờ TTKT duyệt đủ 2 số liệu nền (FULLTIME_LECTURERS và TOTAL_STUDENTS)." : msg,
+                    actorId, actorName);
+            } else if ("ERROR".equalsIgnoreCase(st)) {
+                recordCascade(results, baseLogId, metricCode, basePeriodCode, "Q7.01", kpiPeriodCode,
+                    oldBaseValue, newBaseValue, oldKpi, null, "ERROR",
+                    msg.isEmpty() ? "Lỗi tính lại tự động Q7.01." : msg,
+                    actorId, actorName);
+            }
+        } catch (Exception e) {
+            log.warn("Composite cascade failed for Q7.01: {}", e.getMessage());
+            recordCascade(results, baseLogId, metricCode, basePeriodCode, "Q7.01", basePeriodCode,
+                oldBaseValue, newBaseValue, null, null, "ERROR", "Lỗi tính lại tự động Q7.01: " + e.getMessage(),
+                actorId, actorName);
         }
     }
 
