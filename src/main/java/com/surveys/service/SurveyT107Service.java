@@ -387,17 +387,26 @@ public class SurveyT107Service {
     }
 
     private void deleteCampaignResponses(Set<String> campaignIdsToClean, String currentCampaignId) {
+        final int deleteBatchSize = 5000;
         for (String cid : campaignIdsToClean) {
-            jdbcTemplate.update(
-                "DELETE a FROM dbo.survey_response_answers a " +
-                "INNER JOIN dbo.survey_responses r ON a.response_id = r.id " +
-                "WHERE r.survey_id = ? AND r.campaign_id = ?",
-                SURVEY_ID, cid
-            );
-            jdbcTemplate.update(
-                "DELETE FROM dbo.survey_responses WHERE survey_id = ? AND campaign_id = ?",
-                SURVEY_ID, cid
-            );
+            int deleted;
+            do {
+                deleted = jdbcTemplate.update(
+                    "DELETE TOP (" + deleteBatchSize + ") a FROM dbo.survey_response_answers a " +
+                    "INNER JOIN dbo.survey_responses r ON a.response_id = r.id " +
+                    "WHERE r.survey_id = ? AND r.campaign_id = ?",
+                    SURVEY_ID, cid
+                );
+            } while (deleted == deleteBatchSize);
+
+            do {
+                deleted = jdbcTemplate.update(
+                    "DELETE TOP (" + deleteBatchSize + ") FROM dbo.survey_responses " +
+                    "WHERE survey_id = ? AND campaign_id = ?",
+                    SURVEY_ID, cid
+                );
+            } while (deleted == deleteBatchSize);
+
             if (!cid.equals(currentCampaignId)) {
                 jdbcTemplate.update(
                     "DELETE FROM dbo.survey_campaigns WHERE survey_id = ? AND id = ?",
