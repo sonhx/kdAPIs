@@ -113,6 +113,10 @@ public class KpiBaseMetricCascadeService {
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
                 "Q7.05", "dbo.kpi_q705_teaching_load_summary", "total_lecturers", "qualified_lecturers", "qualified_rate", 7, false
             );
+            cascadeSingleRateTable(
+                results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
+                "N3.06", "dbo.kpi_n306_cited_lecturers_summary", "total_lecturers", "cited_lecturers", "cited_rate", 7, false
+            );
         } else if ("TOTAL_STUDENTS".equals(code)) {
             cascadeSingleRateTable(
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
@@ -130,6 +134,10 @@ public class KpiBaseMetricCascadeService {
             cascadeSingleRateTable(
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
                 "N3.05", "dbo.kpi_n305_student_research_summary", "total_students", "research_students", "research_rate", 7, false
+            );
+            cascadeSingleRateTable(
+                results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
+                "T1.09", "dbo.kpi_t109_student_research_summary", "total_students", "research_students", "research_rate", 7, false
             );
             cascadeSingleRateTable(
                 results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,

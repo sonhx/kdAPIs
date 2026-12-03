@@ -5,19 +5,25 @@ import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import jakarta.annotation.PostConstruct;
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.jdbc.core.SqlParameterValue;
 import java.sql.Types;
 
@@ -27,13 +33,17 @@ public class OpenAlexService {
     private static final Logger logger = LoggerFactory.getLogger(OpenAlexService.class);
 
     private static final String PTIT_INSTITUTION_ID = "I4400600977";
-    private static final String API_KEY = "mPjrshrfAVIafDYQjN3BT2";
-    private static final String EMAIL_CONTACT = "sonhx@ptit.edu.vn";
 
     private static final String OPENALEX_INSTITUTION_URL = "https://api.openalex.org/institutions/" + PTIT_INSTITUTION_ID;
-    private static final String OPENALEX_AUTHORS_URL = "https://api.openalex.org/authors?filter=last_known_institutions.id:" 
-            + PTIT_INSTITUTION_ID + "&sort=cited_by_count:desc&per-page=100&api_key=" + API_KEY;
+    private static final String OPENALEX_AUTHORS_URL = "https://api.openalex.org/authors?filter=last_known_institutions.id:"
+            + PTIT_INSTITUTION_ID + "&sort=cited_by_count:desc&per-page=100";
     private static final String OPENALEX_WORKS_URL = "https://api.openalex.org/works";
+
+    @Value("${openalex.api.key:}")
+    private String apiKey;
+
+    @Value("${openalex.api.mailto:sonhx@ptit.edu.vn}")
+    private String emailContact;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -159,29 +169,111 @@ public class OpenAlexService {
         return val == null ? null : new SqlParameterValue(Types.NVARCHAR, val);
     }
 
-    private String fetchUrlContent(String urlString) throws Exception {
-        URL url = new URL(urlString);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setRequestMethod("GET");
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("mailto", EMAIL_CONTACT);
-        conn.setConnectTimeout(30000);
-        conn.setReadTimeout(30000);
-
-        int responseCode = conn.getResponseCode();
-        if (responseCode != 200) {
-            throw new RuntimeException("HTTP GET failed with code " + responseCode + " for URL: " + urlString);
+    private String appendApiKey(String urlString) {
+        if (apiKey == null || apiKey.isBlank()) {
+            return urlString;
         }
+        String separator = urlString.contains("?") ? "&" : "?";
+        return urlString + separator + "api_key=" + URLEncoder.encode(apiKey.trim(), StandardCharsets.UTF_8);
+    }
 
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line);
+    private static final int MAX_RETRIES = 4;
+    private static final long INITIAL_BACKOFF_MS = 1000L;
+    private static final long MAX_BACKOFF_MS = 60_000L;
+
+    private String redactApiKey(String urlString) {
+        return urlString.replaceAll("([?&]api_key=)[^&]*", "$1***");
+    }
+
+    private long parseRetryAfterMs(String retryAfterHeader, long fallbackMs) {
+        if (retryAfterHeader == null || retryAfterHeader.isBlank()) {
+            return fallbackMs;
+        }
+        String trimmed = retryAfterHeader.trim();
+        try {
+            long seconds = Long.parseLong(trimmed);
+            return Math.min(Math.max(seconds * 1000L, 500L), MAX_BACKOFF_MS);
+        } catch (NumberFormatException ignored) {
+            try {
+                ZonedDateTime retryTime = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME);
+                long millis = Duration.between(ZonedDateTime.now(), retryTime).toMillis();
+                return Math.min(Math.max(millis, 500L), MAX_BACKOFF_MS);
+            } catch (Exception ignoredDate) {
+                return fallbackMs;
             }
-            return sb.toString();
         }
+    }
+
+    private String fetchUrlContent(String urlString) throws Exception {
+        String safeUrl = redactApiKey(urlString);
+        int lastResponseCode = -1;
+        IOException lastIoException = null;
+
+        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(urlString);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("mailto", emailContact);
+                conn.setConnectTimeout(30000);
+                conn.setReadTimeout(30000);
+
+                int responseCode = conn.getResponseCode();
+                lastResponseCode = responseCode;
+
+                if (responseCode == 200) {
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            sb.append(line);
+                        }
+                        return sb.toString();
+                    }
+                }
+
+                boolean retryable = (responseCode == 429) || (responseCode >= 500 && responseCode < 600);
+                if (!retryable || attempt == MAX_RETRIES) {
+                    throw new RuntimeException("HTTP GET failed with code " + responseCode + " for URL: " + safeUrl);
+                }
+
+                long expBackoff = Math.min(INITIAL_BACKOFF_MS * (1L << attempt), MAX_BACKOFF_MS)
+                        + ThreadLocalRandom.current().nextLong(0, 250);
+                long waitMs = (responseCode == 429)
+                        ? parseRetryAfterMs(conn.getHeaderField("Retry-After"), expBackoff)
+                        : expBackoff;
+
+                logger.warn("OpenAlex HTTP {} for {} (attempt {}/{}). Retrying in {} ms...",
+                        responseCode, safeUrl, attempt + 1, MAX_RETRIES + 1, waitMs);
+                conn.disconnect();
+                Thread.sleep(waitMs);
+            } catch (IOException e) {
+                lastIoException = e;
+                if (conn != null) {
+                    conn.disconnect();
+                }
+                if (attempt == MAX_RETRIES) {
+                    throw new RuntimeException("HTTP GET I/O error after retries for URL: " + safeUrl + " - " + e.getMessage(), e);
+                }
+                long waitMs = Math.min(INITIAL_BACKOFF_MS * (1L << attempt), MAX_BACKOFF_MS)
+                        + ThreadLocalRandom.current().nextLong(0, 250);
+                logger.warn("OpenAlex I/O error for {} (attempt {}/{}): {}. Retrying in {} ms...",
+                        safeUrl, attempt + 1, MAX_RETRIES + 1, e.getMessage(), waitMs);
+                Thread.sleep(waitMs);
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
+
+        if (lastIoException != null) {
+            throw lastIoException;
+        }
+        throw new RuntimeException("HTTP GET failed with code " + lastResponseCode + " for URL: " + safeUrl);
     }
 
     public synchronized JSONObject syncOpenAlexData() {
@@ -190,7 +282,7 @@ public class OpenAlexService {
             logger.info("Starting OpenAlex Institution & Author Data Synchronization...");
 
             // 1. Institution Stats
-            String instJsonStr = fetchUrlContent(OPENALEX_INSTITUTION_URL + "?api_key=" + API_KEY);
+            String instJsonStr = fetchUrlContent(appendApiKey(OPENALEX_INSTITUTION_URL));
             JSONObject instJson = new JSONObject(instJsonStr);
 
             String displayName = instJson.optString("display_name", "Posts and Telecommunications Institute of Technology");
@@ -246,7 +338,7 @@ public class OpenAlexService {
             }
 
             // 4. Authors
-            String authorsJsonStr = fetchUrlContent(OPENALEX_AUTHORS_URL);
+            String authorsJsonStr = fetchUrlContent(appendApiKey(OPENALEX_AUTHORS_URL));
             JSONObject authorsJson = new JSONObject(authorsJsonStr);
             JSONArray authorsArr = authorsJson.optJSONArray("results");
 
@@ -309,7 +401,7 @@ public class OpenAlexService {
                 baseUrl += ",publication_year:" + currentYear; 
             }
 
-            baseUrl += "&per_page=100&select=id,title,publication_year,primary_location,authorships,cited_by_count,primary_topic,doi&api_key=" + API_KEY;
+            baseUrl = appendApiKey(baseUrl + "&per_page=100&select=id,title,publication_year,primary_location,authorships,cited_by_count,primary_topic,doi");
 
             while (true) {
                 pageCount++;

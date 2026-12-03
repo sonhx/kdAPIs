@@ -1,26 +1,23 @@
 package com.khcn.openalex;
 
-import com.microsoft.playwright.Browser;
-import com.microsoft.playwright.BrowserType;
-import com.microsoft.playwright.BrowserContext;
-import com.microsoft.playwright.Download;
-import com.microsoft.playwright.Page;
-import com.microsoft.playwright.Playwright;
+import com.email.SendMailTLS;
+import com.notification.NotificationExtend;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
-import jakarta.annotation.PostConstruct;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,7 +27,12 @@ import java.util.Map;
 public class ScimagoIngestionService {
 
     private static final Logger log = LoggerFactory.getLogger(ScimagoIngestionService.class);
+    private static final String SCIMAGO_DOWNLOAD_URL = "https://www.scimagojr.com/journalrank.php";
+
     private final JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private NotificationExtend notificationExtend;
 
     public ScimagoIngestionService(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
@@ -65,111 +67,201 @@ public class ScimagoIngestionService {
 	}*/
 
     /**
-     * Scheduled annual ingestion on July 1st at 01:00 AM.
+     * Scheduled annual reminder on July 1st at 01:00 AM.
+     * Checks whether SCImago rankings for the prior year have been uploaded;
+     * if not, notifies ADMIN users (in-app + email) with step-by-step guidance.
      */
     @Scheduled(cron = "0 0 1 1 7 *")
-    public void executeAnnualIngestion() {
-        log.info("Starting annual scheduled SCImago dataset ingestion...");
-        int defaultYear = LocalDate.now().getYear() - 1; // SCImago releases data for the prior year
-        syncRankingsForYear(defaultYear);
+    public void notifyAdminsIfScimagoUpdateNeeded() {
+        int expectedYear = LocalDate.now().getYear() - 1;
+        log.info("Checking SCImago dataset freshness for expected year {}...", expectedYear);
+
+        try {
+            Integer countForYear = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM scimago_rankings WHERE ranking_year = ?",
+                Integer.class, expectedYear
+            );
+            if (countForYear != null && countForYear > 0) {
+                log.info("SCImago dataset for year {} is already present ({} records). No reminder needed.", expectedYear, countForYear);
+                return;
+            }
+
+            // Avoid duplicate notifications within 30 days
+            Integer recentAlerts = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM notifications WHERE notification_code = 'SCIMAGO_UPDATE_DUE' AND entity_id = ? AND created_at > DATEADD(day, -30, GETDATE())",
+                Integer.class, String.valueOf(expectedYear)
+            );
+            if (recentAlerts != null && recentAlerts > 0) {
+                log.info("SCImago update reminder for year {} was already sent within the last 30 days.", expectedYear);
+                return;
+            }
+
+            dispatchScimagoUpdateNotifications(expectedYear);
+        } catch (Exception e) {
+            log.error("Error while checking/notifying SCImago dataset update: {}", e.getMessage(), e);
+        }
     }
 
     /**
-     * Manually triggers SCImago dataset ingestion with an optional year target.
-     * If the year target is null, the parser will attempt to extract it from headers or fall back to previous calendar year.
+     * Sends both in-app notification and email to ADMIN users with download/upload guidance.
      */
-    public synchronized String executeManualIngestion(Integer targetYear) {
-        log.info("Manual SCImago dataset ingestion triggered. Requested target year: {}", targetYear);
-        int defaultYear = targetYear != null ? targetYear : (LocalDate.now().getYear() - 1);
-        return syncRankingsForYear(defaultYear);
-    }
+    public void dispatchScimagoUpdateNotifications(int expectedYear) {
+        String title = "Cập nhật dữ liệu xếp hạng tạp chí SCImago năm " + expectedYear;
+        String inAppMessage =
+            "Dữ liệu xếp hạng tạp chí SCImago (SJR Q1-Q4) cho năm " + expectedYear + " chưa có trong hệ thống. " +
+            "Hướng dẫn cập nhật: (1) Truy cập " + SCIMAGO_DOWNLOAD_URL + " và chọn năm " + expectedYear + "; " +
+            "(2) Nhấn 'Download data' để tải tệp CSV (scimagojr " + expectedYear + ".csv); " +
+            "(3) Vào trang Nhập liệu KPI -> chỉ số N3.08 (hoặc mục Cập nhật dữ liệu SCImago) để tải tệp CSV lên hệ thống.";
 
-    private String syncRankingsForYear(int defaultYear) {
-        Path downloadedFile = downloadScimagoCsv();
-        if (downloadedFile == null || !Files.exists(downloadedFile)) {
-            String errorMsg = "Aborting ingestion: Failed to download SCImago CSV file.";
-            log.error(errorMsg);
-            return errorMsg;
+        // 1. In-app notification to ADMIN role
+        try {
+            notificationExtend.dispatchNotification(
+                "SCIMAGO_UPDATE_DUE",
+                "KHCN",
+                "warning",
+                title,
+                inAppMessage,
+                "ADMIN",
+                null,
+                "SCIMAGO",
+                String.valueOf(expectedYear),
+                "/kpi-input?code=N3.08",
+                "SYSTEM",
+                null
+            );
+            log.info("Dispatched in-app SCImago update notification for year {} to ADMIN users.", expectedYear);
+        } catch (Exception e) {
+            log.error("Failed to dispatch in-app SCImago notification: {}", e.getMessage(), e);
         }
 
+        // 2. Email notification to ADMIN users
         try {
-            List<JournalRecord> records = parseAndNormalizeCsv(downloadedFile, defaultYear);
+            List<String> adminEmails = jdbcTemplate.queryForList(
+                "SELECT DISTINCT u.Email FROM users u " +
+                "WHERE (UPPER(u.role_code) = 'ADMIN' OR u.Type = 1 OR u.Email = 'admin@ptit.edu.vn') " +
+                "  AND u.Email IS NOT NULL AND u.Email <> '' " +
+                "  AND (u.IsDeleted IS NULL OR u.IsDeleted = '0')",
+                String.class
+            );
+
+            if (adminEmails == null || adminEmails.isEmpty()) {
+                log.warn("No ADMIN email addresses found for SCImago update reminder.");
+                return;
+            }
+
+            String emailHtml =
+                "<div style='font-family: Arial, sans-serif; line-height: 1.6; color: #1e293b;'>" +
+                "<h3 style='color: #0f172a;'>" + title + "</h3>" +
+                "<p>Hệ thống QA-IMS chưa có dữ liệu xếp hạng tạp chí <strong>SCImago (SJR Q1–Q4)</strong> cho năm <strong>" + expectedYear + "</strong> (phục vụ tính chỉ số <strong>N3.08</strong>).</p>" +
+                "<p><strong>Hướng dẫn cập nhật (khoảng 1 phút):</strong></p>" +
+                "<ol>" +
+                "<li>Truy cập trang chính thức của SCImago: <a href='" + SCIMAGO_DOWNLOAD_URL + "'>" + SCIMAGO_DOWNLOAD_URL + "</a></li>" +
+                "<li>Chọn năm xếp hạng <strong>" + expectedYear + "</strong> (nếu chưa mặc định), sau đó nhấn nút <strong>\"Download data\"</strong> để tải tệp CSV (<code>scimagojr " + expectedYear + ".csv</code>).</li>" +
+                "<li>Đăng nhập hệ thống QA-IMS bằng tài khoản <strong>ADMIN</strong>, mở mục <strong>Nhập liệu KPI → N3.08</strong> và tải tệp CSV vừa tải về vào khung <em>Cập nhật dữ liệu SCImago</em>.</li>" +
+                "</ol>" +
+                "<p style='font-size: 12px; color: #64748b;'>Lưu ý: Dữ liệu SCImago được cấp phép theo CC BY-NC-SA và chỉ cập nhật 1 lần/năm. Hệ thống sử dụng quy trình tải lên thủ công để tuân thủ điều khoản sử dụng của SCImago.</p>" +
+                "</div>";
+
+            SendMailTLS mailer = new SendMailTLS();
+            for (String email : adminEmails) {
+                try {
+                    mailer.tlsmain(email.trim(), "[QA-IMS] " + title, emailHtml);
+                    log.info("Sent SCImago update reminder email to {}", email.trim());
+                } catch (Exception mailEx) {
+                    log.warn("Failed to send SCImago reminder email to {}: {}", email, mailEx.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            log.error("Error querying/sending ADMIN emails for SCImago reminder: {}", e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Ingests an admin-uploaded SCImago CSV file into scimago_rankings.
+     */
+    public synchronized JSONObject ingestUploadedCsv(InputStream csvStream, String originalFilename, Integer targetYear) {
+        JSONObject res = new JSONObject();
+        int defaultYear = targetYear != null ? targetYear : (LocalDate.now().getYear() - 1);
+
+        try {
+            List<JournalRecord> records = parseAndNormalizeCsv(csvStream, defaultYear);
             if (records.isEmpty()) {
-                String warningMsg = "No records extracted from SCImago CSV.";
-                log.warn(warningMsg);
-                return warningMsg;
+                res.put("status", "ERROR");
+                res.put("message", "Không tìm thấy bản ghi tạp chí hợp lệ nào trong tệp CSV. Vui lòng kiểm tra lại đúng định dạng tệp tải từ scimagojr.com (phân tách bằng dấu ';', có cột Title, Issn, SJR Best Quartile).");
+                return res;
             }
 
             int detectedYear = records.get(0).rankingYear();
-            log.info("Extracted {} normalized journal-ISSN entries for year {}.", records.size(), detectedYear);
+            log.info("Extracted {} normalized journal-ISSN entries for year {} from uploaded file '{}'.",
+                    records.size(), detectedYear, originalFilename);
 
             batchUpsertToSqlServer(records);
-            String successMsg = "Successfully completed SCImago dataset ingestion. Synced " + records.size() + " entries for year " + detectedYear;
-            log.info(successMsg);
-            return successMsg;
 
+            String successMsg = "Cập nhật dữ liệu SCImago thành công: đã đồng bộ " + records.size() + " bản ghi tạp chí cho năm " + detectedYear + ".";
+            log.info(successMsg);
+
+            res.put("status", "SUCCESS");
+            res.put("rankingYear", detectedYear);
+            res.put("recordsSynced", records.size());
+            res.put("message", successMsg);
+            return res;
         } catch (Exception e) {
-            log.error("Error occurred while processing SCImago CSV", e);
-            return "Ingestion failed with error: " + e.getMessage();
-        } finally {
-            try {
-                Files.deleteIfExists(downloadedFile);
-            } catch (Exception ignored) {}
+            log.error("Error occurred while processing uploaded SCImago CSV '{}'", originalFilename, e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi xử lý tệp CSV SCImago: " + e.getMessage());
+            return res;
         }
     }
 
-    private Path downloadScimagoCsv() {
-        try (Playwright playwright = Playwright.create()) {
-            log.info("Launching Playwright browser to download SCImago CSV...");
-            
-            boolean headless = true;
-            String os = System.getProperty("os.name").toLowerCase();
-            if (os.contains("win")) {
-                headless = false; // Dev environment: run headfully to bypass Cloudflare
-                log.info("Windows detected: running Playwright in headful mode.");
+    /**
+     * Returns current SCImago dataset status and step-by-step update guidance.
+     */
+    public JSONObject getScimagoStatus() {
+        JSONObject res = new JSONObject();
+        int expectedYear = LocalDate.now().getYear() - 1;
+
+        try {
+            Map<String, Object> summary = jdbcTemplate.queryForMap(
+                "SELECT MAX(ranking_year) AS latest_year, COUNT(*) AS total_records, MAX(created_at) AS last_updated FROM scimago_rankings"
+            );
+            Integer latestYear = summary.get("latest_year") != null ? ((Number) summary.get("latest_year")).intValue() : null;
+            int totalRecords = summary.get("total_records") != null ? ((Number) summary.get("total_records")).intValue() : 0;
+            Object lastUpdated = summary.get("last_updated");
+
+            Integer latestYearRecords = 0;
+            if (latestYear != null) {
+                latestYearRecords = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM scimago_rankings WHERE ranking_year = ?",
+                    Integer.class, latestYear
+                );
             }
 
-            Browser browser = playwright.chromium().launch(
-                new BrowserType.LaunchOptions()
-                    .setHeadless(headless)
-                    .setArgs(List.of("--disable-blink-features=AutomationControlled"))
-            );
+            boolean needsUpdate = (latestYear == null || latestYear < expectedYear);
 
-            // Create context with a realistic user agent
-            BrowserContext context = browser.newContext(
-                new Browser.NewContextOptions()
-                    .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            );
+            res.put("status", "SUCCESS");
+            res.put("latestYear", latestYear != null ? latestYear : JSONObject.NULL);
+            res.put("latestYearRecords", latestYearRecords != null ? latestYearRecords : 0);
+            res.put("expectedYear", expectedYear);
+            res.put("totalRecords", totalRecords);
+            res.put("lastUpdated", lastUpdated != null ? lastUpdated.toString() : JSONObject.NULL);
+            res.put("needsUpdate", needsUpdate);
+            res.put("downloadUrl", SCIMAGO_DOWNLOAD_URL);
+            res.put("attribution", "SCImago Journal & Country Rank (CC BY-NC-SA)");
 
-            Page page = context.newPage();
-            page.setDefaultNavigationTimeout(90000); // 90 seconds timeout for slower networks
-
-            log.info("Navigating to SCImago Journal Rank page...");
-            page.navigate("https://www.scimagojr.com/journalrank.php");
-
-            // Wait a brief moment to ensure page has settled
-            page.waitForTimeout(5000);
-
-            log.info("Clicking download link...");
-            // Trigger and catch file download
-            Download download = page.waitForDownload(() -> {
-                page.click("a[href*='out=xls']");
-            });
-
-            Path tempFile = Files.createTempFile("scimagojr_", ".csv");
-            download.saveAs(tempFile);
-            browser.close();
-
-            log.info("Downloaded SCImago CSV to temp path: {}", tempFile);
-            return tempFile;
-
+            JSONArray steps = new JSONArray();
+            steps.put("Truy cập trang chính thức SCImago Journal Rank: " + SCIMAGO_DOWNLOAD_URL);
+            steps.put("Chọn năm xếp hạng cần cập nhật (mặc định năm " + expectedYear + ") và nhấn nút \"Download data\" để tải tệp CSV.");
+            steps.put("Chọn tệp CSV vừa tải (scimagojr " + expectedYear + ".csv) và nhấn \"Tải lên & Cập nhật\" ngay bên dưới.");
+            res.put("guidanceSteps", steps);
         } catch (Exception e) {
-            log.error("Playwright automation failed during download", e);
-            return null;
+            log.error("Error fetching SCImago status: {}", e.getMessage(), e);
+            res.put("status", "ERROR");
+            res.put("message", e.getMessage());
         }
+        return res;
     }
 
-    private List<JournalRecord> parseAndNormalizeCsv(Path csvPath, int defaultYear) throws Exception {
+    private List<JournalRecord> parseAndNormalizeCsv(InputStream csvStream, int defaultYear) throws Exception {
         List<JournalRecord> recordList = new ArrayList<>();
 
         CSVFormat csvFormat = CSVFormat.DEFAULT.builder()
@@ -181,7 +273,7 @@ public class ScimagoIngestionService {
                 .setTrim(true)
                 .build();
 
-        try (Reader reader = new InputStreamReader(Files.newInputStream(csvPath), StandardCharsets.UTF_8);
+        try (Reader reader = new InputStreamReader(csvStream, StandardCharsets.UTF_8);
              CSVParser csvParser = new CSVParser(reader, csvFormat)) {
 
             Map<String, Integer> headerMap = csvParser.getHeaderMap();

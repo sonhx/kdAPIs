@@ -140,6 +140,33 @@ public class KpiN308CalculationService {
             // Get or create period_instance ID for current period
             int periodId = kpiExtendService.getOrCreatePeriodInstance(cycleId, cycleType, refDate);
 
+            // Check if manual/Excel data exists in dbo.kpi_n308_prestigious_papers_summary for this period (manual overrides auto)
+            try {
+                String periodCodeForCheck = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 period_code FROM dbo.period_instances WHERE period_id = ?",
+                    String.class, periodId
+                );
+                if (periodCodeForCheck != null && !periodCodeForCheck.isBlank()) {
+                    String normalizedSy = periodCodeForCheck.replace("SCHOOLYEAR_", "").trim();
+                    Integer manualCount = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(1) FROM dbo.kpi_n308_prestigious_papers_summary WHERE period_code = ? OR period_code = ? OR school_year = ?",
+                        Integer.class, periodCodeForCheck, "SCHOOLYEAR_" + normalizedSy, normalizedSy
+                    );
+                    if (manualCount != null && manualCount > 0) {
+                        log.info("Auto-sync IGNORED for KPI N3.08 period {} ({}): Manual/Excel entry exists in kpi_n308_prestigious_papers_summary.", periodId, periodCodeForCheck);
+                        result.put("status", "SUCCESS");
+                        result.put("skipped", true);
+                        result.put("kpi_code", "N3.08");
+                        result.put("kpi_id", kpiId);
+                        result.put("period_id", periodId);
+                        result.put("message", "Kỳ " + periodCodeForCheck + " đã có dữ liệu kê khai thủ công/Excel nên bỏ qua đồng bộ tự động OpenAlex & SCImago.");
+                        return result;
+                    }
+                }
+            } catch (Exception checkEx) {
+                log.debug("Manual override table check skipped for N3.08: {}", checkEx.getMessage());
+            }
+
             // 2. Count total research papers from openalex_works
             String totalWorksSql = "SELECT COUNT(*) FROM openalex_works";
             Integer totalWorks = jdbcTemplate.queryForObject(totalWorksSql, Integer.class);
