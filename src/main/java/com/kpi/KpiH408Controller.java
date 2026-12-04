@@ -377,6 +377,224 @@ public class KpiH408Controller {
     }
 
     /**
+     * GET /api/kpi/h408/analytics
+     * Aggregated analytics for H4.08 detail view in /qa-dashboard/category:
+     *  1. Ratio by major (Ngành học) over unique latest responders
+     *  2. Time-to-employment distribution (among "Đã có việc làm")
+     *  3. Monthly income distribution (among "Đã có việc làm")
+     */
+    @GetMapping("/analytics")
+    public ResponseEntity<String> getAnalytics(
+        @RequestParam(value = "period", required = false) String period
+    ) {
+        JSONObject res = new JSONObject();
+        try {
+            PeriodInfo requested = normalizePeriod(period, null);
+            String targetPeriod = requested.periodCode;
+            String targetLabel = requested.label;
+
+            // Check if requested period exists; if not, fall back to latest available period in summary
+            List<Map<String, Object>> summaryList = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, report_period_label, total_responders, employed_within_12m_count, " +
+                "over_12m_count, blank_time_count, under_3m_count, from_3_to_6m_count, from_6_to_12m_count, " +
+                "other_time_count, employment_rate, duplicate_ignored_count, source_mode, file_name " +
+                "FROM dbo.kpi_h408_employment_summary WHERE period_code = ? ORDER BY id DESC",
+                targetPeriod
+            );
+
+            if (summaryList.isEmpty()) {
+                summaryList = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 period_code, report_period_label, total_responders, employed_within_12m_count, " +
+                    "over_12m_count, blank_time_count, under_3m_count, from_3_to_6m_count, from_6_to_12m_count, " +
+                    "other_time_count, employment_rate, duplicate_ignored_count, source_mode, file_name " +
+                    "FROM dbo.kpi_h408_employment_summary ORDER BY report_period_label DESC, id DESC"
+                );
+            }
+
+            if (summaryList.isEmpty()) {
+                res.put("status", "SUCCESS");
+                res.put("has_data", false);
+                res.put("by_major", new JSONArray());
+                res.put("by_time_to_employment", new JSONArray());
+                res.put("by_monthly_income", new JSONArray());
+                return ResponseEntity.ok(res.toString());
+            }
+
+            Map<String, Object> sumRow = summaryList.get(0);
+            targetPeriod = String.valueOf(sumRow.get("period_code"));
+            targetLabel = String.valueOf(sumRow.get("report_period_label"));
+
+            int totalResp = sumRow.get("total_responders") instanceof Number ? ((Number) sumRow.get("total_responders")).intValue() : 0;
+            int empWithin12m = sumRow.get("employed_within_12m_count") instanceof Number ? ((Number) sumRow.get("employed_within_12m_count")).intValue() : 0;
+            int over12m = sumRow.get("over_12m_count") instanceof Number ? ((Number) sumRow.get("over_12m_count")).intValue() : 0;
+            int blankCnt = sumRow.get("blank_time_count") instanceof Number ? ((Number) sumRow.get("blank_time_count")).intValue() : 0;
+            int notEmployedCnt = Math.max(0, totalResp - (empWithin12m + over12m + blankCnt));
+
+            JSONObject summaryObj = new JSONObject();
+            summaryObj.put("period_code", targetPeriod);
+            summaryObj.put("report_period_label", targetLabel);
+            summaryObj.put("total_responders", totalResp);
+            summaryObj.put("employed_within_12m_count", empWithin12m);
+            summaryObj.put("over_12m_count", over12m);
+            summaryObj.put("blank_time_count", blankCnt);
+            summaryObj.put("not_employed_count", notEmployedCnt);
+            summaryObj.put("employment_rate", sumRow.get("employment_rate"));
+            summaryObj.put("duplicate_ignored_count", sumRow.get("duplicate_ignored_count"));
+
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT major, employment_status, time_to_employment_code, monthly_income " +
+                "FROM dbo.alumni_responses " +
+                "WHERE period_code = ? AND is_latest_by_sid = 1",
+                targetPeriod
+            );
+
+            // 1. Group by major
+            Map<String, int[]> majorStats = new LinkedHashMap<>(); // [total, employedWithin12m]
+            // 2. Time to employment (employed only)
+            Map<String, Integer> timeCounts = new LinkedHashMap<>();
+            timeCounts.put("UNDER_3M", 0);
+            timeCounts.put("FROM_3_TO_6M", 0);
+            timeCounts.put("FROM_6_TO_12M", 0);
+            timeCounts.put("OVER_12M", 0);
+            // 3. Monthly income (employed only, ordered)
+            Map<String, Integer> incomeCounts = new LinkedHashMap<>();
+            incomeCounts.put("Dưới 6 triệu", 0);
+            incomeCounts.put("6-10 triệu", 0);
+            incomeCounts.put("10-15 triệu", 0);
+            incomeCounts.put("15-20 triệu", 0);
+            incomeCounts.put("Trên 20 triệu", 0);
+
+            int employedTotal = 0;
+            int employedWithIncome = 0;
+
+            for (Map<String, Object> r : rows) {
+                String major = r.get("major") != null ? String.valueOf(r.get("major")).trim() : "";
+                if (major.isEmpty()) major = "Chưa xác định";
+                String empStatus = r.get("employment_status") != null ? String.valueOf(r.get("employment_status")) : "";
+                String timeCode = r.get("time_to_employment_code") != null ? String.valueOf(r.get("time_to_employment_code")) : "BLANK";
+                String incomeRaw = r.get("monthly_income") != null ? String.valueOf(r.get("monthly_income")).trim() : "";
+
+                boolean employed = isCurrentlyEmployed(empStatus);
+                boolean counted12m = employed && isCountedEmployedWithin12m(empStatus, timeCode);
+
+                int[] stat = majorStats.computeIfAbsent(major, k -> new int[2]);
+                stat[0]++;
+                if (counted12m) stat[1]++;
+
+                if (employed) {
+                    employedTotal++;
+                    if (timeCounts.containsKey(timeCode)) {
+                        timeCounts.put(timeCode, timeCounts.get(timeCode) + 1);
+                    }
+                    String incomeBracket = normalizeIncomeBracket(incomeRaw);
+                    if (incomeBracket != null) {
+                        incomeCounts.put(incomeBracket, incomeCounts.getOrDefault(incomeBracket, 0) + 1);
+                        employedWithIncome++;
+                    }
+                }
+            }
+
+            // Build sorted by_major array (descending by rate, then by total)
+            List<Map.Entry<String, int[]>> majorEntries = new ArrayList<>(majorStats.entrySet());
+            majorEntries.sort((a, b) -> {
+                double rateA = a.getValue()[0] > 0 ? (a.getValue()[1] * 100.0 / a.getValue()[0]) : 0.0;
+                double rateB = b.getValue()[0] > 0 ? (b.getValue()[1] * 100.0 / b.getValue()[0]) : 0.0;
+                int cmp = Double.compare(rateB, rateA);
+                return cmp != 0 ? cmp : Integer.compare(b.getValue()[0], a.getValue()[0]);
+            });
+
+            JSONArray byMajorArr = new JSONArray();
+            for (Map.Entry<String, int[]> e : majorEntries) {
+                int tot = e.getValue()[0];
+                int emp = e.getValue()[1];
+                JSONObject obj = new JSONObject();
+                obj.put("major", e.getKey());
+                obj.put("short_label", shortenMajorLabel(e.getKey()));
+                obj.put("total", tot);
+                obj.put("employed_within_12m", emp);
+                obj.put("rate", calcRate(emp, tot));
+                byMajorArr.put(obj);
+            }
+
+            // Build by_time_to_employment array
+            Map<String, String> timeLabels = Map.of(
+                "UNDER_3M", "Dưới 3 tháng",
+                "FROM_3_TO_6M", "3–6 tháng",
+                "FROM_6_TO_12M", "6–12 tháng",
+                "OVER_12M", "Trên 12 tháng"
+            );
+            JSONArray byTimeArr = new JSONArray();
+            for (Map.Entry<String, Integer> e : timeCounts.entrySet()) {
+                JSONObject obj = new JSONObject();
+                obj.put("code", e.getKey());
+                obj.put("label", timeLabels.getOrDefault(e.getKey(), e.getKey()));
+                obj.put("count", e.getValue());
+                obj.put("percentage", calcRate(e.getValue(), employedTotal));
+                byTimeArr.put(obj);
+            }
+
+            // Build by_monthly_income array
+            JSONArray byIncomeArr = new JSONArray();
+            for (Map.Entry<String, Integer> e : incomeCounts.entrySet()) {
+                JSONObject obj = new JSONObject();
+                obj.put("bracket", e.getKey());
+                obj.put("count", e.getValue());
+                obj.put("percentage", calcRate(e.getValue(), employedWithIncome));
+                byIncomeArr.put(obj);
+            }
+
+            res.put("status", "SUCCESS");
+            res.put("has_data", !rows.isEmpty());
+            res.put("summary", summaryObj);
+            res.put("employed_total", employedTotal);
+            res.put("by_major", byMajorArr);
+            res.put("by_time_to_employment", byTimeArr);
+            res.put("by_monthly_income", byIncomeArr);
+            return ResponseEntity.ok(res.toString());
+        } catch (Exception e) {
+            log.error("Error computing H4.08 analytics", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi tải biểu đồ phân tích H4.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(res.toString());
+        }
+    }
+
+    private String shortenMajorLabel(String major) {
+        if (major == null) return "";
+        String norm = normalizeText(major);
+        if (norm.contains("cong nghe thong tin") && norm.contains("he thong thong tin")) {
+            return "CNTT / HTTT / KHMT";
+        }
+        if (norm.contains("truyen thong da phuong tien")) {
+            return "Truyền thông ĐPT";
+        }
+        if (norm.contains("cong nghe da phuong tien")) {
+            return "Công nghệ ĐPT";
+        }
+        if (norm.contains("thuong mai dien tu")) {
+            return "Thương mại điện tử";
+        }
+        if (norm.contains("quan tri kinh doanh")) {
+            return "Quản trị kinh doanh";
+        }
+        if (norm.contains("dien tu vien thong")) {
+            return "Điện tử Viễn thông";
+        }
+        return major.length() > 26 ? major.substring(0, 24) + "…" : major;
+    }
+
+    private String normalizeIncomeBracket(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        String norm = normalizeText(raw);
+        if (norm.contains("duoi 6") || norm.contains("< 6")) return "Dưới 6 triệu";
+        if (norm.contains("6-10") || norm.contains("6 - 10")) return "6-10 triệu";
+        if (norm.contains("10-15") || norm.contains("10 - 15")) return "10-15 triệu";
+        if (norm.contains("15-20") || norm.contains("15 - 20")) return "15-20 triệu";
+        if (norm.contains("tren 20") || norm.contains("> 20")) return "Trên 20 triệu";
+        return null;
+    }
+
+    /**
      * GET /api/kpi/h408/data
      * Fetch stored H4.08 summary rows and sanitized alumni_responses for the active period.
      */
