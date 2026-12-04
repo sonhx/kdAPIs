@@ -357,14 +357,19 @@ public class KpiT103Controller {
             List<Map<String, Object>> summaryRows = jdbcTemplate.queryForList(summarySql, normalizedPeriod, period);
 
             // Fallback: match by year
+            String resolvedPeriod = normalizedPeriod;
             if (summaryRows.isEmpty()) {
                 Matcher syM = Pattern.compile("(20\\d\\d)[-_](20\\d\\d)").matcher(period);
                 if (syM.find()) {
                     String pattern = "%" + syM.group(1) + "-" + syM.group(2) + "%";
-                    summaryRows = jdbcTemplate.queryForList(
-                        summarySql.replace("WHERE period_code = ? OR period_code = ?", "WHERE period_code LIKE ?"),
-                        pattern
+                    List<String> matchedPeriods = jdbcTemplate.queryForList(
+                        "SELECT TOP 1 period_code FROM dbo.kpi_t103_graduation_data WHERE period_code LIKE ? ORDER BY id DESC",
+                        String.class, pattern
                     );
+                    if (!matchedPeriods.isEmpty()) {
+                        resolvedPeriod = matchedPeriods.get(0);
+                        summaryRows = jdbcTemplate.queryForList(summarySql, resolvedPeriod, resolvedPeriod);
+                    }
                 }
             }
 
@@ -373,7 +378,8 @@ public class KpiT103Controller {
                 String latestSql = "SELECT TOP 1 period_code FROM dbo.kpi_t103_graduation_data ORDER BY id DESC";
                 List<String> latestPeriods = jdbcTemplate.queryForList(latestSql, String.class);
                 if (!latestPeriods.isEmpty()) {
-                    summaryRows = jdbcTemplate.queryForList(summarySql, latestPeriods.get(0), latestPeriods.get(0));
+                    resolvedPeriod = latestPeriods.get(0);
+                    summaryRows = jdbcTemplate.queryForList(summarySql, resolvedPeriod, resolvedPeriod);
                 }
             }
 
@@ -383,14 +389,14 @@ public class KpiT103Controller {
                 return ResponseEntity.ok(result.toString());
             }
 
-            // Fetch major breakdown
+            // Fetch major breakdown for the exact resolved period
             String majorSql =
                 "SELECT campus, faculty_group, major_code, major_name, initial_students, final_students, " +
                 "       eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial " +
                 "FROM dbo.kpi_t103_major_breakdown " +
                 "WHERE period_code = ? OR period_code = ? " +
                 "ORDER BY campus, major_code";
-            List<Map<String, Object>> majorRows = jdbcTemplate.queryForList(majorSql, normalizedPeriod, period);
+            List<Map<String, Object>> majorRows = jdbcTemplate.queryForList(majorSql, resolvedPeriod, period);
 
             // Populate JSON
             JSONObject campusJson = new JSONObject();
