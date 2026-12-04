@@ -1,0 +1,1096 @@
+package com.kpi;
+
+import jakarta.annotation.PostConstruct;
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.usermodel.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.BatchPreparedStatementSetter;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.io.*;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.sql.Types;
+import java.text.Normalizer;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.Year;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * KpiH408Controller - REST endpoints for Alumni Survey Responses & KPI H4.08
+ * "Tỷ lệ SV có việc làm sau 12 tháng tốt nghiệp"
+ *
+ * Data model:
+ *  - dbo.alumni_responses: Shared, privacy-safe alumni survey responses table
+ *    (excludes Email Address, Email, Phone Number, and Date of Birth; retains SID).
+ *    Ready for both Excel/CSV upload now and S-Link survey sync in the future.
+ *  - dbo.kpi_h408_employment_summary: Per-period aggregated KPI H4.08 summary.
+ *
+ * Calculation rules:
+ *  - Deduplicate by normalized SID: keep only the latest submission (by Timestamp,
+ *    tie-breaking by later row order) and ignore older duplicates.
+ *  - Column "Thời gian tìm được việc làm sau tốt nghiệp" (handles typos like "tím"):
+ *    - Exclude "Trên 12 tháng" and blank values from the numerator.
+ *    - H4.08 (%) = employed_within_12m_count / total_unique_responders * 100.
+ */
+@RestController
+@RequestMapping({"/api/kpi/h408", "/kpi/h408"})
+public class KpiH408Controller {
+
+    private static final Logger log = LoggerFactory.getLogger(KpiH408Controller.class);
+    private static final String TEMPLATE_FILENAME = "mau_h408_khao_sat_viec_lam_cuu_sv.xlsx";
+    private static final DateTimeFormatter DISPLAY_DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private static final List<DateTimeFormatter> PARSE_DT_FMTS = List.of(
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
+        DateTimeFormatter.ofPattern("yyyy-MM-dd H:mm:ss"),
+        DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss"),
+        DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss"),
+        DateTimeFormatter.ofPattern("d/M/yyyy H:mm:ss"),
+        DateTimeFormatter.ofPattern("M/d/yyyy H:mm:ss"),
+        DateTimeFormatter.ofPattern("MM/dd/yyyy HH:mm:ss"),
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
+    );
+
+    private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
+        DateTimeFormatter.ofPattern("yyyy-MM-dd"),
+        DateTimeFormatter.ofPattern("dd/MM/yyyy"),
+        DateTimeFormatter.ofPattern("d/M/yyyy"),
+        DateTimeFormatter.ofPattern("M/d/yyyy")
+    );
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @PostConstruct
+    public void init() {
+        // Tables dbo.alumni_responses and dbo.kpi_h408_employment_summary are managed via migration V78.
+    }
+
+    private static class PeriodInfo {
+        final String periodCode;
+        final String label;
+
+        PeriodInfo(String periodCode, String label) {
+            this.periodCode = periodCode;
+            this.label = label;
+        }
+    }
+
+    private static class AlumniRow {
+        int rowOrder;
+        LocalDateTime submittedAt;
+        String sidRaw;
+        String sidNormalized;
+        boolean isLatestBySid = true;
+        String gender;
+        String educationLevel;
+        String major;
+        String graduationYear;
+        String trainingMode;
+        String campus;
+        String employmentStatus;
+        String timeToEmployment;
+        String timeToEmploymentCode = "BLANK";
+        String jobSource;
+        String monthlyIncome;
+        String employerType;
+        String jobRelevance;
+        String knowledgeUsefulness;
+        String knowledgeUsefulness2;
+        String ratingsJson;
+        BigDecimal avgSatisfactionScore;
+        String mostSatisfiedFeedback;
+        String improvementFeedback;
+        String otherSuggestions;
+    }
+
+    private PeriodInfo normalizePeriod(String raw, String fallbackPeriod) {
+        String candidate = (raw != null && !raw.trim().isEmpty()) ? raw.trim() : fallbackPeriod;
+        if (candidate == null || candidate.trim().isEmpty()) {
+            String yr = String.valueOf(Year.now().getValue());
+            return new PeriodInfo("ANNUAL_" + yr, yr);
+        }
+
+        String clean = candidate.trim();
+        Matcher syMatcher = Pattern.compile("(\\d{4})\\s*[-_–]\\s*(\\d{4})").matcher(clean);
+        if (syMatcher.find()) {
+            String sy = syMatcher.group(1) + "-" + syMatcher.group(2);
+            return new PeriodInfo("SCHOOLYEAR_" + sy, sy);
+        }
+
+        Matcher yrMatcher = Pattern.compile("(20\\d{2}|19\\d{2})").matcher(clean);
+        if (yrMatcher.find()) {
+            String yr = yrMatcher.group(1);
+            return new PeriodInfo("ANNUAL_" + yr, yr);
+        }
+
+        return new PeriodInfo(clean.toUpperCase(Locale.ROOT), clean);
+    }
+
+    private String normalizeText(String s) {
+        if (s == null) return "";
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD);
+        return n.replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('đ', 'd')
+                .replace('Đ', 'D')
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
+    private String normalizeSid(String raw) {
+        if (raw == null) return null;
+        String cleaned = raw.trim().replaceAll("\\s+", " ");
+        if (cleaned.isEmpty()) return null;
+        return cleaned.toUpperCase(Locale.ROOT);
+    }
+
+    private boolean isPiiHeader(String normHeader) {
+        return normHeader.contains("email")
+            || normHeader.contains("e-mail")
+            || normHeader.contains("dien thoai")
+            || normHeader.contains("phone")
+            || normHeader.contains("ngay sinh")
+            || normHeader.contains("dob")
+            || normHeader.contains("date of birth")
+            || normHeader.contains("birth");
+    }
+
+    private String classifyTimeToEmployment(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "BLANK";
+        String norm = normalizeText(raw);
+        if (norm.isEmpty()) return "BLANK";
+
+        // Excluded category: "Trên 12 tháng"
+        if (norm.contains("tren 12") || norm.contains("> 12") || norm.contains(">12") || norm.contains("hon 12")) {
+            return "OVER_12M";
+        }
+        if (norm.contains("duoi 3") || norm.contains("< 3") || norm.contains("<3")) {
+            return "UNDER_3M";
+        }
+        if (norm.contains("3-6") || norm.contains("3 - 6") || norm.contains("3 den 6") || norm.contains("tu 3")) {
+            return "FROM_3_TO_6M";
+        }
+        if (norm.contains("6-12") || norm.contains("6 - 12") || norm.contains("6 den 12") || norm.contains("tu 6")) {
+            return "FROM_6_TO_12M";
+        }
+        return "OTHER";
+    }
+
+    private boolean isCurrentlyEmployed(String employmentStatus) {
+        if (employmentStatus == null || employmentStatus.trim().isEmpty()) return false;
+        String norm = normalizeText(employmentStatus);
+        return norm.equals("da co viec lam") || norm.contains("da co viec lam");
+    }
+
+    private boolean isCountedEmployedWithin12m(String employmentStatus, String timeCode) {
+        return isCurrentlyEmployed(employmentStatus)
+            && timeCode != null
+            && !"OVER_12M".equals(timeCode)
+            && !"BLANK".equals(timeCode);
+    }
+
+    private BigDecimal calcRate(int numerator, int denominator) {
+        if (denominator <= 0) return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        return BigDecimal.valueOf(numerator)
+                .multiply(BigDecimal.valueOf(100))
+                .divide(BigDecimal.valueOf(denominator), 2, RoundingMode.HALF_UP);
+    }
+
+    private String truncate(String s, int maxLen) {
+        if (s == null) return null;
+        String trimmed = s.trim();
+        if (trimmed.isEmpty()) return null;
+        return trimmed.length() <= maxLen ? trimmed : trimmed.substring(0, maxLen);
+    }
+
+    private LocalDateTime parseDateTimeString(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        String s = raw.trim().replaceAll("\\s+", " ");
+        for (DateTimeFormatter fmt : PARSE_DT_FMTS) {
+            try {
+                return LocalDateTime.parse(s, fmt);
+            } catch (Exception ignored) {}
+        }
+        for (DateTimeFormatter fmt : PARSE_DATE_FMTS) {
+            try {
+                return LocalDate.parse(s, fmt).atStartOfDay();
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private LocalDateTime getCellDateTime(Cell cell, DataFormatter formatter) {
+        if (cell == null) return null;
+        try {
+            if (cell.getCellType() == CellType.NUMERIC && DateUtil.isCellDateFormatted(cell)) {
+                java.util.Date d = cell.getDateCellValue();
+                if (d != null) {
+                    return d.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime();
+                }
+            }
+        } catch (Exception ignored) {}
+        return parseDateTimeString(getCellString(cell, formatter));
+    }
+
+    private String getCellString(Cell cell, DataFormatter formatter) {
+        if (cell == null) return "";
+        if (cell.getCellType() == CellType.FORMULA) {
+            try {
+                CellType cached = cell.getCachedFormulaResultType();
+                if (cached == CellType.NUMERIC) {
+                    double v = cell.getNumericCellValue();
+                    if (v == Math.floor(v) && !Double.isInfinite(v)) {
+                        return String.valueOf((long) v);
+                    }
+                    return String.valueOf(v);
+                } else if (cached == CellType.STRING) {
+                    return cell.getStringCellValue().trim();
+                } else if (cached == CellType.BOOLEAN) {
+                    return String.valueOf(cell.getBooleanCellValue());
+                }
+            } catch (Exception ignored) {}
+        }
+        return formatter.formatCellValue(cell).trim();
+    }
+
+    private Integer parseLikertScore(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        String s = raw.trim();
+        try {
+            double d = Double.parseDouble(s);
+            int val = (int) Math.round(d);
+            if (val >= 1 && val <= 5 && Math.abs(d - val) < 0.001) {
+                return val;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /**
+     * GET /api/kpi/h408/template
+     * Download sanitized Excel template (without Email, Phone, DoB columns).
+     */
+    @GetMapping("/template")
+    public ResponseEntity<byte[]> downloadTemplate() {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet sheet = wb.createSheet("Khao sat cuu SV (H4.08)");
+
+            CellStyle headerStyle = wb.createCellStyle();
+            Font headerFont = wb.createFont();
+            headerFont.setBold(true);
+            headerFont.setColor(IndexedColors.WHITE.getIndex());
+            headerStyle.setFont(headerFont);
+            headerStyle.setFillForegroundColor(IndexedColors.DARK_TEAL.getIndex());
+            headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            headerStyle.setAlignment(HorizontalAlignment.CENTER);
+            headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            headerStyle.setWrapText(true);
+
+            String[] headers = {
+                "Timestamp",
+                "Số cước công dân/ Mã sinh viên",
+                "Giới tính:",
+                "Trình độ đào tạo:",
+                "Ngành học:",
+                "Năm tốt nghiệp:",
+                "Hình thức đào tạo:",
+                "Cơ sở đào tạo:",
+                "Tình hình việc làm hiện nay",
+                "Thời gian tìm được việc làm sau tốt nghiệp",
+                "Nguồn giúp Anh/Chị có việc làm hiện nay",
+                "Mức thu nhập trung bình tháng hiện nay",
+                "Loại hình cơ quan đang làm việc",
+                "Mức độ phù hợp giữa công việc và ngành đào tạo",
+                "Kiến thức, kỹ năng có được đào tạo có ích cho công việc hiện nay không?",
+                "Những điểm Anh/Chị hài lòng nhất",
+                "Những điểm Học viện cần cải thiện",
+                "Gợi ý, kiến nghị khác"
+            };
+
+            Row hdr = sheet.createRow(0);
+            hdr.setHeightInPoints(32);
+            for (int i = 0; i < headers.length; i++) {
+                Cell c = hdr.createCell(i);
+                c.setCellValue(headers[i]);
+                c.setCellStyle(headerStyle);
+                sheet.setColumnWidth(i, 5800);
+            }
+
+            Row sample = sheet.createRow(1);
+            String[] sampleVals = {
+                "2025-10-24 08:30:00", "B21DCQT122", "Nam", "Đại học", "Quản trị kinh doanh",
+                "2025", "Chính quy", "Cơ sở đào tạo Tp. Hà Nội", "Đã có việc làm",
+                "Dưới 3 tháng", "Trung tâm việc làm", "6-10 triệu", "Doanh nghiệp tư nhân",
+                "Đúng ngành", "Có ích", "Giảng viên nhiệt tình", "Cơ sở vật chất", ""
+            };
+            for (int i = 0; i < sampleVals.length; i++) {
+                sample.createCell(i).setCellValue(sampleVals[i]);
+            }
+
+            XSSFSheet info = wb.createSheet("Huong dan");
+            info.setColumnWidth(0, 24000);
+            String[] notes = {
+                "HƯỚNG DẪN TẢI LÊN DỮ LIỆU KHẢO SÁT CỰU SINH VIÊN (KPI H4.08)",
+                "1. Hệ thống hỗ trợ tải lên trực tiếp file xuất từ Google Forms / S-Link (.xlsx, .xls, .csv).",
+                "2. Để đảm bảo quyền riêng tư, các cột Email, Số điện thoại, Ngày sinh (nếu có trong file) sẽ TỰ ĐỘNG BỊ BỎ QUA và không lưu vào CSDL.",
+                "3. Cột 'Số cước công dân/ Mã sinh viên' (SID) được giữ lại để theo dõi và khử trùng lặp: nếu cùng 1 SID nộp nhiều lần, hệ thống chỉ tính bản ghi mới nhất theo Timestamp.",
+                "4. Cách tính H4.08: Tử số = số phản hồi hợp lệ có 'Tình hình việc làm hiện nay' = 'Đã có việc làm' VÀ cột 'Thời gian tìm được việc làm sau tốt nghiệp' KHÁC 'Trên 12 tháng' và KHÔNG BỎ TRỐNG; Mẫu số = tổng số SV phản hồi duy nhất."
+            };
+            for (int i = 0; i < notes.length; i++) {
+                info.createRow(i).createCell(0).setCellValue(notes[i]);
+            }
+
+            wb.write(out);
+            byte[] data = out.toByteArray();
+
+            HttpHeaders respHeaders = new HttpHeaders();
+            respHeaders.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+            respHeaders.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            respHeaders.setContentLength(data.length);
+            return ResponseEntity.ok().headers(respHeaders).body(data);
+        } catch (Exception e) {
+            log.error("Error generating H4.08 template", e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    /**
+     * GET /api/kpi/h408/data
+     * Fetch stored H4.08 summary rows and sanitized alumni_responses for the active period.
+     */
+    @GetMapping("/data")
+    public ResponseEntity<String> getData(
+        @RequestParam(value = "period", required = false) String period,
+        @RequestParam(value = "include_duplicates", required = false, defaultValue = "false") boolean includeDuplicates
+    ) {
+        JSONObject res = new JSONObject();
+        try {
+            PeriodInfo requested = normalizePeriod(period, null);
+            JSONObject payload = buildDataPayload(requested.periodCode, includeDuplicates);
+            payload.put("status", "SUCCESS");
+            return ResponseEntity.ok(payload.toString());
+        } catch (Exception e) {
+            log.error("Error loading H4.08 data", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi tải dữ liệu H4.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(res.toString());
+        }
+    }
+
+    /**
+     * POST /api/kpi/h408/upload
+     * Upload Excel (.xlsx/.xls) or CSV (.csv) alumni survey file.
+     * Strips PII (Email, Phone, DoB), deduplicates by latest Timestamp per SID,
+     * persists to dbo.alumni_responses and dbo.kpi_h408_employment_summary.
+     */
+    @PostMapping("/upload")
+    @Transactional
+    public ResponseEntity<String> uploadSurveyFile(
+        @RequestParam("file") MultipartFile file,
+        @RequestParam(value = "period", required = false) String period,
+        @RequestParam(value = "user_id", required = false) Integer userId
+    ) {
+        JSONObject res = new JSONObject();
+        if (file == null || file.isEmpty()) {
+            res.put("status", "ERROR");
+            res.put("message", "Vui lòng chọn tệp Excel (.xlsx, .xls) hoặc CSV (.csv) hợp lệ.");
+            return ResponseEntity.badRequest().body(res.toString());
+        }
+
+        try {
+            String fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "alumni_survey.xlsx";
+            String lowerName = fileName.toLowerCase(Locale.ROOT);
+            PeriodInfo pInfo = normalizePeriod(period, null);
+            String batchId = "ALUMNI_H408_" + System.currentTimeMillis();
+
+            List<AlumniRow> parsedRows;
+            if (lowerName.endsWith(".csv")) {
+                parsedRows = parseCsv(file.getInputStream());
+            } else {
+                parsedRows = parseExcel(file.getInputStream());
+            }
+
+            if (parsedRows.isEmpty()) {
+                res.put("status", "ERROR");
+                res.put("message", "Không tìm thấy dòng dữ liệu khảo sát hợp lệ nào trong tệp.");
+                return ResponseEntity.badRequest().body(res.toString());
+            }
+
+            // Deduplicate by normalized SID: keep only the latest submission (by submittedAt, tie-break by rowOrder)
+            int duplicateIgnoredCount = applySidDeduplication(parsedRows);
+
+            // Compute H4.08 metrics over unique latest responders
+            int totalRawRows = parsedRows.size();
+            int totalResponders = 0;
+            int employedWithin12mCount = 0;
+            int notEmployedCount = 0;
+            int over12mCount = 0;
+            int blankTimeCount = 0;
+            int under3mCount = 0;
+            int from3To6mCount = 0;
+            int from6To12mCount = 0;
+            int otherTimeCount = 0;
+
+            for (AlumniRow r : parsedRows) {
+                if (!r.isLatestBySid) continue;
+                totalResponders++;
+                if (!isCurrentlyEmployed(r.employmentStatus)) {
+                    notEmployedCount++;
+                    continue;
+                }
+                String code = r.timeToEmploymentCode;
+                switch (code) {
+                    case "UNDER_3M" -> {
+                        under3mCount++;
+                        employedWithin12mCount++;
+                    }
+                    case "FROM_3_TO_6M" -> {
+                        from3To6mCount++;
+                        employedWithin12mCount++;
+                    }
+                    case "FROM_6_TO_12M" -> {
+                        from6To12mCount++;
+                        employedWithin12mCount++;
+                    }
+                    case "OTHER" -> {
+                        otherTimeCount++;
+                        employedWithin12mCount++;
+                    }
+                    case "OVER_12M" -> over12mCount++;
+                    default -> blankTimeCount++; // BLANK excluded from numerator
+                }
+            }
+
+            BigDecimal employmentRate = calcRate(employedWithin12mCount, totalResponders);
+            String summaryNotes = String.format(
+                "H4.08 (Khảo sát cựu SV - %s): %d/%d SV đã có việc làm trong 12 tháng (%.2f%%). " +
+                "Đã có việc làm: Dưới 3t=%d, 3-6t=%d, 6-12t=%d, Trên 12t=%d, Trống=%d. " +
+                "Chưa có việc/Học tiếp/Khác=%d. Bỏ qua %d bản ghi trùng SID.",
+                fileName, employedWithin12mCount, totalResponders, employmentRate.doubleValue(),
+                under3mCount, from3To6mCount, from6To12mCount, over12mCount, blankTimeCount,
+                notEmployedCount, duplicateIgnoredCount
+            );
+
+            // Replace existing batch data for this period
+            jdbcTemplate.update("DELETE FROM dbo.alumni_responses WHERE period_code = ?", pInfo.periodCode);
+            jdbcTemplate.update("DELETE FROM dbo.kpi_h408_employment_summary WHERE period_code = ?", pInfo.periodCode);
+
+            // Batch insert sanitized responses into shared dbo.alumni_responses
+            String insertRespSql =
+                "INSERT INTO dbo.alumni_responses (" +
+                "period_code, report_period_label, row_order, submitted_at, sid_raw, sid_normalized, is_latest_by_sid, " +
+                "gender, education_level, major, graduation_year, training_mode, campus, " +
+                "employment_status, time_to_employment, time_to_employment_code, job_source, monthly_income, " +
+                "employer_type, job_relevance, knowledge_usefulness, knowledge_usefulness_2, " +
+                "ratings_json, avg_satisfaction_score, most_satisfied_feedback, improvement_feedback, other_suggestions, " +
+                "source_mode, slink_response_id, file_name, batch_id, uploaded_by" +
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'EXCEL_UPLOAD', NULL, ?, ?, ?)";
+
+            jdbcTemplate.batchUpdate(insertRespSql, new BatchPreparedStatementSetter() {
+                @Override
+                public void setValues(PreparedStatement ps, int i) throws SQLException {
+                    AlumniRow r = parsedRows.get(i);
+                    ps.setNString(1, pInfo.periodCode);
+                    ps.setNString(2, pInfo.label);
+                    ps.setInt(3, r.rowOrder);
+                    if (r.submittedAt != null) ps.setTimestamp(4, Timestamp.valueOf(r.submittedAt)); else ps.setNull(4, Types.TIMESTAMP);
+                    setNullableNString(ps, 5, r.sidRaw);
+                    setNullableNString(ps, 6, r.sidNormalized);
+                    ps.setBoolean(7, r.isLatestBySid);
+                    setNullableNString(ps, 8, r.gender);
+                    setNullableNString(ps, 9, r.educationLevel);
+                    setNullableNString(ps, 10, r.major);
+                    setNullableNString(ps, 11, r.graduationYear);
+                    setNullableNString(ps, 12, r.trainingMode);
+                    setNullableNString(ps, 13, r.campus);
+                    setNullableNString(ps, 14, r.employmentStatus);
+                    setNullableNString(ps, 15, r.timeToEmployment);
+                    ps.setNString(16, r.timeToEmploymentCode);
+                    setNullableNString(ps, 17, r.jobSource);
+                    setNullableNString(ps, 18, r.monthlyIncome);
+                    setNullableNString(ps, 19, r.employerType);
+                    setNullableNString(ps, 20, r.jobRelevance);
+                    setNullableNString(ps, 21, r.knowledgeUsefulness);
+                    setNullableNString(ps, 22, r.knowledgeUsefulness2);
+                    setNullableNString(ps, 23, r.ratingsJson);
+                    if (r.avgSatisfactionScore != null) ps.setBigDecimal(24, r.avgSatisfactionScore); else ps.setNull(24, Types.DECIMAL);
+                    setNullableNString(ps, 25, r.mostSatisfiedFeedback);
+                    setNullableNString(ps, 26, r.improvementFeedback);
+                    setNullableNString(ps, 27, r.otherSuggestions);
+                    setNullableNString(ps, 28, truncate(fileName, 255));
+                    ps.setNString(29, batchId);
+                    if (userId != null) ps.setInt(30, userId); else ps.setNull(30, Types.INTEGER);
+                }
+
+                @Override
+                public int getBatchSize() {
+                    return parsedRows.size();
+                }
+            });
+
+            // Insert H4.08 summary row
+            jdbcTemplate.update(
+                "INSERT INTO dbo.kpi_h408_employment_summary (" +
+                "period_code, report_period_label, total_raw_rows, duplicate_ignored_count, total_responders, " +
+                "employed_within_12m_count, over_12m_count, blank_time_count, " +
+                "under_3m_count, from_3_to_6m_count, from_6_to_12m_count, other_time_count, " +
+                "employment_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id" +
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'EXCEL_UPLOAD', N'OK', ?, ?, ?, ?)",
+                pInfo.periodCode, pInfo.label, totalRawRows, duplicateIgnoredCount, totalResponders,
+                employedWithin12mCount, over12mCount, blankTimeCount,
+                under3mCount, from3To6mCount, from6To12mCount, otherTimeCount,
+                employmentRate, truncate(summaryNotes, 1000), truncate(fileName, 255), userId, batchId
+            );
+
+            JSONObject payload = buildDataPayload(pInfo.periodCode, false);
+            payload.put("status", "SUCCESS");
+            payload.put("batch_id", batchId);
+            payload.put("file_name", fileName);
+            payload.put("message", String.format(
+                "Đã tải lên %d dòng khảo sát (%d SV duy nhất, bỏ qua %d bản ghi trùng SID). Tỷ lệ H4.08: %d/%d = %.2f%%.",
+                totalRawRows, totalResponders, duplicateIgnoredCount,
+                employedWithin12mCount, totalResponders, employmentRate.doubleValue()
+            ));
+            return ResponseEntity.ok(payload.toString());
+
+        } catch (Exception e) {
+            log.error("Error uploading H4.08 survey file", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi xử lý tệp khảo sát H4.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(res.toString());
+        }
+    }
+
+    /**
+     * DELETE /api/kpi/h408/data?period=...
+     * Delete uploaded alumni_responses and H4.08 summary for a period.
+     */
+    @DeleteMapping("/data")
+    @Transactional
+    public ResponseEntity<String> deletePeriodData(@RequestParam("period") String period) {
+        JSONObject res = new JSONObject();
+        try {
+            PeriodInfo pInfo = normalizePeriod(period, null);
+            int respDeleted = jdbcTemplate.update("DELETE FROM dbo.alumni_responses WHERE period_code = ?", pInfo.periodCode);
+            int sumDeleted = jdbcTemplate.update("DELETE FROM dbo.kpi_h408_employment_summary WHERE period_code = ?", pInfo.periodCode);
+            res.put("status", "SUCCESS");
+            res.put("deleted_responses", respDeleted);
+            res.put("deleted_summary", sumDeleted);
+            res.put("message", "Đã xóa dữ liệu khảo sát cựu SV (H4.08) cho kỳ " + pInfo.label + ".");
+            return ResponseEntity.ok(res.toString());
+        } catch (Exception e) {
+            log.error("Error deleting H4.08 data", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi xóa dữ liệu H4.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(res.toString());
+        }
+    }
+
+    private void setNullableNString(PreparedStatement ps, int index, String val) throws SQLException {
+        if (val != null && !val.isEmpty()) {
+            ps.setNString(index, val);
+        } else {
+            ps.setNull(index, Types.NVARCHAR);
+        }
+    }
+
+    /**
+     * Deduplicate parsed rows by sidNormalized:
+     * For each duplicate SID group, keep only the row with the latest submittedAt
+     * (if timestamps are equal or null, keep the row with the highest rowOrder).
+     * Returns count of older duplicate rows marked isLatestBySid = false.
+     */
+    private int applySidDeduplication(List<AlumniRow> rows) {
+        Map<String, AlumniRow> latestBySid = new HashMap<>();
+        int ignoredCount = 0;
+
+        for (AlumniRow r : rows) {
+            if (r.sidNormalized == null || r.sidNormalized.isEmpty()) {
+                r.isLatestBySid = true;
+                continue;
+            }
+            AlumniRow existing = latestBySid.get(r.sidNormalized);
+            if (existing == null) {
+                r.isLatestBySid = true;
+                latestBySid.put(r.sidNormalized, r);
+            } else {
+                boolean currentIsNewer = isNewerRow(r, existing);
+                if (currentIsNewer) {
+                    existing.isLatestBySid = false;
+                    r.isLatestBySid = true;
+                    latestBySid.put(r.sidNormalized, r);
+                } else {
+                    r.isLatestBySid = false;
+                }
+                ignoredCount++;
+            }
+        }
+        return ignoredCount;
+    }
+
+    private boolean isNewerRow(AlumniRow candidate, AlumniRow existing) {
+        if (candidate.submittedAt != null && existing.submittedAt != null) {
+            int cmp = candidate.submittedAt.compareTo(existing.submittedAt);
+            if (cmp != 0) return cmp > 0;
+        } else if (candidate.submittedAt != null) {
+            return true;
+        } else if (existing.submittedAt != null) {
+            return false;
+        }
+        return candidate.rowOrder > existing.rowOrder;
+    }
+
+    // =========================================================================
+    // Header Mapping & Parsing (Excel + CSV)
+    // =========================================================================
+
+    private static class ColumnMap {
+        int timestampCol = -1;
+        int sidCol = -1;
+        int genderCol = -1;
+        int educationLevelCol = -1;
+        int majorCol = -1;
+        int graduationYearCol = -1;
+        int trainingModeCol = -1;
+        int campusCol = -1;
+        int employmentStatusCol = -1;
+        int timeToEmploymentCol = -1;
+        int jobSourceCol = -1;
+        int monthlyIncomeCol = -1;
+        int employerTypeCol = -1;
+        int jobRelevanceCol = -1;
+        int knowledgeUsefulnessCol = -1;
+        int knowledgeUsefulness2Col = -1;
+        int mostSatisfiedCol = -1;
+        int improvementCol = -1;
+        int otherSuggestionsCol = -1;
+        final List<Integer> ratingCols = new ArrayList<>();
+        final Map<Integer, String> headerNames = new LinkedHashMap<>();
+    }
+
+    private ColumnMap buildColumnMap(List<String> rawHeaders) {
+        ColumnMap map = new ColumnMap();
+        for (int i = 0; i < rawHeaders.size(); i++) {
+            String raw = rawHeaders.get(i) != null ? rawHeaders.get(i).trim() : "";
+            if (raw.isEmpty()) continue;
+            String norm = normalizeText(raw);
+
+            // Privacy guard: strictly skip Email, Phone, DoB columns
+            if (isPiiHeader(norm)) {
+                continue;
+            }
+
+            map.headerNames.put(i, raw);
+
+            if (map.timestampCol == -1 && (norm.equals("timestamp") || norm.contains("dau thoi gian") || norm.contains("thoi gian nop"))) {
+                map.timestampCol = i;
+            } else if (map.sidCol == -1 && (norm.contains("ma sinh vien") || norm.contains("can cuoc") || norm.contains("cuoc cong dan") || norm.contains("cccd") || norm.equals("sid") || norm.equals("mssv"))) {
+                map.sidCol = i;
+            } else if (map.genderCol == -1 && norm.contains("gioi tinh")) {
+                map.genderCol = i;
+            } else if (map.educationLevelCol == -1 && norm.contains("trinh do dao tao")) {
+                map.educationLevelCol = i;
+            } else if (map.majorCol == -1 && (norm.contains("nganh hoc") || norm.equals("nganh"))) {
+                map.majorCol = i;
+            } else if (map.graduationYearCol == -1 && norm.contains("nam tot nghiep")) {
+                map.graduationYearCol = i;
+            } else if (map.trainingModeCol == -1 && norm.contains("hinh thuc dao tao")) {
+                map.trainingModeCol = i;
+            } else if (map.campusCol == -1 && norm.contains("co so dao tao")) {
+                map.campusCol = i;
+            } else if (map.employmentStatusCol == -1 && norm.contains("tinh hinh viec lam")) {
+                map.employmentStatusCol = i;
+            } else if (map.timeToEmploymentCol == -1 && norm.contains("thoi gian") && norm.contains("viec lam")) {
+                // Matches both "Thời gian tìm được việc làm..." and typo "Thời gian tím được việc làm..."
+                map.timeToEmploymentCol = i;
+            } else if (map.jobSourceCol == -1 && norm.contains("nguon giup") && norm.contains("viec lam")) {
+                map.jobSourceCol = i;
+            } else if (map.monthlyIncomeCol == -1 && norm.contains("thu nhap")) {
+                map.monthlyIncomeCol = i;
+            } else if (map.employerTypeCol == -1 && norm.contains("loai hinh co quan")) {
+                map.employerTypeCol = i;
+            } else if (map.jobRelevanceCol == -1 && norm.contains("muc do phu hop")) {
+                map.jobRelevanceCol = i;
+            } else if (norm.contains("kien thuc") && norm.contains("ky nang") && norm.contains("co ich")) {
+                if (map.knowledgeUsefulnessCol == -1) {
+                    map.knowledgeUsefulnessCol = i;
+                } else if (map.knowledgeUsefulness2Col == -1) {
+                    map.knowledgeUsefulness2Col = i;
+                }
+            } else if (map.mostSatisfiedCol == -1 && norm.contains("hai long nhat")) {
+                map.mostSatisfiedCol = i;
+            } else if (map.improvementCol == -1 && norm.contains("can cai thien")) {
+                map.improvementCol = i;
+            } else if (map.otherSuggestionsCol == -1 && (norm.contains("goi y") || norm.contains("kien nghi"))) {
+                map.otherSuggestionsCol = i;
+            } else {
+                // Candidate Likert rating column (e.g., 16 satisfaction questions)
+                map.ratingCols.add(i);
+            }
+        }
+        return map;
+    }
+
+    private List<AlumniRow> parseExcel(InputStream is) throws Exception {
+        List<AlumniRow> results = new ArrayList<>();
+        DataFormatter formatter = new DataFormatter();
+
+        try (Workbook wb = WorkbookFactory.create(is)) {
+            Sheet sheet = wb.getSheetAt(0);
+            if (sheet == null || sheet.getLastRowNum() < 1) {
+                return results;
+            }
+
+            // Locate header row (first row containing "thoi gian" + "viec lam" or "ma sinh vien")
+            int headerRowIdx = findHeaderRow(sheet, formatter);
+            Row headerRow = sheet.getRow(headerRowIdx);
+            if (headerRow == null) return results;
+
+            int colCount = headerRow.getLastCellNum();
+            List<String> rawHeaders = new ArrayList<>(colCount);
+            for (int c = 0; c < colCount; c++) {
+                rawHeaders.add(getCellString(headerRow.getCell(c), formatter));
+            }
+            ColumnMap colMap = buildColumnMap(rawHeaders);
+            if (colMap.timeToEmploymentCol == -1) {
+                throw new IllegalArgumentException(
+                    "Không tìm thấy cột 'Thời gian tìm được việc làm sau tốt nghiệp' trong tệp Excel."
+                );
+            }
+
+            int seq = 0;
+            for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+                Row row = sheet.getRow(r);
+                if (row == null) continue;
+
+                List<String> vals = new ArrayList<>(colCount);
+                boolean anyNonEmpty = false;
+                for (int c = 0; c < colCount; c++) {
+                    String v = getCellString(row.getCell(c), formatter);
+                    if (!v.isEmpty()) anyNonEmpty = true;
+                    vals.add(v);
+                }
+                if (!anyNonEmpty) continue;
+
+                LocalDateTime submittedAt = colMap.timestampCol >= 0
+                    ? getCellDateTime(row.getCell(colMap.timestampCol), formatter)
+                    : null;
+
+                AlumniRow alumni = buildAlumniRow(++seq, vals, colMap, submittedAt);
+                if (alumni != null) {
+                    results.add(alumni);
+                }
+            }
+        }
+        return results;
+    }
+
+    private int findHeaderRow(Sheet sheet, DataFormatter formatter) {
+        int maxScan = Math.min(10, sheet.getLastRowNum());
+        for (int r = 0; r <= maxScan; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            short lastCell = row.getLastCellNum();
+            for (int c = 0; c < lastCell; c++) {
+                String val = normalizeText(getCellString(row.getCell(c), formatter));
+                if ((val.contains("thoi gian") && val.contains("viec lam")) || val.contains("ma sinh vien")) {
+                    return r;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private List<AlumniRow> parseCsv(InputStream is) throws Exception {
+        List<AlumniRow> results = new ArrayList<>();
+        String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        // Strip UTF-8 BOM if present
+        if (content.startsWith("\uFEFF")) {
+            content = content.substring(1);
+        }
+
+        List<List<String>> rows = parseRfc4180Csv(content);
+        if (rows.size() < 2) return results;
+
+        ColumnMap colMap = buildColumnMap(rows.get(0));
+        if (colMap.timeToEmploymentCol == -1) {
+            throw new IllegalArgumentException(
+                "Không tìm thấy cột 'Thời gian tìm được việc làm sau tốt nghiệp' trong tệp CSV."
+            );
+        }
+
+        int seq = 0;
+        for (int i = 1; i < rows.size(); i++) {
+            List<String> vals = rows.get(i);
+            boolean anyNonEmpty = false;
+            for (String v : vals) {
+                if (v != null && !v.trim().isEmpty()) {
+                    anyNonEmpty = true;
+                    break;
+                }
+            }
+            if (!anyNonEmpty) continue;
+
+            LocalDateTime submittedAt = (colMap.timestampCol >= 0 && colMap.timestampCol < vals.size())
+                ? parseDateTimeString(vals.get(colMap.timestampCol))
+                : null;
+
+            AlumniRow alumni = buildAlumniRow(++seq, vals, colMap, submittedAt);
+            if (alumni != null) {
+                results.add(alumni);
+            }
+        }
+        return results;
+    }
+
+    private List<List<String>> parseRfc4180Csv(String content) {
+        List<List<String>> rows = new ArrayList<>();
+        List<String> currentRow = new ArrayList<>();
+        StringBuilder field = new StringBuilder();
+        boolean inQuotes = false;
+
+        int len = content.length();
+        for (int i = 0; i < len; i++) {
+            char ch = content.charAt(i);
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < len && content.charAt(i + 1) == '"') {
+                        field.append('"');
+                        i++;
+                    } else {
+                        inQuotes = false;
+                    }
+                } else {
+                    field.append(ch);
+                }
+            } else {
+                if (ch == '"') {
+                    inQuotes = true;
+                } else if (ch == ',') {
+                    currentRow.add(field.toString().trim());
+                    field.setLength(0);
+                } else if (ch == '\r') {
+                    if (i + 1 < len && content.charAt(i + 1) == '\n') {
+                        i++;
+                    }
+                    currentRow.add(field.toString().trim());
+                    field.setLength(0);
+                    rows.add(currentRow);
+                    currentRow = new ArrayList<>();
+                } else if (ch == '\n') {
+                    currentRow.add(field.toString().trim());
+                    field.setLength(0);
+                    rows.add(currentRow);
+                    currentRow = new ArrayList<>();
+                } else {
+                    field.append(ch);
+                }
+            }
+        }
+        if (field.length() > 0 || !currentRow.isEmpty()) {
+            currentRow.add(field.toString().trim());
+            rows.add(currentRow);
+        }
+        return rows;
+    }
+
+    private String safeGet(List<String> vals, int idx) {
+        if (idx < 0 || idx >= vals.size()) return null;
+        String v = vals.get(idx);
+        if (v == null) return null;
+        String t = v.trim();
+        return t.isEmpty() ? null : t;
+    }
+
+    private AlumniRow buildAlumniRow(int rowOrder, List<String> vals, ColumnMap colMap, LocalDateTime submittedAt) {
+        String sidRaw = truncate(safeGet(vals, colMap.sidCol), 100);
+        String timeRaw = truncate(safeGet(vals, colMap.timeToEmploymentCol), 100);
+        String statusRaw = truncate(safeGet(vals, colMap.employmentStatusCol), 100);
+
+        // Skip completely empty trailing rows
+        if (sidRaw == null && timeRaw == null && statusRaw == null && submittedAt == null) {
+            return null;
+        }
+
+        AlumniRow r = new AlumniRow();
+        r.rowOrder = rowOrder;
+        r.submittedAt = submittedAt;
+        r.sidRaw = sidRaw;
+        r.sidNormalized = normalizeSid(sidRaw);
+        r.gender = truncate(safeGet(vals, colMap.genderCol), 30);
+        r.educationLevel = truncate(safeGet(vals, colMap.educationLevelCol), 100);
+        r.major = truncate(safeGet(vals, colMap.majorCol), 255);
+        r.graduationYear = truncate(safeGet(vals, colMap.graduationYearCol), 50);
+        r.trainingMode = truncate(safeGet(vals, colMap.trainingModeCol), 100);
+        r.campus = truncate(safeGet(vals, colMap.campusCol), 255);
+        r.employmentStatus = statusRaw;
+        r.timeToEmployment = timeRaw;
+        r.timeToEmploymentCode = classifyTimeToEmployment(timeRaw);
+        r.jobSource = truncate(safeGet(vals, colMap.jobSourceCol), 255);
+        r.monthlyIncome = truncate(safeGet(vals, colMap.monthlyIncomeCol), 100);
+        r.employerType = truncate(safeGet(vals, colMap.employerTypeCol), 255);
+        r.jobRelevance = truncate(safeGet(vals, colMap.jobRelevanceCol), 100);
+        r.knowledgeUsefulness = truncate(safeGet(vals, colMap.knowledgeUsefulnessCol), 100);
+        r.knowledgeUsefulness2 = truncate(safeGet(vals, colMap.knowledgeUsefulness2Col), 100);
+        r.mostSatisfiedFeedback = safeGet(vals, colMap.mostSatisfiedCol);
+        r.improvementFeedback = safeGet(vals, colMap.improvementCol);
+        r.otherSuggestions = safeGet(vals, colMap.otherSuggestionsCol);
+
+        // Collect Likert 1-5 ratings into JSON and compute average
+        JSONObject ratingsObj = new JSONObject();
+        int ratingSum = 0;
+        int ratingCount = 0;
+        for (int colIdx : colMap.ratingCols) {
+            String rawVal = safeGet(vals, colIdx);
+            Integer score = parseLikertScore(rawVal);
+            if (score != null) {
+                String hdrName = colMap.headerNames.getOrDefault(colIdx, "Q" + colIdx);
+                ratingsObj.put(hdrName, score);
+                ratingSum += score;
+                ratingCount++;
+            }
+        }
+        if (ratingCount > 0) {
+            r.ratingsJson = ratingsObj.toString();
+            r.avgSatisfactionScore = BigDecimal.valueOf(ratingSum)
+                    .divide(BigDecimal.valueOf(ratingCount), 2, RoundingMode.HALF_UP);
+        }
+
+        return r;
+    }
+
+    // =========================================================================
+    // Response Payload Builder
+    // =========================================================================
+
+    private JSONObject buildDataPayload(String activePeriodCode, boolean includeDuplicates) {
+        JSONObject payload = new JSONObject();
+
+        List<Map<String, Object>> summaryRows = jdbcTemplate.queryForList(
+            "SELECT id, period_code, report_period_label, total_raw_rows, duplicate_ignored_count, total_responders, " +
+            "employed_within_12m_count, over_12m_count, blank_time_count, " +
+            "under_3m_count, from_3_to_6m_count, from_6_to_12m_count, other_time_count, " +
+            "employment_rate, source_mode, validation_status, notes, file_name, uploaded_by, uploaded_at, updated_at, batch_id " +
+            "FROM dbo.kpi_h408_employment_summary ORDER BY report_period_label DESC, id DESC"
+        );
+
+        JSONArray rowsArr = new JSONArray();
+        JSONObject activeRowObj = null;
+        String resolvedPeriod = activePeriodCode;
+        String resolvedLabel = activePeriodCode;
+
+        for (Map<String, Object> r : summaryRows) {
+            JSONObject obj = new JSONObject();
+            String pCode = String.valueOf(r.get("period_code"));
+            String pLabel = String.valueOf(r.get("report_period_label"));
+            obj.put("id", r.get("id"));
+            obj.put("period_code", pCode);
+            obj.put("report_period_label", pLabel);
+            obj.put("total_raw_rows", r.get("total_raw_rows"));
+            obj.put("duplicate_ignored_count", r.get("duplicate_ignored_count"));
+            int totalResp = r.get("total_responders") instanceof Number ? ((Number) r.get("total_responders")).intValue() : 0;
+            int empWithin12m = r.get("employed_within_12m_count") instanceof Number ? ((Number) r.get("employed_within_12m_count")).intValue() : 0;
+            int over12m = r.get("over_12m_count") instanceof Number ? ((Number) r.get("over_12m_count")).intValue() : 0;
+            int blankCnt = r.get("blank_time_count") instanceof Number ? ((Number) r.get("blank_time_count")).intValue() : 0;
+            int notEmployedCnt = Math.max(0, totalResp - (empWithin12m + over12m + blankCnt));
+
+            obj.put("total_responders", totalResp);
+            obj.put("employed_within_12m_count", empWithin12m);
+            obj.put("not_employed_count", notEmployedCnt);
+            obj.put("over_12m_count", over12m);
+            obj.put("blank_time_count", blankCnt);
+            obj.put("under_3m_count", r.get("under_3m_count"));
+            obj.put("from_3_to_6m_count", r.get("from_3_to_6m_count"));
+            obj.put("from_6_to_12m_count", r.get("from_6_to_12m_count"));
+            obj.put("other_time_count", r.get("other_time_count"));
+            obj.put("employment_rate", r.get("employment_rate"));
+            obj.put("source_mode", r.get("source_mode"));
+            obj.put("validation_status", r.get("validation_status"));
+            obj.put("notes", r.get("notes") != null ? r.get("notes") : JSONObject.NULL);
+            obj.put("file_name", r.get("file_name") != null ? r.get("file_name") : JSONObject.NULL);
+            obj.put("uploaded_at", r.get("uploaded_at") != null ? String.valueOf(r.get("uploaded_at")) : JSONObject.NULL);
+            obj.put("batch_id", r.get("batch_id"));
+            rowsArr.put(obj);
+
+            if (activeRowObj == null && pCode.equalsIgnoreCase(activePeriodCode)) {
+                activeRowObj = obj;
+                resolvedPeriod = pCode;
+                resolvedLabel = pLabel;
+            }
+        }
+
+        String respSql =
+            "SELECT id, row_order, submitted_at, sid_raw, is_latest_by_sid, gender, education_level, major, " +
+            "graduation_year, training_mode, campus, employment_status, time_to_employment, time_to_employment_code, " +
+            "job_source, monthly_income, employer_type, job_relevance, avg_satisfaction_score, source_mode " +
+            "FROM dbo.alumni_responses WHERE period_code = ? " +
+            (includeDuplicates ? "" : "AND is_latest_by_sid = 1 ") +
+            "ORDER BY row_order ASC, id ASC";
+
+        List<Map<String, Object>> respRows = jdbcTemplate.queryForList(respSql, resolvedPeriod);
+        JSONArray responsesArr = new JSONArray();
+        for (Map<String, Object> d : respRows) {
+            JSONObject obj = new JSONObject();
+            obj.put("id", d.get("id"));
+            obj.put("row_order", d.get("row_order"));
+            Object ts = d.get("submitted_at");
+            if (ts instanceof Timestamp) {
+                obj.put("submitted_at", ((Timestamp) ts).toLocalDateTime().format(DISPLAY_DT_FMT));
+            } else {
+                obj.put("submitted_at", ts != null ? String.valueOf(ts) : "");
+            }
+            obj.put("sid", d.get("sid_raw") != null ? d.get("sid_raw") : "");
+            boolean isLatest = Boolean.TRUE.equals(d.get("is_latest_by_sid")) || "1".equals(String.valueOf(d.get("is_latest_by_sid")));
+            obj.put("is_latest_by_sid", isLatest);
+            obj.put("gender", d.get("gender") != null ? d.get("gender") : "");
+            obj.put("education_level", d.get("education_level") != null ? d.get("education_level") : "");
+            obj.put("major", d.get("major") != null ? d.get("major") : "");
+            obj.put("graduation_year", d.get("graduation_year") != null ? d.get("graduation_year") : "");
+            obj.put("training_mode", d.get("training_mode") != null ? d.get("training_mode") : "");
+            obj.put("campus", d.get("campus") != null ? d.get("campus") : "");
+            String empStatus = d.get("employment_status") != null ? String.valueOf(d.get("employment_status")) : "";
+            obj.put("employment_status", empStatus);
+            obj.put("time_to_employment", d.get("time_to_employment") != null ? d.get("time_to_employment") : "");
+            String timeCode = d.get("time_to_employment_code") != null ? String.valueOf(d.get("time_to_employment_code")) : "BLANK";
+            obj.put("time_to_employment_code", timeCode);
+            obj.put("counted_within_12m", isLatest && isCountedEmployedWithin12m(empStatus, timeCode));
+            obj.put("job_source", d.get("job_source") != null ? d.get("job_source") : "");
+            obj.put("monthly_income", d.get("monthly_income") != null ? d.get("monthly_income") : "");
+            obj.put("employer_type", d.get("employer_type") != null ? d.get("employer_type") : "");
+            obj.put("job_relevance", d.get("job_relevance") != null ? d.get("job_relevance") : "");
+            obj.put("avg_satisfaction_score", d.get("avg_satisfaction_score") != null ? d.get("avg_satisfaction_score") : JSONObject.NULL);
+            obj.put("source_mode", d.get("source_mode") != null ? d.get("source_mode") : "EXCEL_UPLOAD");
+            responsesArr.put(obj);
+        }
+
+        payload.put("active_period", resolvedPeriod);
+        payload.put("active_report_label", resolvedLabel);
+        payload.put("active_value", activeRowObj != null ? activeRowObj.optDouble("employment_rate", 0.0) : JSONObject.NULL);
+        payload.put("active_row", activeRowObj != null ? activeRowObj : JSONObject.NULL);
+        payload.put("rows", rowsArr);
+        payload.put("responses", responsesArr);
+        return payload;
+    }
+}
