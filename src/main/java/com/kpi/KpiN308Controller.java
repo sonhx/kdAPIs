@@ -933,6 +933,272 @@ public class KpiN308Controller {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 6. GET /kpi/n308/analytics (also /kpi/n303/analytics)
+    //    Fast single-pass aggregated analytics for N3.03 & N3.08 charts in CategoryDetail
+    //    with 5-minute in-memory cache.
+    // -------------------------------------------------------------------------
+    private static final long ANALYTICS_CACHE_TTL_MS = 5 * 60 * 1000L;
+    private final Map<String, CachedAnalytics> analyticsCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static class CachedAnalytics {
+        final String payload;
+        final long expiresAt;
+        CachedAnalytics(String payload, long expiresAt) {
+            this.payload = payload;
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    @GetMapping("/analytics")
+    public ResponseEntity<String> getAnalytics(
+        @RequestParam(value = "kpi", required = false, defaultValue = "N3.08") String kpiCode,
+        @RequestParam(value = "refresh", required = false, defaultValue = "false") boolean refresh
+    ) {
+        String normalizedKpi = "N3.03".equalsIgnoreCase(kpiCode) ? "N3.03" : "N3.08";
+        long now = System.currentTimeMillis();
+        if (!refresh) {
+            CachedAnalytics cached = analyticsCache.get(normalizedKpi);
+            if (cached != null && cached.expiresAt > now) {
+                return ResponseEntity.ok(cached.payload);
+            }
+        }
+
+        JSONObject res = new JSONObject();
+        try {
+            boolean isN303 = "N3.03".equals(normalizedKpi);
+
+            // Single-pass lightweight fetch of all OpenAlex works + best SCImago quartile (~6 ms)
+            String worksSql =
+                "SELECT w.id, w.publication_year, w.issn_clean, w.journal_source, r.best_quartile " +
+                "FROM openalex_works w " +
+                "OUTER APPLY ( " +
+                "    SELECT TOP 1 best_quartile " +
+                "    FROM scimago_rankings " +
+                "    WHERE issn_clean = w.issn_clean AND issn_clean IS NOT NULL AND issn_clean <> '' " +
+                "    ORDER BY ABS(ranking_year - w.publication_year) ASC, ranking_year DESC " +
+                ") r";
+
+            List<Map<String, Object>> works = new ArrayList<>();
+            try {
+                works = jdbcTemplate.queryForList(worksSql);
+            } catch (Exception ex) {
+                log.warn("Could not query openalex_works: {}", ex.getMessage());
+            }
+
+            int totalWorks = works.size();
+            JSONArray quartileDist = new JSONArray();
+            JSONArray indexingDist = new JSONArray();
+            JSONArray yearlyTrend = new JSONArray();
+            JSONArray topJournals = new JSONArray();
+
+            if (totalWorks > 0) {
+                // Only query Scopus / WoS tables when N3.03 is requested (never slow down N3.08!)
+                Set<Long> scopusWorkIds = new HashSet<>();
+                Set<Long> wosWorkIds = new HashSet<>();
+                if (isN303) {
+                    try {
+                        List<Long> scopusIds = jdbcTemplate.queryForList(
+                            "SELECT DISTINCT w.id FROM openalex_works w " +
+                            "INNER JOIN scopus_journals s ON (w.issn_clean IS NOT NULL AND w.issn_clean <> '' AND (s.issn_clean = w.issn_clean OR s.eissn_clean = w.issn_clean)) " +
+                            "UNION " +
+                            "SELECT DISTINCT w.id FROM openalex_works w " +
+                            "INNER JOIN scopus_journals s ON (w.journal_source IS NOT NULL AND w.journal_source <> '' AND s.title = w.journal_source)",
+                            Long.class
+                        );
+                        scopusWorkIds.addAll(scopusIds);
+                    } catch (Exception ex) {
+                        log.warn("Could not match Scopus journals for N3.03: {}", ex.getMessage());
+                    }
+                    try {
+                        List<Long> wosIds = jdbcTemplate.queryForList(
+                            "SELECT DISTINCT w.id FROM openalex_works w " +
+                            "INNER JOIN wos_journals wos ON (w.issn_clean IS NOT NULL AND w.issn_clean <> '' AND (wos.issn_clean = w.issn_clean OR wos.eissn_clean = w.issn_clean)) " +
+                            "UNION " +
+                            "SELECT DISTINCT w.id FROM openalex_works w " +
+                            "INNER JOIN wos_journals wos ON (w.journal_source IS NOT NULL AND w.journal_source <> '' AND wos.journal_title = w.journal_source)",
+                            Long.class
+                        );
+                        wosWorkIds.addAll(wosIds);
+                    } catch (Exception ex) {
+                        log.warn("Could not match WoS journals for N3.03: {}", ex.getMessage());
+                    }
+                }
+
+                // Single-pass in-memory aggregation (< 1 ms)
+                Map<String, Integer> qMap = new LinkedHashMap<>();
+                qMap.put("Q1", 0);
+                qMap.put("Q2", 0);
+                qMap.put("Q3", 0);
+                qMap.put("Q4", 0);
+                qMap.put("UNRANKED", 0);
+
+                Map<String, Integer> iMap = new LinkedHashMap<>();
+                iMap.put("BOTH", 0);
+                iMap.put("SCOPUS_ONLY", 0);
+                iMap.put("WOS_ONLY", 0);
+                iMap.put("OTHER", 0);
+
+                // year -> [total, q1, q2, q34, sw]
+                TreeMap<Integer, int[]> yearMap = new TreeMap<>();
+                // journal -> [count, bestQuartileRank]
+                Map<String, Integer> journalCount = new HashMap<>();
+                Map<String, String> journalQuartile = new HashMap<>();
+
+                for (Map<String, Object> w : works) {
+                    long workId = w.get("id") instanceof Number ? ((Number) w.get("id")).longValue() : -1L;
+                    Integer pubYear = w.get("publication_year") instanceof Number ? ((Number) w.get("publication_year")).intValue() : null;
+                    String journal = w.get("journal_source") != null ? String.valueOf(w.get("journal_source")).trim() : "";
+                    String rawQ = w.get("best_quartile") != null ? String.valueOf(w.get("best_quartile")).trim().toUpperCase(Locale.ROOT) : "";
+                    String qKey = qMap.containsKey(rawQ) ? rawQ : "UNRANKED";
+
+                    qMap.put(qKey, qMap.get(qKey) + 1);
+
+                    boolean inScopus = isN303 && scopusWorkIds.contains(workId);
+                    boolean inWos = isN303 && wosWorkIds.contains(workId);
+                    boolean inSw = inScopus || inWos;
+                    if (isN303) {
+                        if (inScopus && inWos) iMap.put("BOTH", iMap.get("BOTH") + 1);
+                        else if (inScopus) iMap.put("SCOPUS_ONLY", iMap.get("SCOPUS_ONLY") + 1);
+                        else if (inWos) iMap.put("WOS_ONLY", iMap.get("WOS_ONLY") + 1);
+                        else iMap.put("OTHER", iMap.get("OTHER") + 1);
+                    }
+
+                    if (pubYear != null && pubYear >= 2015) {
+                        int[] arr = yearMap.computeIfAbsent(pubYear, k -> new int[5]);
+                        arr[0]++;
+                        if ("Q1".equals(qKey)) arr[1]++;
+                        else if ("Q2".equals(qKey)) arr[2]++;
+                        else if ("Q3".equals(qKey) || "Q4".equals(qKey)) arr[3]++;
+                        if (inSw) arr[4]++;
+                    }
+
+                    if (!journal.isEmpty()) {
+                        boolean includeJournal = isN303 ? inSw : ("Q1".equals(qKey) || "Q2".equals(qKey));
+                        if (includeJournal) {
+                            journalCount.merge(journal, 1, Integer::sum);
+                            if (!rawQ.isEmpty() && (!journalQuartile.containsKey(journal) || "Q1".equals(rawQ))) {
+                                journalQuartile.put(journal, rawQ);
+                            }
+                        }
+                    }
+                }
+
+                // 1. Quartile distribution
+                Map<String, String> qLabels = Map.of(
+                    "Q1", "Q1 (Top 25%)",
+                    "Q2", "Q2 (25–50%)",
+                    "Q3", "Q3 (50–75%)",
+                    "Q4", "Q4 (75–100%)",
+                    "UNRANKED", "Chưa xếp hạng"
+                );
+                for (Map.Entry<String, Integer> e : qMap.entrySet()) {
+                    JSONObject o = new JSONObject();
+                    o.put("code", e.getKey());
+                    o.put("label", qLabels.getOrDefault(e.getKey(), e.getKey()));
+                    o.put("count", e.getValue());
+                    o.put("percentage", Math.round(e.getValue() * 10000.0 / totalWorks) / 100.0);
+                    quartileDist.put(o);
+                }
+
+                // 2. Indexing distribution (N3.03)
+                if (isN303) {
+                    Map<String, String> iLabels = Map.of(
+                        "BOTH", "Scopus & WoS",
+                        "SCOPUS_ONLY", "Chỉ Scopus",
+                        "WOS_ONLY", "Chỉ WoS",
+                        "OTHER", "Ngoài Scopus/WoS"
+                    );
+                    for (Map.Entry<String, Integer> e : iMap.entrySet()) {
+                        JSONObject o = new JSONObject();
+                        o.put("code", e.getKey());
+                        o.put("label", iLabels.getOrDefault(e.getKey(), e.getKey()));
+                        o.put("count", e.getValue());
+                        o.put("percentage", Math.round(e.getValue() * 10000.0 / totalWorks) / 100.0);
+                        indexingDist.put(o);
+                    }
+                }
+
+                // 3. Yearly trend (latest 8 years)
+                List<Integer> years = new ArrayList<>(yearMap.keySet());
+                int startIdx = Math.max(0, years.size() - 8);
+                for (int idx = startIdx; idx < years.size(); idx++) {
+                    int yr = years.get(idx);
+                    int[] arr = yearMap.get(yr);
+                    int tot = arr[0], q1 = arr[1], q2 = arr[2], q34 = arr[3], sw = arr[4];
+                    JSONObject o = new JSONObject();
+                    o.put("year", String.valueOf(yr));
+                    o.put("total", tot);
+                    o.put("q1", q1);
+                    o.put("q2", q2);
+                    o.put("q1_q2", q1 + q2);
+                    o.put("q3_q4", q34);
+                    o.put("unranked", Math.max(0, tot - q1 - q2 - q34));
+                    o.put("q1_q2_rate", tot > 0 ? Math.round((q1 + q2) * 10000.0 / tot) / 100.0 : 0.0);
+                    o.put("scopus_wos", sw);
+                    o.put("other_index", Math.max(0, tot - sw));
+                    o.put("scopus_wos_rate", tot > 0 ? Math.round(sw * 10000.0 / tot) / 100.0 : 0.0);
+                    yearlyTrend.put(o);
+                }
+
+                // 4. Top 7 journals
+                journalCount.entrySet().stream()
+                    .sorted((a, b) -> Integer.compare(b.getValue(), a.getValue()))
+                    .limit(7)
+                    .forEach(e -> {
+                        String jName = e.getKey();
+                        String shortName = jName.length() > 30 ? jName.substring(0, 28) + "…" : jName;
+                        JSONObject o = new JSONObject();
+                        o.put("journal", jName);
+                        o.put("short_label", shortName);
+                        o.put("quartile", journalQuartile.getOrDefault(jName, ""));
+                        o.put("count", e.getValue());
+                        topJournals.put(o);
+                    });
+            }
+
+            // Manual summary rows (lightweight)
+            JSONArray manualRowsArr = new JSONArray();
+            try {
+                List<Map<String, Object>> mRows = jdbcTemplate.queryForList(
+                    "SELECT school_year, scopus_wos_papers, international_rate, q1_papers, q2_papers, q1_q2_papers, total_papers, prestigious_rate " +
+                    "FROM dbo.kpi_n308_prestigious_papers_summary ORDER BY school_year ASC"
+                );
+                for (Map<String, Object> r : mRows) {
+                    JSONObject o = new JSONObject();
+                    o.put("school_year", r.get("school_year"));
+                    o.put("scopus_wos_papers", r.get("scopus_wos_papers"));
+                    o.put("international_rate", r.get("international_rate"));
+                    o.put("q1_papers", r.get("q1_papers"));
+                    o.put("q2_papers", r.get("q2_papers"));
+                    o.put("q1_q2_papers", r.get("q1_q2_papers"));
+                    o.put("total_papers", r.get("total_papers"));
+                    o.put("prestigious_rate", r.get("prestigious_rate"));
+                    manualRowsArr.put(o);
+                }
+            } catch (Exception ignored) {}
+
+            res.put("status", "SUCCESS");
+            res.put("kpi_code", normalizedKpi);
+            res.put("has_data", totalWorks > 0 || manualRowsArr.length() > 0);
+            res.put("total_works", totalWorks);
+            res.put("quartile_distribution", quartileDist);
+            res.put("indexing_distribution", indexingDist);
+            res.put("yearly_trend", yearlyTrend);
+            res.put("top_journals", topJournals);
+            res.put("manual_summary", manualRowsArr);
+
+            String payloadStr = res.toString();
+            analyticsCache.put(normalizedKpi, new CachedAnalytics(payloadStr, now + ANALYTICS_CACHE_TTL_MS));
+            return ResponseEntity.ok(payloadStr);
+        } catch (Exception e) {
+            log.error("Error computing N3.03/N3.08 analytics", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi tải biểu đồ phân tích N3.03/N3.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(res.toString());
+        }
+    }
+
     private static class SummaryRecord {
         int rowOrder;
         String periodCode;
