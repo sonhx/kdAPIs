@@ -1,0 +1,1240 @@
+package com.kpi;
+
+import jakarta.annotation.PostConstruct;
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.usermodel.XSSFSheet;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.BatchPreparedStatementSetter;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.sql.Date;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.text.Normalizer;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * KpiD808Controller - REST endpoints for KPI D8.08
+ * "Tỷ lệ quy trình QA vận hành tự động" = (Quy trình tự động / Tổng quy trình QA) × 100%
+ * Unit: % | Source: IMS QA | Owner: TT KT&ĐBCLGD | Cycle: Năm học
+ * Supports both:
+ *  - Excel upload with detailed inventory of QA processes & automation status
+ *  - Direct manual count entry (automated_processes / total_processes)
+ */
+@RestController
+@RequestMapping({"/api/kpi/d808", "/kpi/d808"})
+public class KpiD808Controller {
+
+    private static final Logger log = LoggerFactory.getLogger(KpiD808Controller.class);
+    private static final String TEMPLATE_FILENAME = "mau_d808_quy_trinh_qa_tu_dong.xlsx";
+    private static final DateTimeFormatter DISPLAY_DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+    private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
+        DateTimeFormatter.ofPattern("dd/MM/yyyy"),
+        DateTimeFormatter.ofPattern("d/M/yyyy"),
+        DateTimeFormatter.ofPattern("dd-MM-yyyy"),
+        DateTimeFormatter.ofPattern("d-M-yyyy"),
+        DateTimeFormatter.ofPattern("yyyy-MM-dd"),
+        DateTimeFormatter.ofPattern("yyyy/MM/dd"),
+        DateTimeFormatter.ofPattern("dd.MM.yyyy"),
+        DateTimeFormatter.ofPattern("d.M.yyyy")
+    );
+
+    private static final String[][] DEFAULT_PTIT_PROCESSES = {
+        {"QA-QT-01", "Khảo sát sinh viên đánh giá hoạt động giảng dạy cuối kỳ", "Khảo sát & Phản hồi", "TT KT&ĐBCLGD", "Tự động", "S-Link Survey / QA-IMS", "Tự động toàn phần (End-to-End)"},
+        {"QA-QT-02", "Phân tích và phân loại ý kiến đóng góp khảo sát bằng AI", "Khảo sát & Phản hồi", "TT KT&ĐBCLGD", "Tự động", "QA-IMS (AI Pipeline)", "Tự động đồng bộ dữ liệu / Scheduler"},
+        {"QA-QT-03", "Khảo sát tình hình việc làm cựu sinh viên sau tốt nghiệp", "Khảo sát & Phản hồi", "TT KT&ĐBCLGD / P. CT&CTSV", "Tự động", "S-Link Survey / QA-Dashboard", "Tự động toàn phần (End-to-End)"},
+        {"QA-QT-04", "Khảo sát mức độ hài lòng của CBVC, giảng viên và người học", "Khảo sát & Phản hồi", "TT KT&ĐBCLGD", "Tự động", "S-Link Survey / QA-Dashboard", "Tự động toàn phần (End-to-End)"},
+        {"QA-QT-05", "Quản lý yêu cầu hành động khắc phục và phòng ngừa (CAPA)", "CAPA & Cải tiến chất lượng", "TT KT&ĐBCLGD", "Tự động", "QA-IMS (CAPA Module)", "Workflow phê duyệt điện tử"},
+        {"QA-QT-06", "Thu thập, phê duyệt và tổng hợp bộ chỉ số KPI đảm bảo chất lượng", "Quản lý KPI & Báo cáo", "TT KT&ĐBCLGD", "Tự động", "QA-Dashboard", "Tự động toàn phần (End-to-End)"},
+        {"QA-QT-07", "Đồng bộ và tính toán tự động KPI từ các CSDL chuyên ngành", "Quản lý KPI & Báo cáo", "TT KT&ĐBCLGD", "Tự động", "kdAPIs / QA-Dashboard", "Tự động đồng bộ dữ liệu / Scheduler"},
+        {"QA-QT-08", "Quản lý kho minh chứng và liên kết tiêu chuẩn/tiêu chí kiểm định", "Quản lý Văn bản & Minh chứng", "TT KT&ĐBCLGD", "Tự động", "QA-IMS / CSDL Kiểm định", "Tự động toàn phần (End-to-End)"},
+        {"QA-QT-09", "Quản lý ban hành, lưu trữ và kiểm soát văn bản hệ thống QA", "Quản lý Văn bản & Minh chứng", "TT KT&ĐBCLGD", "Tự động", "QA-IMS (Document Management)", "Workflow phê duyệt điện tử"},
+        {"QA-QT-10", "Lập kế hoạch và điều phối đoàn đánh giá ngoài (ĐGN)", "Kiểm định & Tự đánh giá", "TT KT&ĐBCLGD", "Tự động", "QA-EX", "Workflow phê duyệt điện tử"},
+        {"QA-QT-11", "Viết và thẩm định Báo cáo Tự đánh giá (SAR) cấp CSGD & CTĐT", "Kiểm định & Tự đánh giá", "TT KT&ĐBCLGD", "Bán tự động", "QA-IMS (OnlyOffice) / Word", "Bán tự động (Excel/Email)"},
+        {"QA-QT-12", "Rà soát, cập nhật chuẩn đầu ra (CĐR) và đề cương chi tiết học phần", "Đảm bảo chất lượng nội bộ (IQA)", "TT KT&ĐBCLGD / P. Đào tạo", "Bán tự động", "SIS / Email / Biểu mẫu điện tử", "Bán tự động (Excel/Email)"},
+        {"QA-QT-13", "Phân tích phổ điểm, chất lượng đề thi và công tác khảo thí sau học kỳ", "Khảo thí & Đánh giá học phần", "TT KT&ĐBCLGD", "Bán tự động", "Hệ thống Khảo thí / Excel", "Bán tự động (Excel/Email)"},
+        {"QA-QT-14", "Kiểm tra, đánh giá nội bộ (Internal Audit) định kỳ tại các đơn vị", "Đảm bảo chất lượng nội bộ (IQA)", "TT KT&ĐBCLGD", "Thủ công", "Biểu mẫu giấy / Checklist Word", "Thủ công"},
+        {"QA-QT-15", "Khảo sát ý kiến nhà sử dụng lao động và đối tác doanh nghiệp", "Khảo sát & Phản hồi", "TT KT&ĐBCLGD / Các Khoa", "Bán tự động", "Google Forms / S-Link / Email", "Bán tự động (Excel/Email)"},
+        {"QA-QT-16", "Đối sánh chất lượng (Benchmarking) với các cơ sở GDĐH trong và ngoài nước", "Đảm bảo chất lượng nội bộ (IQA)", "TT KT&ĐBCLGD", "Thủ công", "Báo cáo tổng hợp / Excel", "Thủ công"}
+    };
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired(required = false)
+    private kpiExtend kpiExtendService;
+
+    @PostConstruct
+    public void initTable() {
+        // Tables dbo.kpi_d808_qa_process_summary and dbo.kpi_d808_qa_process_details are managed via migration V84.
+    }
+
+    private static class PeriodInfo {
+        final String periodCode;
+        final String label;
+
+        PeriodInfo(String periodCode, String label) {
+            this.periodCode = periodCode;
+            this.label = label;
+        }
+    }
+
+    private PeriodInfo defaultCurrentSchoolYear() {
+        LocalDate now = LocalDate.now();
+        int startYr = now.getMonthValue() >= 8 ? now.getYear() : now.getYear() - 1;
+        String sy = startYr + "-" + (startYr + 1);
+        return new PeriodInfo("SCHOOLYEAR_" + sy, sy);
+    }
+
+    private PeriodInfo normalizePeriod(String raw, String fallbackPeriod) {
+        String candidate = (raw != null && !raw.trim().isEmpty()) ? raw.trim() : fallbackPeriod;
+        if (candidate == null || candidate.trim().isEmpty()) {
+            return defaultCurrentSchoolYear();
+        }
+
+        String clean = candidate.trim();
+        Matcher syMatcher = Pattern.compile("(\\d{4})\\s*[-_–/]\\s*(\\d{4})").matcher(clean);
+        if (syMatcher.find()) {
+            String sy = syMatcher.group(1) + "-" + syMatcher.group(2);
+            return new PeriodInfo("SCHOOLYEAR_" + sy, sy);
+        }
+
+        Matcher yrMatcher = Pattern.compile("(20\\d{2}|19\\d{2})").matcher(clean);
+        if (yrMatcher.find()) {
+            String yr = yrMatcher.group(1);
+            return new PeriodInfo("ANNUAL_" + yr, yr);
+        }
+
+        String upper = clean.toUpperCase(Locale.ROOT);
+        return new PeriodInfo(upper, clean);
+    }
+
+    private String normalizeText(String s) {
+        if (s == null) return "";
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD);
+        return n.replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('đ', 'd')
+                .replace('Đ', 'D')
+                .toLowerCase(Locale.ROOT)
+                .trim();
+    }
+
+    private String normalizeProcessGroup(String raw) {
+        String norm = normalizeText(raw);
+        if (norm.contains("khao sat") || norm.contains("phan hoi") || norm.contains("survey")) {
+            return "Khảo sát & Phản hồi";
+        }
+        if (norm.contains("kiem dinh") || norm.contains("tu danh gia") || norm.contains("danh gia ngoai") || norm.contains("sar")) {
+            return "Kiểm định & Tự đánh giá";
+        }
+        if (norm.contains("capa") || norm.contains("cai tien") || norm.contains("khac phuc")) {
+            return "CAPA & Cải tiến chất lượng";
+        }
+        if (norm.contains("kpi") || norm.contains("bao cao") || norm.contains("chi so")) {
+            return "Quản lý KPI & Báo cáo";
+        }
+        if (norm.contains("van ban") || norm.contains("minh chung") || norm.contains("ho so")) {
+            return "Quản lý Văn bản & Minh chứng";
+        }
+        if (norm.contains("khao thi") || norm.contains("de thi") || norm.contains("hoc phan")) {
+            return "Khảo thí & Đánh giá học phần";
+        }
+        if (norm.contains("khac") || norm.contains("other")) {
+            return "Khác";
+        }
+        return "Đảm bảo chất lượng nội bộ (IQA)";
+    }
+
+    /**
+     * Parses automation status into one of: AUTOMATED, SEMI_AUTOMATED, MANUAL.
+     * Only AUTOMATED counts toward the D8.08 numerator (is_automated = true).
+     */
+    private String parseAutomationStatus(String raw, String automationLevel) {
+        String norm = normalizeText(raw);
+        if (!norm.isEmpty()) {
+            if (norm.contains("ban tu dong") || norm.contains("semi") || norm.contains("mot phan") || norm.contains("partial")) {
+                return "SEMI_AUTOMATED";
+            }
+            if (norm.contains("thu cong") || norm.contains("manual") || norm.contains("chua tu dong")
+                    || norm.equals("chua") || norm.equals("khong") || norm.equals("no") || norm.equals("0") || norm.equals("false")) {
+                return "MANUAL";
+            }
+            if (norm.contains("tu dong") || norm.equals("automated") || norm.equals("auto")
+                    || norm.equals("co") || norm.equals("yes") || norm.equals("x") || norm.equals("1") || norm.equals("true")) {
+                return "AUTOMATED";
+            }
+        }
+        // Fallback from automation_level if status cell left blank
+        String lvl = normalizeText(automationLevel);
+        if (!lvl.isEmpty()) {
+            if (lvl.contains("ban tu dong") || lvl.contains("semi")) return "SEMI_AUTOMATED";
+            if (lvl.contains("thu cong") || lvl.contains("manual")) return "MANUAL";
+            if (lvl.contains("tu dong") || lvl.contains("workflow") || lvl.contains("end-to-end") || lvl.contains("scheduler")) {
+                return "AUTOMATED";
+            }
+        }
+        return "MANUAL";
+    }
+
+    private double computeRate(int automated, int total) {
+        if (total <= 0) return 0.0;
+        return BigDecimal.valueOf((automated * 100.0) / total)
+                .setScale(2, RoundingMode.HALF_UP)
+                .doubleValue();
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. GET /kpi/d808/template
+    // -------------------------------------------------------------------------
+    @GetMapping("/template")
+    public ResponseEntity<byte[]> downloadTemplate() {
+        try {
+            String[] possiblePaths = {
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
+                "public/templates/" + TEMPLATE_FILENAME
+            };
+
+            byte[] data = null;
+            for (String p : possiblePaths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    data = Files.readAllBytes(Paths.get(p));
+                    break;
+                }
+            }
+
+            if (data == null) {
+                data = generateFallbackTemplateBytes();
+            }
+
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.setContentLength(data.length);
+            return ResponseEntity.ok().headers(headers).body(data);
+        } catch (Exception e) {
+            log.error("Error downloading D8.08 template", e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] generateFallbackTemplateBytes() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            XSSFSheet wsDetail = wb.createSheet("Danh_sach_quy_trinh_QA");
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
+            wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI D8.08: DANH SÁCH QUY TRÌNH QA & TRẠNG THÁI VẬN HÀNH TỰ ĐỘNG");
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 10));
+            wsDetail.createRow(1).createCell(0).setCellValue("D8.08 = (Quy trình tự động / Tổng quy trình QA) × 100% | TT KT&ĐBCLGD | Năm học");
+
+            Row hRow = wsDetail.createRow(3);
+            String[] headers = {
+                "STT", "Năm học (*)", "Mã quy trình", "Tên quy trình QA (*)",
+                "Nhóm quy trình QA", "Đơn vị chủ trì / Vận hành", "Trạng thái vận hành (*)",
+                "Hệ thống / Nền tảng vận hành", "Hình thức tự động hóa",
+                "Ngày vận hành tự động / Rà soát", "Ghi chú"
+            };
+            for (int i = 0; i < headers.length; i++) {
+                hRow.createCell(i).setCellValue(headers[i]);
+            }
+            for (int i = 1; i <= 60; i++) {
+                Row r = wsDetail.createRow(3 + i);
+                r.createCell(0).setCellValue(i);
+                if (i <= DEFAULT_PTIT_PROCESSES.length) {
+                    String[] p = DEFAULT_PTIT_PROCESSES[i - 1];
+                    r.createCell(1).setCellValue("2025-2026");
+                    r.createCell(2).setCellValue(p[0]);
+                    r.createCell(3).setCellValue(p[1]);
+                    r.createCell(4).setCellValue(p[2]);
+                    r.createCell(5).setCellValue(p[3]);
+                    r.createCell(6).setCellValue(p[4]);
+                    r.createCell(7).setCellValue(p[5]);
+                    r.createCell(8).setCellValue(p[6]);
+                }
+            }
+
+            XSSFSheet wsSummary = wb.createSheet("Tong_hop_D808");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+            wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP TỶ LỆ QUY TRÌNH QA VẬN HÀNH TỰ ĐỘNG (KPI D8.08)");
+            Row sHeader = wsSummary.createRow(3);
+            String[] sHeaders = {
+                "STT", "Năm học (*)", "Tổng số quy trình QA", "Số quy trình tự động",
+                "Số quy trình bán tự động", "Số quy trình thủ công", "Tỷ lệ D8.08 (%)", "Ghi chú"
+            };
+            for (int i = 0; i < sHeaders.length; i++) {
+                sHeader.createCell(i).setCellValue(sHeaders[i]);
+            }
+            String[] labels = {"2023-2024", "2024-2025", "2025-2026", "2026-2027"};
+            for (int i = 0; i < labels.length; i++) {
+                Row r = wsSummary.createRow(4 + i);
+                r.createCell(0).setCellValue(i + 1);
+                r.createCell(1).setCellValue(labels[i]);
+            }
+
+            XSSFSheet wsInfo = wb.createSheet("Huong_dan");
+            wsInfo.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN NHẬP LIỆU BIỂU MẪU KPI D8.08 – TỶ LỆ QUY TRÌNH QA VẬN HÀNH TỰ ĐỘNG");
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. POST /kpi/d808/upload
+    // -------------------------------------------------------------------------
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<String> uploadQaProcessesExcel(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+
+        JSONObject result = new JSONObject();
+
+        if (file == null || file.isEmpty()) {
+            result.put("status", "ERROR");
+            result.put("message", "Tệp Excel không được để trống.");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
+        String batchId = UUID.randomUUID().toString();
+        boolean hasExplicitPeriod = period != null && !period.trim().isEmpty();
+        PeriodInfo defaultPeriod = normalizePeriod(period, null);
+
+        try (InputStream is = file.getInputStream();
+             Workbook workbook = WorkbookFactory.create(is)) {
+
+            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+
+            Sheet detailSheet = findDetailSheet(workbook);
+            Sheet summarySheet = findSummarySheet(workbook, detailSheet);
+
+            Map<String, List<QaProcessDetailRow>> detailsByPeriod = new LinkedHashMap<>();
+            Map<String, PeriodInfo> periodMeta = new LinkedHashMap<>();
+            List<String> validationErrors = new ArrayList<>();
+
+            if (detailSheet != null) {
+                parseDetailSheet(detailSheet, evaluator, defaultPeriod, batchId, detailsByPeriod, periodMeta, validationErrors);
+            }
+
+            if (!validationErrors.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", String.join(" ", validationErrors.subList(0, Math.min(3, validationErrors.size()))));
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            // If user selected a specific period in modal and uploaded a single-period file with another period label, remap to selected period
+            String remappedFromPeriod = null;
+            if (hasExplicitPeriod && detailsByPeriod.size() == 1 && !detailsByPeriod.containsKey(defaultPeriod.periodCode)) {
+                String sourcePeriodCode = detailsByPeriod.keySet().iterator().next();
+                List<QaProcessDetailRow> rowsToRemap = detailsByPeriod.remove(sourcePeriodCode);
+                if (rowsToRemap != null) {
+                    for (QaProcessDetailRow dr : rowsToRemap) {
+                        dr.periodCode = defaultPeriod.periodCode;
+                        dr.reportPeriodLabel = defaultPeriod.label;
+                    }
+                    detailsByPeriod.put(defaultPeriod.periodCode, rowsToRemap);
+                    periodMeta.put(defaultPeriod.periodCode, defaultPeriod);
+                    remappedFromPeriod = sourcePeriodCode;
+                }
+            }
+
+            Map<String, QaProcessSummaryRow> summaryFromSheet = new LinkedHashMap<>();
+            if (summarySheet != null) {
+                parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, summaryFromSheet, periodMeta);
+                if (remappedFromPeriod != null) {
+                    summaryFromSheet.remove(remappedFromPeriod);
+                }
+            }
+
+            // Build final summaries: detail rows take priority for any period present in detailSheet
+            Map<String, QaProcessSummaryRow> finalSummaries = new LinkedHashMap<>();
+            int rowIdx = 1;
+
+            for (Map.Entry<String, List<QaProcessDetailRow>> entry : detailsByPeriod.entrySet()) {
+                String pCode = entry.getKey();
+                List<QaProcessDetailRow> rawList = entry.getValue();
+                if (rawList.isEmpty()) continue;
+
+                // Deduplicate by non-empty process_code or normalized process_name within the same period
+                Set<String> seenCodes = new HashSet<>();
+                Set<String> seenNames = new HashSet<>();
+                List<QaProcessDetailRow> deduped = new ArrayList<>();
+                int automatedCount = 0;
+                int semiCount = 0;
+                int manualCount = 0;
+
+                for (QaProcessDetailRow dr : rawList) {
+                    String codeKey = dr.processCode != null ? dr.processCode.trim().toUpperCase(Locale.ROOT) : "";
+                    String nameKey = normalizeText(dr.processName);
+                    if (!codeKey.isEmpty()) {
+                        if (!seenCodes.add(codeKey)) continue;
+                    } else if (!nameKey.isEmpty()) {
+                        if (!seenNames.add(nameKey)) continue;
+                    }
+                    deduped.add(dr);
+                    if ("AUTOMATED".equals(dr.automationStatus)) {
+                        automatedCount++;
+                    } else if ("SEMI_AUTOMATED".equals(dr.automationStatus)) {
+                        semiCount++;
+                    } else {
+                        manualCount++;
+                    }
+                }
+                entry.setValue(deduped);
+
+                PeriodInfo pi = periodMeta.getOrDefault(pCode, defaultPeriod);
+                QaProcessSummaryRow sr = new QaProcessSummaryRow();
+                sr.rowOrder = rowIdx++;
+                sr.periodCode = pCode;
+                sr.reportPeriodLabel = pi.label;
+                sr.totalProcesses = deduped.size();
+                sr.automatedProcesses = automatedCount;
+                sr.semiAutomatedProcesses = semiCount;
+                sr.manualProcesses = manualCount;
+                sr.automationRate = computeRate(automatedCount, deduped.size());
+                sr.sourceMode = "EXCEL_UPLOAD";
+                sr.validationStatus = "OK";
+                QaProcessSummaryRow sheetNoteRow = summaryFromSheet.get(pCode);
+                sr.notes = (sheetNoteRow != null && sheetNoteRow.notes != null && !sheetNoteRow.notes.isEmpty())
+                        ? sheetNoteRow.notes
+                        : String.format("Tổng hợp từ %d quy trình QA (%d tự động, %d bán tự động, %d thủ công; tỷ lệ %.2f%%).",
+                                sr.totalProcesses, sr.automatedProcesses, sr.semiAutomatedProcesses, sr.manualProcesses, sr.automationRate);
+                sr.fileName = originalFilename;
+                sr.batchId = batchId;
+
+                finalSummaries.put(pCode, sr);
+            }
+
+            // Also include periods entered only in Tong_hop_D808 sheet (with totalProcesses > 0)
+            for (Map.Entry<String, QaProcessSummaryRow> entry : summaryFromSheet.entrySet()) {
+                String pCode = entry.getKey();
+                QaProcessSummaryRow candidate = entry.getValue();
+                if (!finalSummaries.containsKey(pCode) && candidate.totalProcesses > 0) {
+                    candidate.rowOrder = rowIdx++;
+                    finalSummaries.put(pCode, candidate);
+                }
+            }
+
+            if (finalSummaries.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", "Không tìm thấy dữ liệu quy trình QA hợp lệ trong tệp Excel. Vui lòng nhập danh sách tại Sheet \"Danh_sach_quy_trinh_QA\" hoặc số tổng hợp tại Sheet \"Tong_hop_D808\".");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            // Persist per period (replace existing records for uploaded periods)
+            for (QaProcessSummaryRow sr : finalSummaries.values()) {
+                jdbcTemplate.update("DELETE FROM dbo.kpi_d808_qa_process_summary WHERE period_code = ?", sr.periodCode);
+                jdbcTemplate.update(
+                    "INSERT INTO dbo.kpi_d808_qa_process_summary " +
+                    "(period_code, report_period_label, row_order, total_processes, automated_processes, " +
+                    " semi_automated_processes, manual_processes, automation_rate, source_mode, validation_status, " +
+                    " notes, file_name, uploaded_by, uploaded_at, updated_at, batch_id) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSDATETIME(), SYSDATETIME(), ?)",
+                    sr.periodCode, sr.reportPeriodLabel, sr.rowOrder,
+                    sr.totalProcesses, sr.automatedProcesses,
+                    sr.semiAutomatedProcesses, sr.manualProcesses,
+                    BigDecimal.valueOf(sr.automationRate), sr.sourceMode, sr.validationStatus,
+                    sr.notes, sr.fileName, uploadedBy, sr.batchId
+                );
+
+                List<QaProcessDetailRow> pDetails = detailsByPeriod.get(sr.periodCode);
+                jdbcTemplate.update("DELETE FROM dbo.kpi_d808_qa_process_details WHERE period_code = ?", sr.periodCode);
+                if (pDetails != null && !pDetails.isEmpty()) {
+                    batchInsertDetails(pDetails);
+                }
+
+                syncKpiDataPoint(sr.periodCode, sr.reportPeriodLabel, sr.automationRate, sr.notes, "EXCEL_UPLOAD");
+            }
+
+            String activePeriodCode = finalSummaries.containsKey(defaultPeriod.periodCode)
+                    ? defaultPeriod.periodCode
+                    : finalSummaries.keySet().iterator().next();
+            QaProcessSummaryRow activeSummary = finalSummaries.get(activePeriodCode);
+
+            JSONObject responsePayload = buildDataResponse(activePeriodCode);
+            responsePayload.put("status", "SUCCESS");
+            responsePayload.put("uploaded_periods", finalSummaries.size());
+            responsePayload.put("file_name", originalFilename);
+            responsePayload.put("calc_note", String.format(
+                "[Từ tệp \"%s\"]: Chỉ số D8.08 năm học %s = %d/%d quy trình QA vận hành tự động (%.2f%%; %d bán tự động, %d thủ công).",
+                originalFilename, activeSummary.reportPeriodLabel,
+                activeSummary.automatedProcesses, activeSummary.totalProcesses, activeSummary.automationRate,
+                activeSummary.semiAutomatedProcesses, activeSummary.manualProcesses
+            ));
+            responsePayload.put("message", String.format(
+                "Đã tải lên thành công dữ liệu D8.08 cho %d kỳ báo cáo (Năm học %s: %.2f%% — %d/%d quy trình tự động).",
+                finalSummaries.size(), activeSummary.reportPeriodLabel,
+                activeSummary.automationRate, activeSummary.automatedProcesses, activeSummary.totalProcesses
+            ));
+
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(responsePayload.toString());
+
+        } catch (Exception e) {
+            log.error("Failed to upload D8.08 QA processes Excel", e);
+            result.put("status", "ERROR");
+            result.put("message", "Lỗi xử lý tệp Excel D8.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(result.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. POST /kpi/d808/save (Direct manual entry)
+    // -------------------------------------------------------------------------
+    @PostMapping(value = "/save", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> saveManualQaProcesses(@RequestBody Map<String, Object> body) {
+        JSONObject result = new JSONObject();
+        try {
+            String rawPeriod = body.get("period") != null ? String.valueOf(body.get("period")) : null;
+            PeriodInfo pi = normalizePeriod(rawPeriod, null);
+
+            Integer automatedProcesses = parseJsonNonNegativeInt(body.get("automated_processes"));
+            Integer totalProcesses = parseJsonNonNegativeInt(body.get("total_processes"));
+            Integer semiAutomatedProcesses = parseJsonNonNegativeInt(body.get("semi_automated_processes"));
+
+            if (totalProcesses == null || totalProcesses <= 0) {
+                result.put("status", "ERROR");
+                result.put("message", "Tổng số quy trình QA phải là số nguyên lớn hơn 0.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+            if (automatedProcesses == null || automatedProcesses < 0) {
+                result.put("status", "ERROR");
+                result.put("message", "Số quy trình QA vận hành tự động phải là số nguyên ≥ 0.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+            if (automatedProcesses > totalProcesses) {
+                result.put("status", "ERROR");
+                result.put("message", "Số quy trình QA vận hành tự động không được lớn hơn Tổng số quy trình QA.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            int semiCount = (semiAutomatedProcesses != null && semiAutomatedProcesses >= 0)
+                    ? Math.min(semiAutomatedProcesses, totalProcesses - automatedProcesses)
+                    : 0;
+            int manualCount = Math.max(0, totalProcesses - automatedProcesses - semiCount);
+            double rate = computeRate(automatedProcesses, totalProcesses);
+
+            String notes = body.get("notes") != null ? String.valueOf(body.get("notes")).trim() : "";
+            if (notes.isEmpty()) {
+                notes = String.format("Nhập trực tiếp: %d/%d quy trình QA vận hành tự động (%.2f%%).",
+                        automatedProcesses, totalProcesses, rate);
+            }
+            Integer uploadedBy = parseJsonNonNegativeInt(body.get("uploaded_by"));
+            String batchId = UUID.randomUUID().toString();
+
+            jdbcTemplate.update("DELETE FROM dbo.kpi_d808_qa_process_summary WHERE period_code = ?", pi.periodCode);
+            jdbcTemplate.update("DELETE FROM dbo.kpi_d808_qa_process_details WHERE period_code = ?", pi.periodCode);
+
+            jdbcTemplate.update(
+                "INSERT INTO dbo.kpi_d808_qa_process_summary " +
+                "(period_code, report_period_label, row_order, total_processes, automated_processes, " +
+                " semi_automated_processes, manual_processes, automation_rate, source_mode, validation_status, " +
+                " notes, file_name, uploaded_by, uploaded_at, updated_at, batch_id) " +
+                "VALUES (?, ?, 1, ?, ?, ?, ?, ?, N'MANUAL_DIRECT', N'OK', ?, NULL, ?, SYSDATETIME(), SYSDATETIME(), ?)",
+                pi.periodCode, pi.label, totalProcesses, automatedProcesses,
+                semiCount, manualCount, BigDecimal.valueOf(rate), notes, uploadedBy, batchId
+            );
+
+            syncKpiDataPoint(pi.periodCode, pi.label, rate, notes, "MANUAL_DIRECT");
+
+            JSONObject responsePayload = buildDataResponse(pi.periodCode);
+            responsePayload.put("status", "SUCCESS");
+            responsePayload.put("calc_note", String.format(
+                "[Nhập trực tiếp]: Chỉ số D8.08 năm học %s = %d/%d quy trình QA vận hành tự động (%.2f%%).",
+                pi.label, automatedProcesses, totalProcesses, rate
+            ));
+            responsePayload.put("message", String.format(
+                "Đã lưu thành công dữ liệu D8.08 năm học %s (%.2f%% — %d/%d quy trình QA tự động).",
+                pi.label, rate, automatedProcesses, totalProcesses
+            ));
+
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(responsePayload.toString());
+
+        } catch (Exception e) {
+            log.error("Failed to save manual D8.08 data", e);
+            result.put("status", "ERROR");
+            result.put("message", "Lỗi lưu dữ liệu D8.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(result.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. GET /kpi/d808/data
+    // -------------------------------------------------------------------------
+    @GetMapping("/data")
+    public ResponseEntity<String> getQaProcesses(
+            @RequestParam(value = "period", required = false) String period) {
+        try {
+            PeriodInfo reqPeriod = (period != null && !period.trim().isEmpty())
+                    ? normalizePeriod(period, null)
+                    : null;
+            JSONObject payload = buildDataResponse(reqPeriod != null ? reqPeriod.periodCode : null);
+            payload.put("status", "SUCCESS");
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(payload.toString());
+        } catch (Exception e) {
+            log.error("Error fetching D8.08 data", e);
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", "Lỗi truy vấn dữ liệu D8.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(err.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. DELETE /kpi/d808/data
+    // -------------------------------------------------------------------------
+    @DeleteMapping("/data")
+    public ResponseEntity<String> deleteQaProcesses(
+            @RequestParam(value = "period", required = false) String period) {
+        JSONObject result = new JSONObject();
+        try {
+            if (period == null || period.trim().isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", "Thiếu tham số period cần xóa.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+            PeriodInfo pi = normalizePeriod(period, null);
+            int deletedSummary = jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_d808_qa_process_summary WHERE period_code = ? OR report_period_label = ?",
+                pi.periodCode, pi.label
+            );
+            int deletedDetails = jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_d808_qa_process_details WHERE period_code = ? OR report_period_label = ?",
+                pi.periodCode, pi.label
+            );
+
+            if (kpiExtendService != null) {
+                try {
+                    kpiExtendService.invalidateKpisWithAssignmentsCache();
+                } catch (Exception ignore) {}
+            }
+
+            JSONObject payload = buildDataResponse(pi.periodCode);
+            payload.put("status", "SUCCESS");
+            payload.put("deleted_summary", deletedSummary);
+            payload.put("deleted_details", deletedDetails);
+            payload.put("message", String.format("Đã xóa dữ liệu D8.08 của kỳ %s.", pi.label));
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(payload.toString());
+        } catch (Exception e) {
+            log.error("Error deleting D8.08 data", e);
+            result.put("status", "ERROR");
+            result.put("message", "Lỗi xóa dữ liệu D8.08: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(result.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Response Builder
+    // -------------------------------------------------------------------------
+    private JSONObject buildDataResponse(String requestedPeriodCode) {
+        JSONObject payload = new JSONObject();
+
+        List<Map<String, Object>> summaryRows = jdbcTemplate.queryForList(
+            "SELECT id, period_code, report_period_label, row_order, total_processes, automated_processes, " +
+            "       semi_automated_processes, manual_processes, automation_rate, source_mode, validation_status, " +
+            "       notes, file_name, uploaded_by, uploaded_at, updated_at, batch_id " +
+            "FROM dbo.kpi_d808_qa_process_summary " +
+            "ORDER BY report_period_label DESC, period_code DESC, id DESC"
+        );
+
+        JSONArray rowsArr = new JSONArray();
+        Map<String, Object> activeRowMap = null;
+
+        for (Map<String, Object> r : summaryRows) {
+            JSONObject obj = new JSONObject();
+            String pCode = String.valueOf(r.get("period_code"));
+            obj.put("id", r.get("id"));
+            obj.put("period_code", pCode);
+            obj.put("report_period_label", r.get("report_period_label"));
+            obj.put("row_order", r.get("row_order"));
+            obj.put("total_processes", r.get("total_processes"));
+            obj.put("automated_processes", r.get("automated_processes"));
+            obj.put("semi_automated_processes", r.get("semi_automated_processes"));
+            obj.put("manual_processes", r.get("manual_processes"));
+            obj.put("automation_rate", r.get("automation_rate"));
+            obj.put("source_mode", r.get("source_mode"));
+            obj.put("validation_status", r.get("validation_status"));
+            obj.put("notes", r.get("notes") != null ? r.get("notes") : "");
+            obj.put("file_name", r.get("file_name") != null ? r.get("file_name") : JSONObject.NULL);
+            obj.put("uploaded_at", r.get("uploaded_at") != null ? String.valueOf(r.get("uploaded_at")) : JSONObject.NULL);
+            obj.put("updated_at", r.get("updated_at") != null ? String.valueOf(r.get("updated_at")) : JSONObject.NULL);
+            rowsArr.put(obj);
+
+            if (activeRowMap == null && requestedPeriodCode != null && pCode.equalsIgnoreCase(requestedPeriodCode)) {
+                activeRowMap = r;
+            }
+        }
+
+        if (activeRowMap == null && requestedPeriodCode == null && !summaryRows.isEmpty()) {
+            activeRowMap = summaryRows.get(0);
+        }
+
+        String activePeriodCode = activeRowMap != null
+                ? String.valueOf(activeRowMap.get("period_code"))
+                : (requestedPeriodCode != null ? requestedPeriodCode : defaultCurrentSchoolYear().periodCode);
+
+        JSONArray detailsArr = new JSONArray();
+        if (activeRowMap != null) {
+            List<Map<String, Object>> detailRows = jdbcTemplate.queryForList(
+                "SELECT id, period_code, report_period_label, row_order, process_code, process_name, process_group, " +
+                "       owner_unit, is_automated, automation_status, platform_system, automation_level, " +
+                "       go_live_date, notes " +
+                "FROM dbo.kpi_d808_qa_process_details " +
+                "WHERE period_code = ? " +
+                "ORDER BY row_order ASC, id ASC",
+                activePeriodCode
+            );
+
+            for (Map<String, Object> d : detailRows) {
+                JSONObject dobj = new JSONObject();
+                dobj.put("id", d.get("id"));
+                dobj.put("period_code", d.get("period_code"));
+                dobj.put("report_period_label", d.get("report_period_label"));
+                dobj.put("row_order", d.get("row_order"));
+                dobj.put("process_code", d.get("process_code") != null ? d.get("process_code") : "");
+                dobj.put("process_name", d.get("process_name") != null ? d.get("process_name") : "");
+                dobj.put("process_group", d.get("process_group") != null ? d.get("process_group") : "Đảm bảo chất lượng nội bộ (IQA)");
+                dobj.put("owner_unit", d.get("owner_unit") != null ? d.get("owner_unit") : "");
+                Object isAutoObj = d.get("is_automated");
+                boolean isAutomated = (isAutoObj instanceof Boolean)
+                        ? (Boolean) isAutoObj
+                        : (isAutoObj instanceof Number && ((Number) isAutoObj).intValue() != 0);
+                dobj.put("is_automated", isAutomated);
+                dobj.put("automation_status", d.get("automation_status") != null ? d.get("automation_status") : (isAutomated ? "AUTOMATED" : "MANUAL"));
+                dobj.put("platform_system", d.get("platform_system") != null ? d.get("platform_system") : "");
+                dobj.put("automation_level", d.get("automation_level") != null ? d.get("automation_level") : "");
+                dobj.put("go_live_date", formatSqlDate(d.get("go_live_date")));
+                dobj.put("notes", d.get("notes") != null ? d.get("notes") : "");
+                detailsArr.put(dobj);
+            }
+        }
+
+        payload.put("has_data", activeRowMap != null);
+        payload.put("active_period", activePeriodCode);
+        payload.put("active_report_label", activeRowMap != null
+                ? activeRowMap.get("report_period_label")
+                : normalizePeriod(activePeriodCode, null).label);
+        payload.put("active_value", activeRowMap != null ? activeRowMap.get("automation_rate") : JSONObject.NULL);
+
+        if (activeRowMap != null) {
+            JSONObject activeObj = new JSONObject();
+            activeObj.put("id", activeRowMap.get("id"));
+            activeObj.put("period_code", activeRowMap.get("period_code"));
+            activeObj.put("report_period_label", activeRowMap.get("report_period_label"));
+            activeObj.put("total_processes", activeRowMap.get("total_processes"));
+            activeObj.put("automated_processes", activeRowMap.get("automated_processes"));
+            activeObj.put("semi_automated_processes", activeRowMap.get("semi_automated_processes"));
+            activeObj.put("manual_processes", activeRowMap.get("manual_processes"));
+            activeObj.put("automation_rate", activeRowMap.get("automation_rate"));
+            activeObj.put("source_mode", activeRowMap.get("source_mode"));
+            activeObj.put("notes", activeRowMap.get("notes") != null ? activeRowMap.get("notes") : "");
+            activeObj.put("file_name", activeRowMap.get("file_name") != null ? activeRowMap.get("file_name") : JSONObject.NULL);
+            activeObj.put("updated_at", activeRowMap.get("updated_at") != null ? String.valueOf(activeRowMap.get("updated_at")) : JSONObject.NULL);
+            payload.put("active_row", activeObj);
+        } else {
+            payload.put("active_row", JSONObject.NULL);
+        }
+
+        payload.put("rows", rowsArr);
+        payload.put("details", detailsArr);
+        return payload;
+    }
+
+    private String formatSqlDate(Object val) {
+        if (val == null) return "";
+        if (val instanceof java.sql.Date sqlDate) {
+            return sqlDate.toLocalDate().format(DISPLAY_DATE_FMT);
+        }
+        if (val instanceof LocalDate ld) {
+            return ld.format(DISPLAY_DATE_FMT);
+        }
+        String s = String.valueOf(val).trim();
+        if (s.length() >= 10) {
+            try {
+                return LocalDate.parse(s.substring(0, 10)).format(DISPLAY_DATE_FMT);
+            } catch (Exception ignore) {}
+        }
+        return s;
+    }
+
+    // -------------------------------------------------------------------------
+    // Sheet Detection & Parsing
+    // -------------------------------------------------------------------------
+    private Sheet findDetailSheet(Workbook workbook) {
+        for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
+            Sheet s = workbook.getSheetAt(i);
+            String name = normalizeText(s.getSheetName());
+            if (name.contains("huong dan") || name.contains("guide") || name.contains("tong hop") || name.contains("summary")) {
+                continue;
+            }
+            if (name.contains("danh sach") || name.contains("quy trinh") || name.contains("process") || name.contains("qa")) {
+                return s;
+            }
+        }
+        for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
+            Sheet s = workbook.getSheetAt(i);
+            String name = normalizeText(s.getSheetName());
+            if (!name.contains("huong dan") && !name.contains("tong hop") && !name.contains("summary")) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private Sheet findSummarySheet(Workbook workbook, Sheet detailSheet) {
+        for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
+            Sheet s = workbook.getSheetAt(i);
+            if (s == detailSheet) continue;
+            String name = normalizeText(s.getSheetName());
+            if (name.contains("tong hop") || name.contains("summary")) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private void parseDetailSheet(
+            Sheet sheet,
+            FormulaEvaluator evaluator,
+            PeriodInfo defaultPeriod,
+            String batchId,
+            Map<String, List<QaProcessDetailRow>> detailsByPeriod,
+            Map<String, PeriodInfo> periodMeta,
+            List<String> validationErrors) {
+
+        int headerRowIdx = -1;
+        int colPeriod = 1, colCode = 2, colName = 3, colGroup = 4, colUnit = 5;
+        int colStatus = 6, colPlatform = 7, colLevel = 8, colDate = 9, colNotes = 10;
+
+        int maxScan = Math.min(12, sheet.getLastRowNum());
+        for (int r = 0; r <= maxScan; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            boolean hasProcessName = false;
+            boolean hasStatus = false;
+            for (int c = 0; c < row.getLastCellNum(); c++) {
+                String txt = normalizeText(getCellString(row.getCell(c), evaluator));
+                if (txt.isEmpty()) continue;
+                if (txt.contains("ten quy trinh")) {
+                    hasProcessName = true;
+                    colName = c;
+                } else if (txt.contains("nam hoc") || txt.contains("nam") || txt.contains("ky")) {
+                    colPeriod = c;
+                } else if (txt.contains("ma quy trinh") || txt.equals("ma qt")) {
+                    colCode = c;
+                } else if (txt.contains("nhom quy trinh") || txt.contains("nhom")) {
+                    colGroup = c;
+                } else if (txt.contains("don vi")) {
+                    colUnit = c;
+                } else if (txt.contains("trang thai")) {
+                    hasStatus = true;
+                    colStatus = c;
+                } else if (txt.contains("he thong") || txt.contains("nen tang")) {
+                    colPlatform = c;
+                } else if (txt.contains("hinh thuc") || txt.contains("muc do")) {
+                    colLevel = c;
+                } else if (txt.contains("ngay")) {
+                    colDate = c;
+                } else if (txt.contains("ghi chu")) {
+                    colNotes = c;
+                }
+            }
+            if (hasProcessName && hasStatus) {
+                headerRowIdx = r;
+                break;
+            }
+        }
+
+        if (headerRowIdx < 0) {
+            headerRowIdx = 3; // Default Row 4 (0-based 3)
+        }
+
+        int orderCounter = 1;
+        for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+
+            String processName = getCellString(row.getCell(colName), evaluator);
+            String processCode = getCellString(row.getCell(colCode), evaluator);
+            String statusStr = getCellString(row.getCell(colStatus), evaluator);
+
+            if (processName.isEmpty() && processCode.isEmpty() && statusStr.isEmpty()) {
+                continue;
+            }
+
+            if (processName.isEmpty()) {
+                validationErrors.add("Dòng " + (r + 1) + ": Thiếu Tên quy trình QA.");
+                continue;
+            }
+
+            String periodRaw = getCellString(row.getCell(colPeriod), evaluator);
+            PeriodInfo pi = normalizePeriod(periodRaw, defaultPeriod.periodCode);
+            periodMeta.putIfAbsent(pi.periodCode, pi);
+
+            String automationLevel = getCellString(row.getCell(colLevel), evaluator);
+            String status = parseAutomationStatus(statusStr, automationLevel);
+            LocalDate goLiveDate = parseLocalDate(row.getCell(colDate), evaluator);
+
+            QaProcessDetailRow dr = new QaProcessDetailRow();
+            dr.rowOrder = orderCounter++;
+            dr.periodCode = pi.periodCode;
+            dr.reportPeriodLabel = pi.label;
+            dr.processCode = processCode;
+            dr.processName = processName;
+            dr.processGroup = normalizeProcessGroup(getCellString(row.getCell(colGroup), evaluator));
+            dr.ownerUnit = getCellString(row.getCell(colUnit), evaluator);
+            dr.automationStatus = status;
+            dr.isAutomated = "AUTOMATED".equals(status);
+            dr.platformSystem = getCellString(row.getCell(colPlatform), evaluator);
+            dr.automationLevel = automationLevel;
+            dr.goLiveDate = goLiveDate;
+            dr.notes = getCellString(row.getCell(colNotes), evaluator);
+            dr.batchId = batchId;
+
+            detailsByPeriod.computeIfAbsent(pi.periodCode, k -> new ArrayList<>()).add(dr);
+        }
+    }
+
+    private void parseSummarySheet(
+            Sheet sheet,
+            FormulaEvaluator evaluator,
+            PeriodInfo defaultPeriod,
+            String fileName,
+            String batchId,
+            Map<String, QaProcessSummaryRow> outMap,
+            Map<String, PeriodInfo> periodMeta) {
+
+        int headerRowIdx = 3;
+        int colPeriod = 1, colTotal = 2, colAuto = 3, colSemi = 4, colManual = 5, colNotes = 7;
+
+        int maxScan = Math.min(10, sheet.getLastRowNum());
+        for (int r = 0; r <= maxScan; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            boolean hasTotal = false;
+            boolean hasAuto = false;
+            for (int c = 0; c < row.getLastCellNum(); c++) {
+                String txt = normalizeText(getCellString(row.getCell(c), evaluator));
+                if (txt.contains("nam") || txt.contains("ky")) {
+                    colPeriod = c;
+                } else if (txt.contains("tong so")) {
+                    colTotal = c;
+                    hasTotal = true;
+                } else if (txt.contains("ban tu dong")) {
+                    colSemi = c;
+                } else if (txt.contains("thu cong")) {
+                    colManual = c;
+                } else if (txt.contains("tu dong")) {
+                    colAuto = c;
+                    hasAuto = true;
+                } else if (txt.contains("ghi chu")) {
+                    colNotes = c;
+                }
+            }
+            if (hasTotal && hasAuto) {
+                headerRowIdx = r;
+                break;
+            }
+        }
+
+        int orderIdx = 1;
+        for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+
+            String pRaw = getCellString(row.getCell(colPeriod), evaluator);
+            Integer total = parseNonNegativeInt(row.getCell(colTotal), evaluator);
+            Integer auto = parseNonNegativeInt(row.getCell(colAuto), evaluator);
+            if (pRaw.isEmpty() && total == null && auto == null) continue;
+            if (total == null || total <= 0) continue;
+
+            int autoCount = auto != null ? Math.min(auto, total) : 0;
+            Integer semiParsed = parseNonNegativeInt(row.getCell(colSemi), evaluator);
+            int semiCount = semiParsed != null ? Math.min(semiParsed, Math.max(0, total - autoCount)) : 0;
+            Integer manualParsed = parseNonNegativeInt(row.getCell(colManual), evaluator);
+            int manualCount = manualParsed != null
+                    ? Math.min(manualParsed, Math.max(0, total - autoCount))
+                    : Math.max(0, total - autoCount - semiCount);
+
+            PeriodInfo pi = normalizePeriod(pRaw, defaultPeriod.periodCode);
+            periodMeta.putIfAbsent(pi.periodCode, pi);
+
+            QaProcessSummaryRow sr = new QaProcessSummaryRow();
+            sr.rowOrder = orderIdx++;
+            sr.periodCode = pi.periodCode;
+            sr.reportPeriodLabel = pi.label;
+            sr.totalProcesses = total;
+            sr.automatedProcesses = autoCount;
+            sr.semiAutomatedProcesses = semiCount;
+            sr.manualProcesses = manualCount;
+            sr.automationRate = computeRate(autoCount, total);
+            sr.sourceMode = "EXCEL_UPLOAD";
+            sr.validationStatus = "OK";
+            sr.notes = getCellString(row.getCell(colNotes), evaluator);
+            sr.fileName = fileName;
+            sr.batchId = batchId;
+
+            outMap.put(pi.periodCode, sr);
+        }
+    }
+
+    private void batchInsertDetails(List<QaProcessDetailRow> details) {
+        String sql =
+            "INSERT INTO dbo.kpi_d808_qa_process_details " +
+            "(period_code, report_period_label, row_order, process_code, process_name, process_group, " +
+            " owner_unit, is_automated, automation_status, platform_system, automation_level, " +
+            " go_live_date, notes, batch_id, uploaded_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSDATETIME())";
+
+        jdbcTemplate.batchUpdate(sql, new BatchPreparedStatementSetter() {
+            @Override
+            public void setValues(PreparedStatement ps, int i) throws SQLException {
+                QaProcessDetailRow dr = details.get(i);
+                ps.setString(1, dr.periodCode);
+                ps.setString(2, dr.reportPeriodLabel);
+                ps.setInt(3, dr.rowOrder);
+                setNullableString(ps, 4, dr.processCode);
+                ps.setString(5, dr.processName);
+                ps.setString(6, dr.processGroup);
+                setNullableString(ps, 7, dr.ownerUnit);
+                ps.setBoolean(8, dr.isAutomated);
+                ps.setString(9, dr.automationStatus);
+                setNullableString(ps, 10, dr.platformSystem);
+                setNullableString(ps, 11, dr.automationLevel);
+                if (dr.goLiveDate != null) {
+                    ps.setDate(12, Date.valueOf(dr.goLiveDate));
+                } else {
+                    ps.setNull(12, Types.DATE);
+                }
+                setNullableString(ps, 13, dr.notes);
+                ps.setString(14, dr.batchId);
+            }
+
+            @Override
+            public int getBatchSize() {
+                return details.size();
+            }
+        });
+    }
+
+    private void syncKpiDataPoint(String periodCode, String reportLabel, double actualValue, String notes, String entrySource) {
+        try {
+            Integer kpiId = null;
+            try {
+                kpiId = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 kpi_id FROM dbo.kpi_definitions WHERE kpi_code = 'D8.08' AND (is_deleted = 0 OR is_deleted IS NULL)",
+                    Integer.class
+                );
+            } catch (Exception ignore) {}
+
+            if (kpiId == null) {
+                log.warn("KPI definition D8.08 not found in dbo.kpi_definitions; skipping kpi_data_points sync.");
+                return;
+            }
+
+            Integer periodId = null;
+            try {
+                periodId = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 period_id FROM dbo.period_instances WHERE period_code = ? OR period_code LIKE ?",
+                    Integer.class, periodCode, "%" + reportLabel + "%"
+                );
+            } catch (Exception ignore) {}
+
+            if (periodId == null) {
+                log.info("No matching period_id in dbo.period_instances for {}; skipping kpi_data_points sync for D8.08.", periodCode);
+                return;
+            }
+
+            String checkSql = "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL ORDER BY data_id DESC";
+            List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(checkSql, kpiId, periodId);
+
+            if (!existingRows.isEmpty()) {
+                int dataId = ((Number) existingRows.get(0).get("data_id")).intValue();
+                String updateSql = "UPDATE dbo.kpi_data_points SET actual_value = ?, updated_at = GETDATE(), notes = ?, entry_source = ?, updated_by_system = 'KpiD808Controller', is_auto_locked = 1 WHERE data_id = ?";
+                jdbcTemplate.update(updateSql, actualValue, notes, entrySource, dataId);
+            } else {
+                String insertSql = "INSERT INTO dbo.kpi_data_points (kpi_id, period_id, actual_value, updated_at, status_id, notes, entry_source, updated_by_system, is_auto_locked) VALUES (?, ?, ?, GETDATE(), 5, ?, ?, 'KpiD808Controller', 1)";
+                jdbcTemplate.update(insertSql, kpiId, periodId, actualValue, notes, entrySource);
+            }
+
+            if (kpiExtendService != null) {
+                try {
+                    kpiExtendService.invalidateKpisWithAssignmentsCache();
+                } catch (Exception ignore) {}
+            }
+        } catch (Exception e) {
+            log.warn("Could not sync KPI D8.08 ({}) to kpi_data_points: {}", periodCode, e.getMessage());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Utility Helpers
+    // -------------------------------------------------------------------------
+    private void setNullableString(PreparedStatement ps, int index, String val) throws SQLException {
+        if (val == null || val.trim().isEmpty()) {
+            ps.setNull(index, Types.NVARCHAR);
+        } else {
+            ps.setString(index, val.trim());
+        }
+    }
+
+    private Integer parseJsonNonNegativeInt(Object val) {
+        if (val == null) return null;
+        if (val instanceof Number n) {
+            int v = n.intValue();
+            return v >= 0 ? v : null;
+        }
+        try {
+            String s = String.valueOf(val).replaceAll("[,\\s]", "").trim();
+            if (s.isEmpty()) return null;
+            int v = Integer.parseInt(s);
+            return v >= 0 ? v : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private LocalDate parseLocalDate(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return null;
+        try {
+            if (cell.getCellType() == CellType.NUMERIC && DateUtil.isCellDateFormatted(cell)) {
+                return cell.getLocalDateTimeCellValue().toLocalDate();
+            }
+            CellValue cv = evaluator.evaluate(cell);
+            if (cv == null) return null;
+            if (cv.getCellType() == CellType.NUMERIC) {
+                double num = cv.getNumberValue();
+                if (DateUtil.isValidExcelDate(num) && num >= 20000) {
+                    return DateUtil.getLocalDateTime(num).toLocalDate();
+                }
+                return null;
+            }
+            if (cv.getCellType() == CellType.STRING) {
+                String s = cv.getStringValue().trim();
+                if (s.isEmpty()) return null;
+                if (s.length() > 10 && (s.charAt(10) == 'T' || s.charAt(10) == ' ')) {
+                    s = s.substring(0, 10);
+                }
+                for (DateTimeFormatter fmt : PARSE_DATE_FMTS) {
+                    try {
+                        return LocalDate.parse(s, fmt);
+                    } catch (Exception ignore) {}
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Could not parse date cell: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    private String getCellString(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return "";
+        try {
+            if (cell.getCellType() == CellType.NUMERIC && DateUtil.isCellDateFormatted(cell)) {
+                LocalDate ld = cell.getLocalDateTimeCellValue().toLocalDate();
+                return ld.format(DISPLAY_DATE_FMT);
+            }
+            CellValue cv = evaluator.evaluate(cell);
+            if (cv == null) return "";
+            return switch (cv.getCellType()) {
+                case STRING -> cv.getStringValue().trim();
+                case NUMERIC -> {
+                    double d = cv.getNumberValue();
+                    if (d == Math.floor(d)) yield String.valueOf((long) d);
+                    yield String.valueOf(d);
+                }
+                case BOOLEAN -> String.valueOf(cv.getBooleanValue());
+                default -> "";
+            };
+        } catch (Exception e) {
+            return cell.toString().trim();
+        }
+    }
+
+    private Integer parseNonNegativeInt(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return null;
+        try {
+            CellValue cv = evaluator.evaluate(cell);
+            if (cv == null) return null;
+            if (cv.getCellType() == CellType.NUMERIC) {
+                double d = cv.getNumberValue();
+                if (d < 0) return null;
+                return (int) Math.round(d);
+            }
+            if (cv.getCellType() == CellType.STRING) {
+                String s = cv.getStringValue().replaceAll("[,\\s]", "").trim();
+                if (s.isEmpty()) return null;
+                int v = Integer.parseInt(s);
+                return v >= 0 ? v : null;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static class QaProcessSummaryRow {
+        int rowOrder;
+        String periodCode;
+        String reportPeriodLabel;
+        int totalProcesses;
+        int automatedProcesses;
+        int semiAutomatedProcesses;
+        int manualProcesses;
+        double automationRate;
+        String sourceMode;
+        String validationStatus;
+        String notes;
+        String fileName;
+        String batchId;
+    }
+
+    private static class QaProcessDetailRow {
+        int rowOrder;
+        String periodCode;
+        String reportPeriodLabel;
+        String processCode;
+        String processName;
+        String processGroup;
+        String ownerUnit;
+        boolean isAutomated;
+        String automationStatus;
+        String platformSystem;
+        String automationLevel;
+        LocalDate goLiveDate;
+        String notes;
+        String batchId;
+    }
+}

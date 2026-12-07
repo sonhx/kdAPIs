@@ -145,6 +145,10 @@ public class KpiBaseMetricCascadeService {
             );
             cascadeQ701Composite(results, baseLogId, code, basePeriodCode, oldBaseValue, newBaseValue, actorId, actorName);
         } else if ("FULLTIME_LECTURERS".equals(code)) {
+            cascadeSingleRatioTable(
+                results, baseLogId, code, basePeriodCode, schoolYear, oldBaseInt, newBaseInt, allowDeptOverride, actorId, actorName,
+                "G2.05", "dbo.kpi_g205_avg_papers_summary", "total_fulltime_lecturers", "total_papers", "avg_papers_per_lecturer", 7, false, "bài/GV"
+            );
             cascadeAutoCalculationServices(results, baseLogId, code, basePeriodCode, oldBaseValue, newBaseValue, actorId, actorName);
             cascadeQ701Composite(results, baseLogId, code, basePeriodCode, oldBaseValue, newBaseValue, actorId, actorName);
         } else if ("TOTAL_EMPLOYEES".equals(code)) {
@@ -239,6 +243,89 @@ public class KpiBaseMetricCascadeService {
                     "UPDATED",
                     String.format("Cập nhật mẫu số %,d → %,d; %s: %.2f%% → %.2f%%.",
                         rowDenom != null ? rowDenom : 0, newBaseInt, kpiCode, oldRate != null ? oldRate : 0.0, newRate),
+                    actorId, actorName);
+            }
+        } catch (Exception e) {
+            log.warn("Cascade skipped/error for {} ({}): {}", kpiCode, tableName, e.getMessage());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic handler for 1-KPI ratio summary tables (e.g. G2.05: numerator / denominator, rounded to 1 decimal)
+    // -------------------------------------------------------------------------
+    private void cascadeSingleRatioTable(
+        List<Map<String, Object>> results,
+        Long baseLogId,
+        String metricCode,
+        String basePeriodCode,
+        String schoolYear,
+        Integer oldBaseInt,
+        int newBaseInt,
+        boolean allowDeptOverride,
+        Integer actorId,
+        String actorName,
+        String kpiCode,
+        String tableName,
+        String denomCol,
+        String numCol,
+        String ratioCol,
+        int cycleId,
+        boolean isTermTable,
+        String unitLabel
+    ) {
+        try {
+            List<Map<String, Object>> rows = queryMatchingSummaryRows(tableName, basePeriodCode, schoolYear, isTermTable, denomCol, numCol, ratioCol);
+            for (Map<String, Object> row : rows) {
+                Long rowId = ((Number) row.get("id")).longValue();
+                String kpiPeriodCode = String.valueOf(row.get("period_code"));
+                String rowSchoolYear = row.get("school_year") != null ? String.valueOf(row.get("school_year")) : schoolYear;
+                Integer rowDenom = row.get(denomCol) != null ? ((Number) row.get(denomCol)).intValue() : null;
+                Integer rowNum = row.get(numCol) != null ? ((Number) row.get(numCol)).intValue() : null;
+                Double oldRatio = row.get(ratioCol) != null ? ((Number) row.get(ratioCol)).doubleValue() : null;
+
+                if (rowNum == null) continue;
+
+                // Respect department override if allowed and department entered a different custom denominator
+                if (allowDeptOverride && oldBaseInt != null && rowDenom != null
+                    && !rowDenom.equals(oldBaseInt) && !rowDenom.equals(newBaseInt)) {
+                    recordCascade(results, baseLogId, metricCode, basePeriodCode, kpiCode, kpiPeriodCode,
+                        BigDecimal.valueOf(rowDenom), BigDecimal.valueOf(newBaseInt),
+                        oldRatio != null ? BigDecimal.valueOf(oldRatio) : null, oldRatio != null ? BigDecimal.valueOf(oldRatio) : null,
+                        "SKIPPED_OVERRIDE",
+                        String.format("Đơn vị đang dùng mẫu số riêng (%,d), không tự động ghi đè.", rowDenom),
+                        actorId, actorName);
+                    continue;
+                }
+
+                // Respect manual lock on kpi_data_points
+                if (isKpiDataPointLocked(kpiCode, kpiPeriodCode, rowSchoolYear, cycleId)) {
+                    recordCascade(results, baseLogId, metricCode, basePeriodCode, kpiCode, kpiPeriodCode,
+                        rowDenom != null ? BigDecimal.valueOf(rowDenom) : null, BigDecimal.valueOf(newBaseInt),
+                        oldRatio != null ? BigDecimal.valueOf(oldRatio) : null, oldRatio != null ? BigDecimal.valueOf(oldRatio) : null,
+                        "SKIPPED_LOCKED",
+                        "KPI kỳ này đang bị khóa sổ (is_auto_locked = 1).",
+                        actorId, actorName);
+                    continue;
+                }
+
+                double newRatio = Math.round(((double) rowNum / newBaseInt) * 10.0) / 10.0;
+                jdbcTemplate.update(
+                    "UPDATE " + tableName + " SET " + denomCol + " = ?, " + ratioCol + " = ?, updated_at = SYSDATETIME() WHERE id = ?",
+                    newBaseInt, BigDecimal.valueOf(newRatio), rowId
+                );
+
+                String syncNote = String.format(
+                    "[Tự động tính lại từ số liệu nền %s = %d]: %d/%d → %.1f %s.",
+                    metricCode, newBaseInt, rowNum, newBaseInt, newRatio, unitLabel
+                );
+                syncKpiDataPoint(kpiCode, kpiPeriodCode, rowSchoolYear, cycleId, newRatio, syncNote);
+
+                recordCascade(results, baseLogId, metricCode, basePeriodCode, kpiCode, kpiPeriodCode,
+                    rowDenom != null ? BigDecimal.valueOf(rowDenom) : null, BigDecimal.valueOf(newBaseInt),
+                    oldRatio != null ? BigDecimal.valueOf(oldRatio) : null, BigDecimal.valueOf(newRatio),
+                    "UPDATED",
+                    String.format("Cập nhật mẫu số %,d → %,d; %s: %.1f → %.1f %s.",
+                        rowDenom != null ? rowDenom : 0, newBaseInt, kpiCode, oldRatio != null ? oldRatio : 0.0, newRatio, unitLabel),
                     actorId, actorName);
             }
         } catch (Exception e) {
