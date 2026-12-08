@@ -227,8 +227,134 @@ public class SurveyController {
         }
     }
 
+    @GetMapping("/{id}/campaigns")
+    public String getSurveyCampaigns(@PathVariable("id") String id) {
+        try {
+            String sql = "SELECT c.id, c.survey_id, c.title, c.semester_code, c.semester_name, " +
+                         "CONVERT(VARCHAR(24), c.start_time, 126) as start_time, " +
+                         "CONVERT(VARCHAR(24), c.end_time, 126) as end_time, " +
+                         "CONVERT(VARCHAR(10), COALESCE(c.start_time, c.created_at), 120) as startDate, " +
+                         "CONVERT(VARCHAR(10), COALESCE(c.end_time, c.start_time, c.created_at), 120) as endDate, " +
+                         "c.max_responses, c.is_active, " +
+                         "CASE WHEN ISNULL(c.is_active, 0) = 1 AND (c.end_time IS NULL OR c.end_time >= GETDATE()) THEN 1 ELSE 0 END as is_open, " +
+                         "CASE WHEN NOT (ISNULL(c.is_active, 0) = 1 AND (c.end_time IS NULL OR c.end_time >= GETDATE())) " +
+                         "          AND COALESCE(c.end_time, c.start_time, c.created_at) < DATEADD(YEAR, -1, GETDATE()) THEN 1 ELSE 0 END as is_archived, " +
+                         "COALESCE(os.total_responses, " +
+                         "    (SELECT COUNT(*) FROM dbo.survey_responses sr WITH (NOLOCK) WHERE sr.survey_id = c.survey_id AND sr.campaign_id = c.id), 0) as responses, " +
+                         "CONVERT(VARCHAR(24), c.created_at, 126) as created_at, " +
+                         "CONVERT(VARCHAR(24), c.updated_at, 126) as updated_at " +
+                         "FROM dbo.survey_campaigns c WITH (NOLOCK) " +
+                         "LEFT JOIN dbo.survey_overall_stats os WITH (NOLOCK) " +
+                         "  ON os.survey_id = CAST(c.survey_id AS VARCHAR(50)) AND os.campaign_id = c.id " +
+                         "WHERE c.survey_id = ? " +
+                         "ORDER BY CASE WHEN ISNULL(c.is_active, 0) = 1 AND (c.end_time IS NULL OR c.end_time >= GETDATE()) THEN 0 ELSE 1 END ASC, " +
+                         "COALESCE(c.start_time, c.created_at) DESC, c.id DESC";
+
+            List<Map<String, Object>> campaigns = jdbcTemplate.queryForList(sql, id);
+            for (Map<String, Object> c : campaigns) {
+                boolean isOpen = toBool(c.get("is_open"));
+                boolean isArchived = toBool(c.get("is_archived"));
+                c.put("status", isOpen ? "open" : "closed");
+                c.put("isArchived", isArchived);
+                c.put("campaignId", c.get("id"));
+                if (c.get("title") != null) {
+                    c.put("campaignName", String.valueOf(c.get("title")));
+                }
+                if (c.get("semester_name") != null) {
+                    c.put("semesterName", String.valueOf(c.get("semester_name")));
+                }
+                if (c.get("semester_code") != null) {
+                    c.put("semesterCode", String.valueOf(c.get("semester_code")));
+                }
+                if (c.get("startDate") == null) c.put("startDate", "N/A");
+                if (c.get("endDate") == null) c.put("endDate", "N/A");
+            }
+            return new JSONArray(campaigns).toString();
+        } catch (Exception e) {
+            e.printStackTrace();
+            return "[]";
+        }
+    }
+
+    @GetMapping("/focus")
+    public String getFocusSurveys(@RequestParam(value = "ids", required = false) String idsParam) {
+        try {
+            List<String> requestedIds = new ArrayList<>();
+            if (idsParam != null && !idsParam.trim().isEmpty()) {
+                for (String raw : idsParam.split(",")) {
+                    String trimmed = raw.trim();
+                    if (!trimmed.isEmpty() && requestedIds.size() < 50) {
+                        requestedIds.add(trimmed);
+                    }
+                }
+            }
+
+            StringBuilder whereClause = new StringBuilder("WHERE ISNULL(s.is_institutional_focus, 0) = 1");
+            List<Object> params = new ArrayList<>();
+            if (!requestedIds.isEmpty()) {
+                String placeholders = String.join(",", Collections.nCopies(requestedIds.size(), "?"));
+                whereClause.append(" OR s.id IN (").append(placeholders).append(")");
+                params.addAll(requestedIds);
+            }
+
+            String sql = "WITH RankedCampaigns AS ( " +
+                         "    SELECT s.id, s.title as name, s.survey_type as target, " +
+                         "           c.id as campaign_id, c.title as campaign_name, c.semester_code, c.semester_name, " +
+                         "           CASE WHEN c.id IS NOT NULL THEN " +
+                         "                CASE WHEN ISNULL(c.is_active, 0) = 1 AND (c.end_time IS NULL OR c.end_time >= GETDATE()) THEN 1 ELSE 0 END " +
+                         "                ELSE CASE WHEN ISNULL(s.is_active, 0) = 1 THEN 1 ELSE 0 END END as is_open, " +
+                         "           ISNULL(s.is_ignored, 0) as is_ignored, " +
+                         "           ISNULL(s.is_institutional_focus, 0) as is_institutional_focus, " +
+                         "           COALESCE(c.start_time, c.created_at, s.created_at) as sort_start, " +
+                         "           COALESCE(c.end_time, c.start_time, s.updated_at, s.created_at) as effective_end, " +
+                         "           CONVERT(VARCHAR(10), COALESCE(c.start_time, s.created_at), 120) as startDate, " +
+                         "           CONVERT(VARCHAR(10), COALESCE(c.end_time, s.updated_at, s.created_at), 120) as endDate, " +
+                         "           ROW_NUMBER() OVER (PARTITION BY s.id ORDER BY " +
+                         "               CASE WHEN ISNULL(c.is_active, 0) = 1 AND (c.end_time IS NULL OR c.end_time >= GETDATE()) THEN 0 ELSE 1 END ASC, " +
+                         "               COALESCE(c.start_time, c.created_at, s.created_at) DESC, c.id DESC) as rn, " +
+                         "           COUNT(c.id) OVER (PARTITION BY s.id) as total_campaigns " +
+                         "    FROM dbo.surveys s WITH (NOLOCK) " +
+                         "    LEFT JOIN dbo.survey_campaigns c WITH (NOLOCK) ON s.id = c.survey_id " +
+                         "    " + whereClause.toString() + " " +
+                         ") " +
+                         "SELECT r.id, r.name, r.target, r.campaign_id, r.campaign_name, r.semester_code, r.semester_name, " +
+                         "       r.is_open as is_active, r.is_ignored, r.is_institutional_focus, r.startDate, r.endDate, " +
+                         "       r.total_campaigns, " +
+                         "       CASE WHEN r.is_open = 0 AND r.effective_end < DATEADD(YEAR, -1, GETDATE()) THEN 1 ELSE 0 END as is_archived, " +
+                         "       COALESCE(os.total_responses, " +
+                         "           (SELECT COUNT(*) FROM dbo.survey_responses sr WITH (NOLOCK) WHERE sr.survey_id = r.id AND (r.campaign_id IS NULL OR sr.campaign_id = r.campaign_id)), 0) as responses " +
+                         "FROM RankedCampaigns r " +
+                         "LEFT JOIN dbo.survey_overall_stats os WITH (NOLOCK) " +
+                         "  ON os.survey_id = CAST(r.id AS VARCHAR(50)) " +
+                         " AND ((r.campaign_id IS NULL AND os.campaign_id IS NULL) OR os.campaign_id = r.campaign_id) " +
+                         "WHERE r.rn = 1 " +
+                         "ORDER BY r.is_institutional_focus DESC, r.is_open DESC, r.sort_start DESC";
+
+            List<Map<String, Object>> list = jdbcTemplate.queryForList(sql, params.toArray());
+            for (Map<String, Object> map : list) {
+                enrichSurveyRow(map);
+            }
+            return new JSONArray(list).toString();
+        } catch (Exception e) {
+            e.printStackTrace();
+            return "[]";
+        }
+    }
+
     @GetMapping("/list")
-    public String getSurveyList() {
+    public String getSurveyList(
+            @RequestParam(value = "tab", required = false) String tab,
+            @RequestParam(value = "page", required = false) Integer page,
+            @RequestParam(value = "size", required = false) Integer size,
+            @RequestParam(value = "q", required = false) String q,
+            @RequestParam(value = "sortBy", required = false) String sortBy,
+            @RequestParam(value = "sortDir", required = false) String sortDir) {
+        // Paginated / compact mode when tab or page is requested
+        if (tab != null || page != null) {
+            return getCompactSurveyList(tab, page, size, q, sortBy, sortDir);
+        }
+
+        // Legacy unfiltered array response for backward compatibility
         try {
             String sql = "SELECT s.id, " +
                          "s.title as name, " +
@@ -252,69 +378,262 @@ public class SurveyController {
                          "    GROUP BY survey_id" +
                          ") r ON s.id = r.survey_id " +
                          "ORDER BY COALESCE(c.created_at, s.created_at) DESC";
-            
-            System.out.println("Executing SQL: " + sql); // Debugging line to print the SQL query   
-            
-            List<Map<String, Object>> list = jdbcTemplate.queryForList(sql);
-            
-            for (Map<String, Object> map : list) {
-                Number responsesNum = (Number) map.get("responses");
-                int responses = responsesNum != null ? responsesNum.intValue() : 0;
-                int targetCount = responses > 800 ? responses + 200 : 1000;
-                map.put("targetCount", targetCount);
-                
-                Boolean isActive = (Boolean) map.get("is_active");
-                map.put("status", (isActive != null && isActive) ? "open" : "closed");
-                
-                Object isIgnoredObj = map.get("is_ignored");
-                boolean isIgnored = false;
-                if (isIgnoredObj instanceof Boolean) {
-                    isIgnored = (Boolean) isIgnoredObj;
-                } else if (isIgnoredObj instanceof Number) {
-                    isIgnored = ((Number) isIgnoredObj).intValue() == 1;
-                }
-                map.put("is_ignored", isIgnored);
 
-                Object isFocusObj = map.get("is_institutional_focus");
-                boolean isInstitutionalFocus = false;
-                if (isFocusObj instanceof Boolean) {
-                    isInstitutionalFocus = (Boolean) isFocusObj;
-                } else if (isFocusObj instanceof Number) {
-                    isInstitutionalFocus = ((Number) isFocusObj).intValue() == 1;
-                }
-                map.put("is_institutional_focus", isInstitutionalFocus);
-                
-                if (map.get("campaign_name") != null) {
-                    map.put("campaignName", String.valueOf(map.get("campaign_name")));
-                }
-                if (map.get("campaign_id") != null) {
-                    map.put("campaignId", map.get("campaign_id"));
-                }
-                if (map.get("semester_name") != null) {
-                    map.put("semesterName", String.valueOf(map.get("semester_name")));
-                }
-                if (map.get("semester_code") != null) {
-                    map.put("semesterCode", String.valueOf(map.get("semester_code")));
-                }
-                map.put("surveyId", map.get("id"));
-                
-                if (map.get("startDate") == null) {
-                    map.put("startDate", "N/A");
-                }
-                if (map.get("endDate") == null) {
-                    map.put("endDate", "N/A");
-                }
-                
-                // Add an empty array for questions to prevent crashes
-                map.put("questions", new ArrayList<Object>());
+            List<Map<String, Object>> list = jdbcTemplate.queryForList(sql);
+            for (Map<String, Object> map : list) {
+                enrichSurveyRow(map);
             }
-            
-            JSONArray arr = new JSONArray(list);
-            return arr.toString();
+            return new JSONArray(list).toString();
         } catch (Exception e) {
             e.printStackTrace();
             return "[]";
         }
+    }
+
+    private String getCompactSurveyList(String tabParam, Integer pageParam, Integer sizeParam, String qParam, String sortByParam, String sortDirParam) {
+        try {
+            String activeTab = (tabParam == null || tabParam.trim().isEmpty()) ? "active" : tabParam.trim().toLowerCase();
+            if (!"active".equals(activeTab) && !"archived".equals(activeTab) && !"ignored".equals(activeTab)) {
+                activeTab = "active";
+            }
+            int page = (pageParam != null && pageParam > 0) ? pageParam : 1;
+            int size = (sizeParam != null && sizeParam > 0) ? Math.min(sizeParam, 100) : 25;
+            int offset = (page - 1) * size;
+            String search = (qParam != null) ? qParam.trim() : "";
+            boolean hasSearch = !search.isEmpty();
+
+            String sortBy = (sortByParam == null || sortByParam.trim().isEmpty()) ? "default" : sortByParam.trim();
+            boolean isAsc = "asc".equalsIgnoreCase(sortDirParam);
+
+            // Base CTE: pick 1 latest campaign per survey (open first, then newest start_time) + 1-year archive flag
+            String baseCte =
+                "WITH RankedCampaigns AS ( " +
+                "    SELECT s.id, s.title as name, s.survey_type as target, " +
+                "           c.id as campaign_id, c.title as campaign_name, c.semester_code, c.semester_name, " +
+                "           CASE WHEN c.id IS NOT NULL THEN " +
+                "                CASE WHEN ISNULL(c.is_active, 0) = 1 AND (c.end_time IS NULL OR c.end_time >= GETDATE()) THEN 1 ELSE 0 END " +
+                "                ELSE CASE WHEN ISNULL(s.is_active, 0) = 1 THEN 1 ELSE 0 END END as is_open, " +
+                "           ISNULL(s.is_ignored, 0) as is_ignored, " +
+                "           ISNULL(s.is_institutional_focus, 0) as is_institutional_focus, " +
+                "           COALESCE(c.start_time, c.created_at, s.created_at) as sort_start, " +
+                "           COALESCE(c.end_time, c.start_time, s.updated_at, s.created_at) as effective_end, " +
+                "           CONVERT(VARCHAR(10), COALESCE(c.start_time, s.created_at), 120) as startDate, " +
+                "           CONVERT(VARCHAR(10), COALESCE(c.end_time, s.updated_at, s.created_at), 120) as endDate, " +
+                "           ROW_NUMBER() OVER (PARTITION BY s.id ORDER BY " +
+                "               CASE WHEN ISNULL(c.is_active, 0) = 1 AND (c.end_time IS NULL OR c.end_time >= GETDATE()) THEN 0 ELSE 1 END ASC, " +
+                "               COALESCE(c.start_time, c.created_at, s.created_at) DESC, c.id DESC) as rn, " +
+                "           COUNT(c.id) OVER (PARTITION BY s.id) as total_campaigns " +
+                "    FROM dbo.surveys s WITH (NOLOCK) " +
+                "    LEFT JOIN dbo.survey_campaigns c WITH (NOLOCK) ON s.id = c.survey_id " +
+                "), LatestPerSurvey AS ( " +
+                "    SELECT id, name, target, campaign_id, campaign_name, semester_code, semester_name, " +
+                "           is_open, is_ignored, is_institutional_focus, sort_start, effective_end, startDate, endDate, total_campaigns, " +
+                "           CASE WHEN is_open = 0 AND effective_end < DATEADD(YEAR, -1, GETDATE()) THEN 1 ELSE 0 END as is_archived " +
+                "    FROM RankedCampaigns WHERE rn = 1 " +
+                ") ";
+
+            // 1. Lightweight tab counts (no survey_responses join)
+            String countsSql = baseCte +
+                "SELECT " +
+                "  SUM(CASE WHEN is_ignored = 0 AND is_archived = 0 THEN 1 ELSE 0 END) as active_count, " +
+                "  SUM(CASE WHEN is_ignored = 0 AND is_archived = 1 THEN 1 ELSE 0 END) as archived_count, " +
+                "  SUM(CASE WHEN is_ignored = 1 THEN 1 ELSE 0 END) as ignored_count " +
+                "FROM LatestPerSurvey";
+
+            Map<String, Object> countRow = jdbcTemplate.queryForMap(countsSql);
+            int activeCount = toInt(countRow.get("active_count"));
+            int archivedCount = toInt(countRow.get("archived_count"));
+            int ignoredCount = toInt(countRow.get("ignored_count"));
+
+            // 2. Build WHERE filter for the requested tab & optional search (search covers active + archived)
+            StringBuilder where = new StringBuilder("WHERE 1=1 ");
+            List<Object> filterParams = new ArrayList<>();
+
+            if ("ignored".equals(activeTab)) {
+                where.append("AND l.is_ignored = 1 ");
+            } else if (hasSearch) {
+                // Searching on active or archived tab spans both active & archived non-ignored surveys
+                where.append("AND l.is_ignored = 0 ");
+            } else if ("archived".equals(activeTab)) {
+                where.append("AND l.is_ignored = 0 AND l.is_archived = 1 ");
+            } else {
+                where.append("AND l.is_ignored = 0 AND l.is_archived = 0 ");
+            }
+
+            if (hasSearch) {
+                String pattern = "%" + search + "%";
+                where.append("AND (l.name LIKE ? OR l.campaign_name LIKE ? OR l.semester_name LIKE ? OR CAST(l.semester_code AS NVARCHAR(100)) LIKE ? OR l.target LIKE ?) ");
+                filterParams.add(pattern);
+                filterParams.add(pattern);
+                filterParams.add(pattern);
+                filterParams.add(pattern);
+                filterParams.add(pattern);
+            }
+
+            // 3. Total matching count
+            int total;
+            if (!hasSearch) {
+                total = "ignored".equals(activeTab) ? ignoredCount : ("archived".equals(activeTab) ? archivedCount : activeCount);
+            } else {
+                String totalSql = baseCte + "SELECT COUNT(*) FROM LatestPerSurvey l " + where.toString();
+                Integer cnt = jdbcTemplate.queryForObject(totalSql, Integer.class, filterParams.toArray());
+                total = cnt != null ? cnt : 0;
+            }
+
+            // 4. Determine ORDER BY (whitelist only)
+            String orderBy;
+            boolean sortByResponses = "responses".equals(sortBy);
+            switch (sortBy) {
+                case "name":
+                    orderBy = "l.name " + (isAsc ? "ASC" : "DESC") + ", l.is_open DESC";
+                    break;
+                case "campaignName":
+                    orderBy = "ISNULL(l.campaign_name, N'') " + (isAsc ? "ASC" : "DESC") + ", l.is_open DESC";
+                    break;
+                case "target":
+                    orderBy = "ISNULL(l.target, N'') " + (isAsc ? "ASC" : "DESC") + ", l.is_open DESC";
+                    break;
+                case "startDate":
+                    orderBy = "l.sort_start " + (isAsc ? "ASC" : "DESC") + ", l.is_open DESC";
+                    break;
+                case "status":
+                    orderBy = "l.is_open " + (isAsc ? "ASC" : "DESC") + ", l.sort_start DESC";
+                    break;
+                case "responses":
+                    orderBy = "ISNULL(os.total_responses, 0) " + (isAsc ? "ASC" : "DESC") + ", l.is_open DESC, l.sort_start DESC";
+                    break;
+                default:
+                    // Open campaigns always at the top, then newest start_time
+                    orderBy = "l.is_open DESC, l.is_archived ASC, l.sort_start DESC, l.id DESC";
+                    break;
+            }
+
+            // 5. Paginate FIRST, then resolve response counts only for the visible page rows
+            String pageSql;
+            if (sortByResponses) {
+                pageSql = baseCte +
+                    ", Paged AS ( " +
+                    "    SELECT l.*, ISNULL(os.total_responses, 0) as pre_responses, " +
+                    "           ROW_NUMBER() OVER (ORDER BY " + orderBy + ") as page_ord " +
+                    "    FROM LatestPerSurvey l " +
+                    "    LEFT JOIN dbo.survey_overall_stats os WITH (NOLOCK) " +
+                    "      ON os.survey_id = CAST(l.id AS VARCHAR(50)) " +
+                    "     AND ((l.campaign_id IS NULL AND os.campaign_id IS NULL) OR os.campaign_id = l.campaign_id) " +
+                    "    " + where.toString() + " " +
+                    "    ORDER BY " + orderBy + " " +
+                    "    OFFSET ? ROWS FETCH NEXT ? ROWS ONLY " +
+                    ") " +
+                    "SELECT p.id, p.name, p.target, p.campaign_id, p.campaign_name, p.semester_code, p.semester_name, " +
+                    "       p.is_open as is_active, p.is_ignored, p.is_institutional_focus, p.startDate, p.endDate, " +
+                    "       p.total_campaigns, p.is_archived, " +
+                    "       CASE WHEN p.pre_responses > 0 THEN p.pre_responses ELSE " +
+                    "           ISNULL((SELECT COUNT(*) FROM dbo.survey_responses sr WITH (NOLOCK) WHERE sr.survey_id = p.id AND (p.campaign_id IS NULL OR sr.campaign_id = p.campaign_id)), 0) END as responses " +
+                    "FROM Paged p " +
+                    "ORDER BY p.page_ord ASC";
+            } else {
+                pageSql = baseCte +
+                    ", Paged AS ( " +
+                    "    SELECT l.*, ROW_NUMBER() OVER (ORDER BY " + orderBy + ") as page_ord " +
+                    "    FROM LatestPerSurvey l " +
+                    "    " + where.toString() + " " +
+                    "    ORDER BY " + orderBy + " " +
+                    "    OFFSET ? ROWS FETCH NEXT ? ROWS ONLY " +
+                    ") " +
+                    "SELECT p.id, p.name, p.target, p.campaign_id, p.campaign_name, p.semester_code, p.semester_name, " +
+                    "       p.is_open as is_active, p.is_ignored, p.is_institutional_focus, p.startDate, p.endDate, " +
+                    "       p.total_campaigns, p.is_archived, " +
+                    "       COALESCE(os.total_responses, " +
+                    "           (SELECT COUNT(*) FROM dbo.survey_responses sr WITH (NOLOCK) WHERE sr.survey_id = p.id AND (p.campaign_id IS NULL OR sr.campaign_id = p.campaign_id)), 0) as responses " +
+                    "FROM Paged p " +
+                    "LEFT JOIN dbo.survey_overall_stats os WITH (NOLOCK) " +
+                    "  ON os.survey_id = CAST(p.id AS VARCHAR(50)) " +
+                    " AND ((p.campaign_id IS NULL AND os.campaign_id IS NULL) OR os.campaign_id = p.campaign_id) " +
+                    "ORDER BY p.page_ord ASC";
+            }
+
+            List<Object> pageParams = new ArrayList<>(filterParams);
+            pageParams.add(offset);
+            pageParams.add(size);
+
+            List<Map<String, Object>> items = jdbcTemplate.queryForList(pageSql, pageParams.toArray());
+            for (Map<String, Object> map : items) {
+                enrichSurveyRow(map);
+            }
+
+            int totalPages = size > 0 ? (int) Math.ceil((double) total / size) : 1;
+
+            JSONObject resp = new JSONObject();
+            resp.put("items", new JSONArray(items));
+            resp.put("page", page);
+            resp.put("size", size);
+            resp.put("total", total);
+            resp.put("totalPages", Math.max(totalPages, 1));
+            resp.put("tab", activeTab);
+
+            JSONObject counts = new JSONObject();
+            counts.put("active", activeCount);
+            counts.put("archived", archivedCount);
+            counts.put("ignored", ignoredCount);
+            resp.put("counts", counts);
+
+            return resp.toString();
+        } catch (Exception e) {
+            e.printStackTrace();
+            JSONObject fallback = new JSONObject();
+            fallback.put("items", new JSONArray());
+            fallback.put("page", 1);
+            fallback.put("size", 25);
+            fallback.put("total", 0);
+            fallback.put("totalPages", 1);
+            fallback.put("error", e.getMessage());
+            return fallback.toString();
+        }
+    }
+
+    private void enrichSurveyRow(Map<String, Object> map) {
+        int responses = toInt(map.get("responses"));
+        int targetCount = responses > 800 ? responses + 200 : 1000;
+        map.put("responses", responses);
+        map.put("targetCount", targetCount);
+
+        boolean isActive = toBool(map.get("is_active"));
+        map.put("is_active", isActive);
+        map.put("status", isActive ? "open" : "closed");
+        map.put("is_ignored", toBool(map.get("is_ignored")));
+        map.put("is_institutional_focus", toBool(map.get("is_institutional_focus")));
+        map.put("isArchived", toBool(map.get("is_archived")));
+
+        int totalCampaigns = toInt(map.get("total_campaigns"));
+        map.put("totalCampaigns", totalCampaigns);
+        map.put("earlierCampaignsCount", totalCampaigns > 1 ? totalCampaigns - 1 : 0);
+
+        if (map.get("campaign_name") != null) {
+            map.put("campaignName", String.valueOf(map.get("campaign_name")));
+        }
+        if (map.get("campaign_id") != null) {
+            map.put("campaignId", map.get("campaign_id"));
+        }
+        if (map.get("semester_name") != null) {
+            map.put("semesterName", String.valueOf(map.get("semester_name")));
+        }
+        if (map.get("semester_code") != null) {
+            map.put("semesterCode", String.valueOf(map.get("semester_code")));
+        }
+        map.put("surveyId", map.get("id"));
+        if (map.get("startDate") == null) map.put("startDate", "N/A");
+        if (map.get("endDate") == null) map.put("endDate", "N/A");
+        map.put("questions", new ArrayList<Object>());
+    }
+
+    private boolean toBool(Object obj) {
+        if (obj instanceof Boolean) return (Boolean) obj;
+        if (obj instanceof Number) return ((Number) obj).intValue() == 1;
+        return false;
+    }
+
+    private int toInt(Object obj) {
+        if (obj instanceof Number) return ((Number) obj).intValue();
+        return 0;
     }
 
     @RequestMapping(value = {"/{id}/toggle-focus", "/{id}/focus"}, method = {org.springframework.web.bind.annotation.RequestMethod.POST, org.springframework.web.bind.annotation.RequestMethod.PUT})
