@@ -120,7 +120,7 @@ class SurveyT107ServiceTest {
                 eq(45)))
                 .thenReturn(List.of("101"));
         when(jdbcTemplate.query(
-                contains("CAST(department_id AS VARCHAR(100)) = ?"),
+                contains("AND department_id = ?"),
                 any(RowMapper.class),
                 eq(45),
                 eq(715),

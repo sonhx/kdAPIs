@@ -41,6 +41,10 @@ public class CronJobMonitorService {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    @org.springframework.beans.factory.annotation.Qualifier("healthCheckRestTemplate")
+    private RestTemplate healthCheckRestTemplate;
+
     @Autowired(required = false)
     private NotificationExtend notificationExtend;
 
@@ -58,8 +62,14 @@ public class CronJobMonitorService {
         void run() throws Exception;
     }
 
+    @Value("${app.schema.auto-init:false}")
+    private boolean schemaAutoInit;
+
     @PostConstruct
     public void init() {
+        if (!schemaAutoInit) {
+            return;
+        }
         try {
             // 1. Create sys_cron_job_logs table
             String createLogsSql =
@@ -411,17 +421,12 @@ public class CronJobMonitorService {
 
         try {
             String cleanApiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "";
-            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-            factory.setConnectTimeout(5000);
-            factory.setReadTimeout(5000);
-
-            RestTemplate rest = new RestTemplate(factory);
             HttpHeaders headers = new HttpHeaders();
             headers.set("x-api-key", cleanApiKey);
             HttpEntity<String> entity = new HttpEntity<>(headers);
 
             String probeUrl = "https://gw.aisoftech.vn/ptit/slink/internal/khao-sat/page?page=1&limit=1";
-            ResponseEntity<String> response = rest.exchange(probeUrl, HttpMethod.GET, entity, String.class);
+            ResponseEntity<String> response = healthCheckRestTemplate.exchange(probeUrl, HttpMethod.GET, entity, String.class);
 
             long latency = System.currentTimeMillis() - start;
             res.put("status", response.getStatusCode().is2xxSuccessful() ? "UP" : "DEGRADED");

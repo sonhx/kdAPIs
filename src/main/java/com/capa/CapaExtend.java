@@ -919,10 +919,21 @@ public class CapaExtend {
 
         String sql = "INSERT INTO dbo.capa_sources_def (source_code, source_name, description, sort_order, is_active, created_at, updated_at) " +
                 "VALUES (?, ?, ?, ?, 1, GETDATE(), GETDATE())";
-        int rows = jdbcTemplate.update(sql, sourceCode, sourceName.trim(), description != null ? description.trim() : null, sort);
+        final String finalSourceCode = sourceCode;
+        final String finalSourceName = sourceName.trim();
+        final String finalDescription = description != null ? description.trim() : null;
+        org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        int rows = jdbcTemplate.update(con -> {
+            java.sql.PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+            ps.setString(1, finalSourceCode);
+            ps.setString(2, finalSourceName);
+            ps.setString(3, finalDescription);
+            ps.setInt(4, sort);
+            return ps;
+        }, keyHolder);
         if (rows > 0) {
-            Integer id = jdbcTemplate.queryForObject("SELECT IDENT_CURRENT('dbo.capa_sources_def')", Integer.class);
-            return (id != null) ? id : 1;
+            Number key = keyHolder.getKey();
+            return (key != null) ? key.intValue() : 1;
         }
         return -1;
     }

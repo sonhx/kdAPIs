@@ -9,6 +9,7 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import com.hanhdv.jdbc.ConnectionUtils;
 import com.zaxxer.hikari.HikariDataSource;
 
 @Configuration
@@ -37,6 +38,7 @@ public class DataSourceConfig {
 
     @Bean(name = "evidenceJdbcTemplate")
     public JdbcTemplate evidenceJdbcTemplate(@Qualifier("evidenceDataSource") DataSource dataSource) {
+        ConnectionUtils.setEvidenceDataSource(dataSource);
         return new JdbcTemplate(dataSource);
     }
 

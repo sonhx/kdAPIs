@@ -16,6 +16,8 @@ import com.session.struct_session;
 @RequestMapping("/kd")
 public class KdService {
 
+	private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(KdService.class);
+
 	@Autowired
 	private KdExtend kdExtend;
 
@@ -39,7 +41,7 @@ public class KdService {
 			jout.put("list_kd", jsaKds);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
 		return jout.toString();
@@ -57,7 +59,7 @@ public class KdService {
 			jout.put("list_cycle", jsaCycles);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
 		return jout.toString();
@@ -74,7 +76,7 @@ public class KdService {
 			jout.put("list_ct", jsaCTKds);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
 		return jout.toString();
@@ -82,7 +84,7 @@ public class KdService {
 
 	@PostMapping("/edit")
 	public String editKdApi(@RequestBody String sReq) {
-		System.out.println("-------editKdApi:" + sReq);
+		logger.debug("-------editKdApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -103,16 +105,16 @@ public class KdService {
 			jout.put("description", "Thành công");
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(editKdApi):" + jout.toString());
+		logger.debug("RES(editKdApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/delete")
 	public String deleteKdApi(@RequestBody String sReq) {
-		System.out.println("-------deleteKdApi:" + sReq);
+		logger.debug("-------deleteKdApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -125,16 +127,16 @@ public class KdService {
 			kdExtend.deleteKd(id);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(deleteKdApi):" + jout.toString());
+		logger.debug("RES(deleteKdApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/is_deletable")
 	public String isKDDeletableApi(@RequestBody String sReq) {
-		System.out.println("-------isKDDeletableApi:" + sReq);
+		logger.debug("-------isKDDeletableApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -151,10 +153,10 @@ public class KdService {
 			}
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(isKDDeletableApi):" + jout.toString());
+		logger.debug("RES(isKDDeletableApi):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -174,7 +176,7 @@ public class KdService {
 			jout.put("code", 200);
 			jout.put("description", "Thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error:" + e + "\"}";
 		}
 		return jout.toString();
@@ -182,7 +184,7 @@ public class KdService {
 
 	@PostMapping("/add")
 	public String addKdApi(@RequestBody String sReq) {
-		System.out.println("-------addKdApi:" + sReq);
+		logger.debug("-------addKdApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -203,16 +205,16 @@ public class KdService {
 			jout.put("code", 200);
 			jout.put("description", "Thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(addKdApi):" + jout.toString());
+		logger.debug("RES(addKdApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/create_standard")
 	public String createStandardApi(@RequestBody String sReq) {
-		System.out.println("-------createStandardApi:" + sReq);
+		logger.debug("-------createStandardApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -229,16 +231,16 @@ public class KdService {
 			jout.put("code", 200);
 			jout.put("description", "Thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(createStandardApi):" + jout.toString());
+		logger.debug("RES(createStandardApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/list_standard")
 	public String listStandardApi(@RequestBody String sReq) {
-		System.out.println("-------listStandardApi:" + sReq);
+		logger.debug("-------listStandardApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -253,16 +255,16 @@ public class KdService {
 			jout.put("list_standard", jsaStandards);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(listStandardApi):" + jout.toString());
+		logger.debug("RES(listStandardApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/list_loaihinh")
 	public String listLoaihinhApi(@RequestBody String sReq) {
-		System.out.println("-------listLoaihinhApi:" + sReq);
+		logger.debug("-------listLoaihinhApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -276,16 +278,16 @@ public class KdService {
 			jout.put("list", jsaLoaihinh);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(listLoaihinhApi):" + jout.toString());
+		logger.debug("RES(listLoaihinhApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/edit_standard")
 	public String editStandardApi(@RequestBody String sReq) {
-		System.out.println("-------editStandardApi:" + sReq);
+		logger.debug("-------editStandardApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -302,16 +304,16 @@ public class KdService {
 			jout.put("description", "Thành công");
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(editStandardApi):" + jout.toString());
+		logger.debug("RES(editStandardApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/delete_standard")
 	public String deleteStandardApi(@RequestBody String sReq) {
-		System.out.println("-------deleteStandardApi:" + sReq);
+		logger.debug("-------deleteStandardApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -324,16 +326,16 @@ public class KdService {
 			kdExtend.deleteStandard(id);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(deleteStandardApi):" + jout.toString());
+		logger.debug("RES(deleteStandardApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/create_cycle")
 	public String createCycleApi(@RequestBody String sReq) {
-		System.out.println("-------createCycleApi:" + sReq);
+		logger.debug("-------createCycleApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -351,16 +353,16 @@ public class KdService {
 			jout.put("code", 200);
 			jout.put("description", "Thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(createCycleApi):" + jout.toString());
+		logger.debug("RES(createCycleApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/list_cycle_by_standard")
 	public String listCycleByStandardApi(@RequestBody String sReq) {
-		System.out.println("-------listCycleByStandardApi:" + sReq);
+		logger.debug("-------listCycleByStandardApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -376,16 +378,16 @@ public class KdService {
 			jout.put("list_cycle", jsaCycles);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(listCycleByStandardApi):" + jout.toString());
+		logger.debug("RES(listCycleByStandardApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/list_cycle_by_loaihinh")
 	public String listCycleByLoaihinhApi(@RequestBody String sReq) {
-		System.out.println("-------listCycleByLoaihinhApi:" + sReq);
+		logger.debug("-------listCycleByLoaihinhApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -401,16 +403,16 @@ public class KdService {
 			jout.put("list_cycle", jsaCycles);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(listCycleByLoaihinhApi):" + jout.toString());
+		logger.debug("RES(listCycleByLoaihinhApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/edit_cycle")
 	public String editCycleApi(@RequestBody String sReq) {
-		System.out.println("-------editCycleApi:" + sReq);
+		logger.debug("-------editCycleApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -428,16 +430,16 @@ public class KdService {
 			jout.put("description", "Thành công");
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(editCycleApi):" + jout.toString());
+		logger.debug("RES(editCycleApi):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/delete_cycle")
 	public String deleteCycleApi(@RequestBody String sReq) {
-		System.out.println("-------deleteCycleApi:" + sReq);
+		logger.debug("-------deleteCycleApi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -450,10 +452,10 @@ public class KdService {
 			kdExtend.deleteCycle(id);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(deleteCycleApi):" + jout.toString());
+		logger.debug("RES(deleteCycleApi):" + jout.toString());
 		return jout.toString();
 	}
 }

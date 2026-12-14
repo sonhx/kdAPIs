@@ -17,8 +17,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import com.db.dbconnect;
-
 @Service
 public class employeesExtend {
 
@@ -120,12 +118,18 @@ public class employeesExtend {
 				String sql = "INSERT INTO kpi_assignments (kpi_id, department_id, role, assigned_date, assigned_by) "
 						+ "VALUES (?, ?, ?, GETDATE(), ?)";
 
-				int rowsAffected = jdbcTemplate.update(sql, kpiId, departmentId, role, assignedBy);
+				org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+				int rowsAffected = jdbcTemplate.update(con -> {
+					PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+					ps.setInt(1, kpiId);
+					ps.setInt(2, departmentId);
+					ps.setString(3, role);
+					ps.setString(4, assignedBy);
+					return ps;
+				}, keyHolder);
 
 				if (rowsAffected > 0) {
-					// Get the inserted assignment_id
-					String selectSql = "SELECT IDENT_CURRENT('kpi_assignments') as assignment_id";
-					Integer assignmentId = jdbcTemplate.queryForObject(selectSql, Integer.class);
+					Integer assignmentId = keyHolder.getKey() != null ? keyHolder.getKey().intValue() : null;
 
 					response.put("code", 200);
 					response.put("description", "Thành công");
@@ -316,12 +320,21 @@ public class employeesExtend {
 			String sql = "INSERT INTO kpi_definitions (kpi_code, name, category, unit, measurement, source, cycle) "
 					+ "VALUES (?, ?, ?, ?, ?, ?, ?)";
 
-			int rowsAffected = jdbcTemplate.update(sql, code, name, category, unit, measurement, source, cycle);
+			org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+			int rowsAffected = jdbcTemplate.update(con -> {
+				PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+				ps.setObject(1, code);
+				ps.setObject(2, name);
+				ps.setObject(3, category);
+				ps.setObject(4, unit);
+				ps.setObject(5, measurement);
+				ps.setObject(6, source);
+				ps.setObject(7, cycle);
+				return ps;
+			}, keyHolder);
 
 			if (rowsAffected > 0) {
-				// Get the inserted kpi_id
-				String selectSql = "SELECT IDENT_CURRENT('kpi_definitions') as kpi_id";
-				Integer kpiId = jdbcTemplate.queryForObject(selectSql, Integer.class);
+				Integer kpiId = keyHolder.getKey() != null ? keyHolder.getKey().intValue() : null;
 
 				response.put("code", 201);
 				response.put("description", "Thành công");

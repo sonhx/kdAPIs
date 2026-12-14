@@ -4,6 +4,11 @@ package com.db;
 import java.sql.Connection;
 import java.sql.DriverManager;
 
+/**
+ * @deprecated Legacy unpooled static-connection helper. Inject Spring-managed
+ *             {@code JdbcTemplate} (IQA) or {@code evidenceJdbcTemplate} (kiemdinh) instead.
+ */
+@Deprecated
 public class dbconnect {
 	public static Connection conn=null;
 	public static int notifythread_ready=0;
@@ -19,13 +24,17 @@ public class dbconnect {
 //	            Class.forName("com.microsoft.jdbc.sqlserver.SQLServerDriver"); 
 	            Class.forName("com.microsoft.sqlserver.jdbc.SQLServerDriver"); 
 	            
-	            if(LOCAL){
-	            	conn=DriverManager.getConnection("jdbc:sqlserver://localhost:1433;" + 
-	                       "DatabaseName=kiemdinh;User=sa1;Password=Cdit@mothai34nam;encrypt=false;");    
-	            }else{
-			           conn=DriverManager.getConnection("jdbc:sqlserver://10.99.3.102:1433;" + 
-			        		   "DatabaseName=kiemdinh;User=sa1;Password=Cdit@mothai34nam;encrypt=false;");  
-	            }  
+	            String url = System.getProperty("KD_DB_URL", System.getenv("KD_DB_URL"));
+	            String user = System.getProperty("KD_DB_USER", System.getenv("KD_DB_USER"));
+	            String pass = System.getProperty("KD_DB_PASS", System.getenv("KD_DB_PASS"));
+	            if (url == null || url.isEmpty()) {
+	            	url = LOCAL
+	            			? "jdbc:sqlserver://localhost:1433;DatabaseName=kiemdinh;encrypt=false;"
+	            			: "jdbc:sqlserver://10.99.3.102:1433;DatabaseName=kiemdinh;encrypt=false;";
+	            }
+	            if (user == null || user.isEmpty()) user = System.getenv("DB_EVIDENCE_USERNAME");
+	            if (pass == null || pass.isEmpty()) pass = System.getenv("DB_EVIDENCE_PASSWORD");
+	            conn = DriverManager.getConnection(url, user, pass);
 	
 	            if(conn!=null){
 	            	result=0;

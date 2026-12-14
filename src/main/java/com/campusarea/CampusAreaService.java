@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import com.common.LookupCacheService;
 import com.session.SessionService;
 import com.session.struct_session;
 
@@ -21,6 +22,9 @@ public class CampusAreaService {
 
     @Autowired
     private CampusAreaExtend cae;
+
+    @Autowired
+    private LookupCacheService lookupCacheService;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -115,13 +119,13 @@ public class CampusAreaService {
 
     @PostMapping("/listcampusownertype")
     public String listCampusOwnerType(@RequestBody String sReq) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList("select ID as id, Name as name from DEF_CAMPUS_AREA_OWNERTYPE where (IsDeleted is null or IsDeleted='0')");
+        List<Map<String, Object>> rows = lookupCacheService.getCampusAreaOwnerTypes();
         return new JSONObject().put("campus_ownertype_list", new JSONArray(rows)).put("code", 200).toString();
     }
 
     @PostMapping("/listassettype")
     public String listAssetType(@RequestBody String sReq) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList("select ID as id, Name as name, Value as value from DEF_CAMPUS_AREA_ASSET_TYPE where (IsDeleted is null or IsDeleted='0')");
+        List<Map<String, Object>> rows = lookupCacheService.getCampusAreaAssetTypes();
         return new JSONObject().put("assettype_list", new JSONArray(rows)).put("code", 200).toString();
     }
 

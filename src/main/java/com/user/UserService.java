@@ -29,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @RequestMapping("/user")
 public class UserService {
 
+	private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(UserService.class);
+
 	public static Map<String, JSONObject> slinkTokensMap = new ConcurrentHashMap<>();
 
 	@Autowired
@@ -44,6 +46,9 @@ public class UserService {
 	@Autowired
 	private JdbcTemplate jdbcTemplate;
 
+	@Autowired
+	private org.springframework.web.client.RestTemplate restTemplate;
+
 	public static Map<String, List<String>> customRoleRightsMap = new ConcurrentHashMap<>();
 
 	private void ensureRoleRightsMatrixTable() {
@@ -58,7 +63,7 @@ public class UserService {
 					"END";
 			jdbcTemplate.execute(sql);
 		} catch (Exception e) {
-			System.err.println("Warning ensuring qa_role_rights_matrix table: " + e.getMessage());
+			logger.warn("Warning ensuring qa_role_rights_matrix table: " + e.getMessage());
 		}
 	}
 
@@ -80,7 +85,7 @@ public class UserService {
 				}
 			}
 		} catch (Exception e) {
-			System.err.println("Error loading custom role rights from DB: " + e.getMessage());
+			logger.warn("Error loading custom role rights from DB: " + e.getMessage());
 		}
 	}
 
@@ -212,7 +217,7 @@ public class UserService {
 	@PostMapping(value = "/login", produces = "application/json; charset=UTF-8")
 	public String Login(@RequestBody String sReq) {
 		String loginname, userpass, session;
-		System.out.println("LOGIN:" + sReq);
+		logger.debug("LOGIN:" + sReq);
 		JSONObject jout = new JSONObject();
 
 		try {
@@ -220,7 +225,7 @@ public class UserService {
 			loginname = jsologin.has("user_name") ? String.valueOf(jsologin.get("user_name")) : "";
 			userpass = jsologin.has("user_password") ? String.valueOf(jsologin.get("user_password")) : "";
 			
-			System.out.println("loginname = " + loginname);
+			logger.debug("loginname = " + loginname);
 			/*String server = jdbcTemplate.queryForObject(
 				    "SELECT @@SERVERNAME",
 				    String.class
@@ -231,8 +236,8 @@ public class UserService {
 				    String.class
 				);
 			
-				System.out.println("SERVER = " + server);
-				System.out.println("DATABASE = " + db);
+				logger.debug("SERVER = " + server);
+				logger.debug("DATABASE = " + db);
 				
 			*/	
 			
@@ -254,7 +259,7 @@ public class UserService {
 			if (users.isEmpty()) {
 				jout.put("code", 710);
 				jout.put("description", "No user");
-				System.out.println("LOGIN error:" + "No user");
+				logger.debug("LOGIN error:" + "No user");
 				return jout.toString();
 			}
 
@@ -272,14 +277,14 @@ public class UserService {
 						isPasswordCorrect = BCrypt.checkpw(userpass.toLowerCase().trim(), local_hash);
 					}
 				} catch (Exception e) {
-					System.out.println("BCrypt check failed: " + e.getMessage());
+					logger.debug("BCrypt check failed: " + e.getMessage());
 				}
 			}
 
 			if (!isPasswordCorrect) {
 				jout.put("code", 740);
 				jout.put("description", "Invalid password");
-				System.out.println("LOGIN error:" + "Invalid password");
+				logger.debug("LOGIN error:" + "Invalid password");
 				return jout.toString();
 			}
 
@@ -365,7 +370,7 @@ public class UserService {
 							leaderOfDeptName = leaderRows.get(0).get("orgName") != null ? leaderRows.get(0).get("orgName").toString() : null;
 						}
 					} catch (Exception leaderEx) {
-						System.err.println("Warning: could not check org leader status: " + leaderEx.getMessage());
+						logger.warn("Warning: could not check org leader status: " + leaderEx.getMessage());
 					}
 				}
 				jout.put("is_org_leader", isOrgLeader ? 1 : 0);
@@ -381,7 +386,7 @@ public class UserService {
 				jout.put("description", "Internal error");
 			}
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"Lỗi xử lý hệ thống: " + e.getMessage() + "\"}";
 		}
 
@@ -392,7 +397,7 @@ public class UserService {
 	// ========================LOG OUT===============================
 	@PostMapping("/logout")
 	public String logOut(@RequestBody String sReq) {
-		System.out.println("Logout:" + sReq);
+		logger.debug("Logout:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -407,19 +412,20 @@ public class UserService {
 			Date date = new Date();
 			jdbcTemplate.update("update dbo.tbl_session set isdeleted=1, DeleteTime=? where sessionid=?", 
 					dateFormat.format(date), session_id);
+			sessionService.invalidateSession(session_id);
 			
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
-		System.out.println("Logout response:" + jout.toString());
+		logger.debug("Logout response:" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping(value = "/listuser", produces = "application/json; charset=UTF-8")
 	public String listUser(@RequestBody String sReq) {
-		System.out.println("----------listUser:" + sReq);
+		logger.debug("----------listUser:" + sReq);
 
 		JSONObject jout = new JSONObject();
 		JSONArray jaout = new JSONArray();
@@ -431,7 +437,8 @@ public class UserService {
 			if (sst == null)
 				return "{\"code\":" + 700 + ", \"description\":\"" + "Người sử dụng chưa đăng nhập" + "\"}";
 
-			String sql = "select a.*, p.fullname as Fullname, p.sdtCaNhan as Mobile, c.ID as org_id, c.Code as org_code, c.Name as org_name from users a "
+			String sql = "SELECT a.ID, a.Email, a.IsAdmin, a.LockDoc, a.LockUser, a.role_code, a.Status, "
+					+ "p.fullname AS Fullname, p.sdtCaNhan AS Mobile, c.ID AS org_id, c.Code AS org_code, c.Name AS org_name FROM users a "
 					+ " LEFT JOIN personnel p ON (p.emailCanBo = a.Email OR p.email = a.Email) AND p.isDeleted = 0 "
 					+ " INNER JOIN TBL_ORG_MEMBER b on b.MEMBER_ID = a.ID "
 					+ " LEFT JOIN TBL_ORG c on c.ID = b.ORG_ID "
@@ -467,7 +474,7 @@ public class UserService {
 			jout.put("user_list", jaout);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
 		//System.out.println("RES(listUser):" + jout.toString());
@@ -476,7 +483,7 @@ public class UserService {
 
 	@PostMapping("/listagent")
 	public String listAgent(@RequestBody String sReq) {
-		System.out.println("----------listAgent:" + sReq);
+		logger.debug("----------listAgent:" + sReq);
 
 		JSONObject jout = new JSONObject();
 		JSONArray jaout = new JSONArray();
@@ -488,7 +495,7 @@ public class UserService {
 			if (sst == null)
 				return "{\"code\":" + 700 + ", \"description\":\"" + "Người sử dụng chưa đăng nhập" + "\"}";
 
-			String sql = "select u.*, p.fullname as Fullname from users u "
+			String sql = "SELECT u.ID, p.fullname AS Fullname FROM users u "
 					+ "LEFT JOIN personnel p ON (p.emailCanBo = u.Email OR p.email = u.Email) AND p.isDeleted = 0 "
 					+ "where (u.role_code IS NULL OR u.role_code = 'CHUYEN_VIEN') and (u.IsDeleted is null or u.IsDeleted='0')";
 			List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql);
@@ -507,7 +514,7 @@ public class UserService {
 			jout.put("code", 200);
 
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
 		//System.out.println("RES(listAgent):" + jout.toString());
@@ -516,7 +523,7 @@ public class UserService {
 
 	@PostMapping("/createuser")
 	public String CreateUser(@RequestBody String sReq) {
-		System.out.println("CreateUser:" + sReq);
+		logger.debug("CreateUser:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -545,16 +552,16 @@ public class UserService {
 
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
-		System.out.println("RES(CreateUser):" + jout.toString());
+		logger.debug("RES(CreateUser):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/deleteuser")
 	public String DeleteUser(@RequestBody String sReq) {
-		System.out.println("DeleteUser:" + sReq);
+		logger.debug("DeleteUser:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -569,16 +576,16 @@ public class UserService {
 
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
-		System.out.println("RES(DeleteUser):" + jout.toString());
+		logger.debug("RES(DeleteUser):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/updaterole")
 	public String UpdateUserRole(@RequestBody String sReq) {
-		System.out.println("UpdateUserRole:" + sReq);
+		logger.debug("UpdateUserRole:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -591,9 +598,9 @@ public class UserService {
 
 			// Check admin/leader rights
 			boolean isAuthorized = false;
-			String adminCheckSql = "SELECT TOP 1 role_code, Email FROM users WHERE CAST(ID AS VARCHAR(100)) = ? OR ID = ?";
+			String adminCheckSql = "SELECT TOP 1 role_code, Email FROM users WHERE ID = ?";
 			try {
-				List<Map<String, Object>> uRows = jdbcTemplate.queryForList(adminCheckSql, currentUserId, currentUserId);
+				List<Map<String, Object>> uRows = jdbcTemplate.queryForList(adminCheckSql, currentUserId);
 				if (!uRows.isEmpty()) {
 					Map<String, Object> r = uRows.get(0);
 					String adminRoleCode = r.get("role_code") != null ? r.get("role_code").toString().toUpperCase() : "";
@@ -605,7 +612,7 @@ public class UserService {
 					}
 				}
 			} catch (Exception e) {
-				System.err.println("Error verifying admin permissions: " + e.getMessage());
+				logger.warn("Error verifying admin permissions: " + e.getMessage());
 			}
 
 			// Fallback for demo session or root admin ID 1
@@ -643,19 +650,19 @@ public class UserService {
 			jout.put("code", 200);
 			jout.put("description", "Thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"" + "Lỗi máy chủ: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(UpdateUserRole):" + jout.toString());
+		logger.debug("RES(UpdateUserRole):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/deactivate")
 	public String DeactivateUser(@RequestBody String sReq) {
-		System.out.println("DeactivateUser:" + sReq);
+		logger.debug("DeactivateUser:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -670,16 +677,16 @@ public class UserService {
 
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
-		System.out.println("RES(DeactivateUser):" + jout.toString());
+		logger.debug("RES(DeactivateUser):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/reactivate")
 	public String ReactivateUser(@RequestBody String sReq) {
-		System.out.println("ReactivateUser:" + sReq);
+		logger.debug("ReactivateUser:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -694,16 +701,16 @@ public class UserService {
 
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
-		System.out.println("RES(ReactivateUser):" + jout.toString());
+		logger.debug("RES(ReactivateUser):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping(value = "/lisalltuser", produces = "application/json; charset=UTF-8")
 	public String listAllUser(@RequestBody String sReq) {
-		System.out.println("----------listAllUser:" + sReq);
+		logger.debug("----------listAllUser:" + sReq);
 
 		JSONObject jout = new JSONObject();
 		JSONArray jaout = new JSONArray();
@@ -817,7 +824,7 @@ public class UserService {
 			jout.put("user_list", jaout);
 			jout.put("code", 200);
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		}
 		//System.out.println("RES(listAllUser):" + jout.toString());
@@ -826,7 +833,7 @@ public class UserService {
 	
 	@PostMapping("/adduser")
 	public String AddUser(@RequestBody String sReq) {
-		System.out.println("AddUser:" + sReq);
+		logger.debug("AddUser:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -839,9 +846,9 @@ public class UserService {
 
 			// check admin right (role_code ADMIN or LANH_DAO_HV or TRUONG_DON_VI)
 			boolean isAuthorized = false;
-			String adminCheckSql = "SELECT TOP 1 role_code, Email FROM users WHERE CAST(ID AS VARCHAR(100)) = ? OR ID = ?";
+			String adminCheckSql = "SELECT TOP 1 role_code, Email FROM users WHERE ID = ?";
 			try {
-				List<Map<String, Object>> uRows = jdbcTemplate.queryForList(adminCheckSql, currentUserId, currentUserId);
+				List<Map<String, Object>> uRows = jdbcTemplate.queryForList(adminCheckSql, currentUserId);
 				if (!uRows.isEmpty()) {
 					Map<String, Object> r = uRows.get(0);
 					String adminRoleCode = r.get("role_code") != null ? r.get("role_code").toString().toUpperCase() : "";
@@ -853,7 +860,7 @@ public class UserService {
 					}
 				}
 			} catch (Exception e) {
-				System.err.println("Error verifying admin permissions: " + e.getMessage());
+				logger.warn("Error verifying admin permissions: " + e.getMessage());
 			}
 
 			if (!isAuthorized && ("1".equals(currentUserId) || "demo-session".equalsIgnoreCase(session_id))) {
@@ -902,29 +909,29 @@ public class UserService {
 				try {
 					jdbcTemplate.update("UPDATE users SET OrgID = ? WHERE ID = ?", org_id, user_id);
 				} catch (Exception e) {
-					System.err.println("Warning: Could not update OrgID in users: " + e.getMessage());
+					logger.warn("Warning: Could not update OrgID in users: " + e.getMessage());
 				}
 				if (orgExtend.addMember(user_id, org_id) < 0) {
-					System.err.println("Warning: Could not add member to org " + org_id);
+					logger.warn("Warning: Could not add member to org " + org_id);
 				}
 			}*/
 
 			jout.put("code", 200);
 			jout.put("description", "Thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"" + "Lỗi máy chủ: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(AddUser):" + jout.toString());
+		logger.debug("RES(AddUser):" + jout.toString());
 		return jout.toString();
 	}
 	
 	@PostMapping("/get-department")
 	public String getDepartmentByUserId(@RequestBody String sReq) {
-		System.out.println("----------getDepartmentByUserId:" + sReq);
+		logger.debug("----------getDepartmentByUserId:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -951,19 +958,19 @@ public class UserService {
 				jout.put("description", "Không tìm thấy phòng ban cho user này");
 			}
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON parse error" + "\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"" + "Lỗi máy chủ: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(getDepartmentByUserId):" + jout.toString());
+		logger.debug("RES(getDepartmentByUserId):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping(value = "/slink-login", produces = "application/json; charset=UTF-8")
 	public String slinkLogin(@RequestBody String sReq) {
-		System.out.println("SLINK-LOGIN:" + sReq);
+		logger.debug("SLINK-LOGIN:" + sReq);
 		JSONObject jout = new JSONObject();
 
 		try {
@@ -976,7 +983,6 @@ public class UserService {
 			}
 
 			// Call token endpoint to exchange code for access_token
-			RestTemplate restTemplate = new RestTemplate();
 			String tokenUrl = "https://gwdu.ptit.edu.vn/sso/realms/ptit/protocol/openid-connect/token";
 			
 			org.springframework.http.HttpHeaders headers = new org.springframework.http.HttpHeaders();
@@ -1011,7 +1017,8 @@ public class UserService {
 			String email = userInfo.getString("email");
 
 			// Query user with email
-			String sql = "select u.*, p.fullname as Fullname from dbo.users u "
+			String sql = "SELECT u.ID, u.Mobile, u.Status, u.IsAdmin, u.LockDoc, u.LockUser, u.Avatar, u.role_code, "
+					+ "p.fullname AS Fullname FROM dbo.users u "
 					+ "LEFT JOIN personnel p ON (p.emailCanBo = u.Email OR p.email = u.Email) AND p.isDeleted = 0 "
 					+ "where u.email=? and (u.IsDeleted IS NULL or u.IsDeleted='0')";
 			List<Map<String, Object>> users = jdbcTemplate.queryForList(sql, email);
@@ -1099,20 +1106,20 @@ public class UserService {
 				jout.put("description", "Internal error creating session");
 			}
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			try {
 				jout.put("code", 500);
 				jout.put("description", "Lỗi đăng nhập SSO: " + e.getMessage());
 			} catch (Exception ex) {}
 		}
 
-		System.out.println("SLINK-LOGIN response:" + jout.toString());
+		logger.debug("SLINK-LOGIN response:" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/loginfromslink")
 	public String loginFromSlink(@RequestBody String sReq) {
-		System.out.println("LOGIN_AFTER_SLINK:" + sReq);
+		logger.debug("LOGIN_AFTER_SLINK:" + sReq);
 		JSONObject jout = new JSONObject();
 
 		try {
@@ -1261,20 +1268,20 @@ public class UserService {
 				jout.put("description", "Internal error creating session");
 			}
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			try {
 				jout.put("code", 500);
 				jout.put("description", "Lỗi đăng nhập SSO: " + e.getMessage());
 			} catch (Exception ex) {}
 		}
 
-		System.out.println("LOGIN_AFTER_SLINK response:" + jout.toString());
+		logger.debug("LOGIN_AFTER_SLINK response:" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/listcbcnv")
 	public String listCBCNV(@RequestBody String sReq) {
-		System.out.println("----------listCBCNV:" + sReq);
+		logger.debug("----------listCBCNV:" + sReq);
 		JSONObject jout = new JSONObject();
 		JSONArray jaout = new JSONArray();
 		try {
@@ -1350,8 +1357,8 @@ public class UserService {
 			jout.put("user_list", jaout);
 			jout.put("code", 200);
 		} catch (Exception e) {
-			System.err.println("Error in listCBCNV: " + e.getMessage());
-			e.printStackTrace();
+			logger.warn("Error in listCBCNV: " + e.getMessage());
+			logger.error("Unexpected error", e);
 			return "{\"code\":800, \"description\":\"JSON/DB error: " + e.getMessage() + "\"}";
 		}
 		return jout.toString();
@@ -1359,7 +1366,7 @@ public class UserService {
 
 	@PostMapping("/searchuser")
 	public String searchUser(@RequestBody String sReq) {
-		System.out.println("----------searchUser:" + sReq);
+		logger.debug("----------searchUser:" + sReq);
 		JSONObject jout = new JSONObject();
 		JSONArray jaout = new JSONArray();
 		try {
@@ -1395,7 +1402,7 @@ public class UserService {
 			jout.put("user_list", jaout);
 			jout.put("code", 200);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":800, \"description\":\"JSON/DB error\"}";
 		}
 		return jout.toString();
@@ -1404,7 +1411,7 @@ public class UserService {
 	// ==================== RESET PASSWORD REQUEST ====================
 	@PostMapping(value = "/reset-password-request", produces = "application/json; charset=UTF-8")
 	public String resetPasswordRequest(@RequestBody String sReq) {
-		System.out.println("ResetPasswordRequest:" + sReq);
+		logger.debug("ResetPasswordRequest:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -1435,10 +1442,10 @@ public class UserService {
 			jout.put("code", 200);
 			jout.put("description", "Yêu cầu khôi phục mật khẩu đã được tiếp nhận thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 800, \"description\": \"Lỗi cấu trúc dữ liệu JSON\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 500, \"description\": \"Lỗi xử lý hệ thống: " + e.getMessage() + "\"}";
 		}
 		return jout.toString();
@@ -1446,7 +1453,7 @@ public class UserService {
 
 	@PostMapping(value = "/profile", produces = "application/json; charset=UTF-8")
 	public String getUserProfile(@RequestBody String sReq) {
-		System.out.println("----------getUserProfile:" + sReq);
+		logger.debug("----------getUserProfile:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jsonobjReq = new JSONObject(sReq);
@@ -1537,7 +1544,7 @@ public class UserService {
 			jout.put("code", 200);
 
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"Lỗi máy chủ: " + e.getMessage() + "\"}";
 		}
 		return jout.toString();
@@ -1576,7 +1583,7 @@ public class UserService {
 			jout.put("matrix", matrixJson);
 			jout.put("code", 200);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			try {
 				jout.put("code", 500);
 				jout.put("description", "Lỗi lấy ma trận phân quyền: " + e.getMessage());
@@ -1623,7 +1630,7 @@ public class UserService {
 			jout.put("code", 200);
 			jout.put("description", "Đã lưu ma trận phân quyền thành công");
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			try {
 				jout.put("code", 500);
 				jout.put("description", "Lỗi lưu ma trận phân quyền: " + e.getMessage());

@@ -13,7 +13,19 @@ import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 @SpringBootApplication(
-    scanBasePackages = "com",
+    scanBasePackages = {
+        "com.admissions", "com.app", "com.bcrs", "com.bienban", "com.bieumau",
+        "com.booking", "com.campusarea", "com.capa", "com.common", "com.config",
+        "com.course", "com.ct", "com.ctcl", "com.daemon", "com.daotao",
+        "com.db", "com.document", "com.email", "com.employees", "com.fcm",
+        "com.file", "com.hanhdv", "com.hemis", "com.importdata", "com.kd",
+        "com.kdcl", "com.ketqua", "com.khcn", "com.kpi", "com.minhchung",
+        "com.notification", "com.ocr", "com.org", "com.orgs", "com.personnel",
+        "com.plan", "com.profile", "com.ptit", "com.qaex", "com.raci",
+        "com.sar", "com.session", "com.surveycomments", "com.surveys", "com.system",
+        "com.tccb", "com.tckt", "com.tdg", "com.timetable", "com.user",
+        "com.vanban", "com.vanphong", "com.ws"
+    },
     exclude = {
         DataSourceAutoConfiguration.class,
         DataSourceTransactionManagerAutoConfiguration.class,
@@ -28,7 +40,8 @@ public class KdApIsApplication extends SpringBootServletInitializer {
 
 	static {
 		try {
-			org.apache.poi.util.IOUtils.setByteArrayMaxOverride(1_000_000_000);
+			int maxOverride = Integer.getInteger("poi.byte.array.max.override", 100_000_000);
+			org.apache.poi.util.IOUtils.setByteArrayMaxOverride(maxOverride);
 		} catch (Throwable t) {
 			System.err.println("Could not set Apache POI ByteArrayMaxOverride: " + t.getMessage());
 		}

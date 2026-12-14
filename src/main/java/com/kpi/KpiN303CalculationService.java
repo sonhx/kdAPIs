@@ -133,7 +133,7 @@ public class KpiN303CalculationService {
                 }
             } else {
                 List<Map<String, Object>> monthlyCycles = jdbcTemplate.queryForList(
-                    "SELECT TOP 1 cycle_id FROM cycle_definitions WHERE LOWER(cycle_type) = 'monthly'"
+                    "SELECT TOP 1 cycle_id FROM cycle_definitions WHERE cycle_type = 'monthly'"
                 );
                 if (!monthlyCycles.isEmpty()) {
                     cycleId = ((Number) monthlyCycles.get(0).get("cycle_id")).intValue();
@@ -203,8 +203,8 @@ public class KpiN303CalculationService {
                 "    OR EXISTS (SELECT 1 FROM wos_journals wos WHERE wos.issn_clean = w.issn_clean OR wos.eissn_clean = w.issn_clean) " +
                 ")) " +
                 "OR (w.journal_source IS NOT NULL AND w.journal_source <> '' AND ( " +
-                "    EXISTS (SELECT 1 FROM scopus_journals s WHERE LOWER(s.title) = LOWER(w.journal_source)) " +
-                "    OR EXISTS (SELECT 1 FROM wos_journals wos WHERE LOWER(wos.journal_title) = LOWER(w.journal_source)) " +
+                "    EXISTS (SELECT 1 FROM scopus_journals s WHERE s.title = w.journal_source) " +
+                "    OR EXISTS (SELECT 1 FROM wos_journals wos WHERE wos.journal_title = w.journal_source) " +
                 "))";
 
             Integer scopusWosWorks = jdbcTemplate.queryForObject(scopusWosWorksSql, Integer.class);

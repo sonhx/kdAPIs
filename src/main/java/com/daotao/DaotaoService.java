@@ -49,20 +49,20 @@ public class DaotaoService {
 
 	// ---------------------------------------------------------------------------------------
 	private int fn_get_trinh_do(String trinh_do) {
-		String sql = "select Value from dbo.DEF_TRINHDO WHERE UPPER(Name) LIKE UPPER(?)";
+		String sql = "select Value from dbo.DEF_TRINHDO WHERE Name LIKE ?";
 		List<Integer> list = jdbcTemplate.query(sql, (rs, rowNum) -> rs.getInt("Value"), "%" + trinh_do + "%");
 		return list.isEmpty() ? -1 : list.get(0);
 	}
 
 	// ---------------------------------------------------------------------------------------
 	private int fn_get_he_dao_tao(String hdt) {
-		String sql = "select Value from dbo.DEF_HEDAOTAO WHERE UPPER(Code) LIKE UPPER(?)";
+		String sql = "select Value from dbo.DEF_HEDAOTAO WHERE Code LIKE ?";
 		List<Integer> list = jdbcTemplate.query(sql, (rs, rowNum) -> rs.getInt("Value"), "%" + hdt + "%");
 		return list.isEmpty() ? -1 : list.get(0);
 	}
 
 	private int fn_get_org_csdt(String co_so) {
-		String sql = "select ID from dbo.TBL_ORG WHERE UPPER(Code) LIKE UPPER(?)";
+		String sql = "select ID from dbo.TBL_ORG WHERE Code LIKE ?";
 		List<Integer> list = jdbcTemplate.query(sql, (rs, rowNum) -> rs.getInt("ID"), "%" + co_so + "%");
 		return list.isEmpty() ? -1 : list.get(0);
 	}

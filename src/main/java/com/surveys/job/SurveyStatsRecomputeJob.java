@@ -7,6 +7,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import com.course.CourseSurveySatisfactionService;
+import com.course.CourseTestResultService;
 import com.surveys.service.SurveyStatsService;
 
 import org.slf4j.Logger;
@@ -28,6 +30,12 @@ public class SurveyStatsRecomputeJob {
 
     @Autowired
     private SurveyStatsService surveyStatsService;
+
+    @Autowired(required = false)
+    private CourseSurveySatisfactionService courseSurveySatisfactionService;
+
+    @Autowired(required = false)
+    private CourseTestResultService courseTestResultService;
 
     // Run nightly at 3:00 AM (after 2:00 AM survey sync finishes)
     @Scheduled(cron = "0 0 3 * * *")
@@ -72,6 +80,20 @@ public class SurveyStatsRecomputeJob {
             for (String sId : surveyIds) {
                 log.info("Triggering async overall stats recompute for Survey ID: {}", sId);
                 surveyStatsService.recomputeCampaignAsync(sId, null);
+            }
+
+            // Incrementally refresh precomputed course survey satisfaction (only unlocked/changed current-term courses)
+            if (courseSurveySatisfactionService != null) {
+                try {
+                    Map<String, Object> satSummary = courseSurveySatisfactionService.refreshSatisfaction(null, false);
+                    Object updatedObj = satSummary.get("updatedRows");
+                    int updatedRows = (updatedObj instanceof Number) ? ((Number) updatedObj).intValue() : 0;
+                    if (updatedRows > 0 && courseTestResultService != null) {
+                        courseTestResultService.invalidateRiskStatsCache();
+                    }
+                } catch (Exception satEx) {
+                    log.warn("Notice refreshing course_survey_satisfaction: {}", satEx.getMessage());
+                }
             }
 
             log.info("Completed scheduled survey statistics recomputation successfully.");

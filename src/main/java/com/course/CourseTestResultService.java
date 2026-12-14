@@ -24,8 +24,15 @@ public class CourseTestResultService {
 
     private static final Logger log = LoggerFactory.getLogger(CourseTestResultService.class);
 
+    public static final int MIN_SAMPLE_FOR_RISK = 10;
+    public static final double SAT_HIGH_RISK_THRESHOLD = 80.0;
+    public static final double SAT_MEDIUM_RISK_THRESHOLD = 88.0;
+
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired(required = false)
+    private CourseSurveySatisfactionService courseSurveySatisfactionService;
 
 	/*@PostConstruct
 	public void initDatabaseTable() {
@@ -388,32 +395,114 @@ public class CourseTestResultService {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, params.toArray());
         List<Map<String, Object>> result = new ArrayList<>();
 
+        // Load precomputed real student satisfaction from dbo.course_survey_satisfaction
+        boolean isAllSemesters = "ALL".equalsIgnoreCase(key);
+        Map<String, CourseSurveySatisfactionService.CourseSatisfactionMetric> satByCourse = Collections.emptyMap();
+        Map<String, CourseSurveySatisfactionService.CourseSatisfactionMetric> satByCourseAndSem = Collections.emptyMap();
+        if (courseSurveySatisfactionService != null) {
+            if (isAllSemesters) {
+                satByCourseAndSem = courseSurveySatisfactionService.getAllSatisfactionByCourseAndSemester();
+            } else {
+                satByCourse = courseSurveySatisfactionService.getSatisfactionMapForSemester(key);
+            }
+        }
+
         for (Map<String, Object> row : rows) {
             Map<String, Object> map = new HashMap<>();
             String code = (String) row.get("course_code");
+            String rowSemester = row.get("semester") != null ? row.get("semester").toString() : "";
             Double failRate = row.get("fail_rate") != null ? ((Number) row.get("fail_rate")).doubleValue() : 0.0;
             Double avgScore = row.get("avg_score") != null ? ((Number) row.get("avg_score")).doubleValue() : 0.0;
             Integer enrollments = row.get("total_students") != null ? ((Number) row.get("total_students")).intValue() : 0;
 
             String department = deriveDepartment(code);
-            String severity = failRate >= 25.0 ? "high" : (failRate >= 15.0 ? "medium" : "low");
+            String baseSeverity = failRate >= 25.0 ? "high" : (failRate >= 15.0 ? "medium" : "low");
             String trend = failRate >= 25.0 ? "down" : (failRate >= 15.0 ? "stable" : "up");
 
-            // Calculate estimated satisfaction rating out of 100%
-            int satisfaction = Math.max(40, Math.min(95, (int) Math.round(100.0 - (failRate * 1.2) + (avgScore * 2.0))));
+            // Lookup real precomputed survey satisfaction for the equivalent (course_code, semester)
+            CourseSurveySatisfactionService.CourseSatisfactionMetric satMetric = null;
+            if (code != null && !code.trim().isEmpty()) {
+                String normalizedCode = code.trim().toUpperCase(Locale.ROOT);
+                if (isAllSemesters) {
+                    String rowSemCode = CourseSurveySatisfactionService.normalizeToSemesterCode(rowSemester);
+                    if (rowSemCode != null) {
+                        satMetric = satByCourseAndSem.get(normalizedCode + "|" + rowSemCode);
+                    }
+                } else {
+                    satMetric = satByCourse.get(normalizedCode);
+                }
+            }
+
+            Double satisfaction = (satMetric != null && satMetric.satisfactionPct != null && satMetric.responseCount > 0)
+                    ? (Math.round(satMetric.satisfactionPct * 10.0) / 10.0)
+                    : null;
+            Double avgLikertScore = (satMetric != null && satMetric.avgLikertScore != null && satMetric.responseCount > 0)
+                    ? (Math.round(satMetric.avgLikertScore * 100.0) / 100.0)
+                    : null;
+            int satisfactionResponses = (satMetric != null && satisfaction != null) ? satMetric.responseCount : 0;
+            int satisfactionSurveyCount = (satMetric != null && satisfaction != null) ? satMetric.surveyCount : 0;
+            boolean satisfactionLowSample = (satisfaction != null && satisfactionResponses < MIN_SAMPLE_FOR_RISK);
+
+            // Escalation-only risk integration:
+            // - failRate sets the baseline risk floor (high satisfaction never masks high fail rate)
+            // - N/A or low-sample (n < MIN_SAMPLE_FOR_RISK) surveys never distort severity
+            // - Sufficiently sampled low satisfaction escalates severity cleanly
+            String severity = baseSeverity;
+            boolean riskEscalatedBySatisfaction = false;
+            boolean satTriggeredHigh = false;
+            boolean satTriggeredMedium = false;
+            if (satisfaction != null && !satisfactionLowSample) {
+                if (satisfaction < SAT_HIGH_RISK_THRESHOLD) {
+                    satTriggeredHigh = true;
+                    if (!"high".equals(severity)) {
+                        severity = "high";
+                        riskEscalatedBySatisfaction = true;
+                    }
+                } else if (satisfaction < SAT_MEDIUM_RISK_THRESHOLD) {
+                    satTriggeredMedium = true;
+                    if ("low".equals(severity)) {
+                        severity = "medium";
+                        riskEscalatedBySatisfaction = true;
+                    }
+                }
+            }
+
+            String riskReason;
+            boolean failTriggered = !"low".equals(baseSeverity);
+            boolean satTriggered = satTriggeredHigh || satTriggeredMedium;
+            if (failTriggered && satTriggered) {
+                riskReason = "fail_rate_and_low_satisfaction";
+            } else if (satTriggered) {
+                riskReason = "low_satisfaction";
+            } else if (failTriggered) {
+                riskReason = "fail_rate";
+            } else if (satisfaction == null) {
+                riskReason = "no_survey_data";
+            } else {
+                riskReason = "ok";
+            }
 
             map.put("id", row.get("id"));
             map.put("code", code);
             map.put("name", row.get("course_name"));
             map.put("department", department);
-            map.put("semester", row.get("semester"));
+            map.put("semester", rowSemester);
             map.put("credits", row.get("credits") != null ? ((Number) row.get("credits")).intValue() : 0);
             map.put("enrollments", enrollments);
             map.put("gradedStudents", row.get("graded_students") != null ? ((Number) row.get("graded_students")).intValue() : 0);
             map.put("failRate", Math.round(failRate * 100.0) / 100.0);
             map.put("avgScore", Math.round(avgScore * 10.0) / 10.0);
             map.put("satisfaction", satisfaction);
+            map.put("avgLikertScore", avgLikertScore);
+            map.put("satisfactionResponses", satisfactionResponses);
+            map.put("satisfactionSurveyCount", satisfactionSurveyCount);
+            map.put("satisfactionLowSample", satisfactionLowSample);
+            map.put("satisfactionLocked", satMetric != null && satMetric.locked);
+            map.put("satisfactionComputedAt", satMetric != null ? satMetric.computedAt : null);
             map.put("severity", severity);
+            map.put("baseSeverity", baseSeverity);
+            map.put("riskEscalatedBySatisfaction", riskEscalatedBySatisfaction);
+            map.put("riskReason", riskReason);
             map.put("trend", trend);
 
             // Grade distribution buckets

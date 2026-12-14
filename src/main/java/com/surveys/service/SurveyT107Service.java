@@ -610,7 +610,7 @@ public class SurveyT107Service {
             );
         } else {
             existingIds = jdbcTemplate.query(
-                "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND CAST(department_id AS VARCHAR(100)) = ? ORDER BY data_id DESC",
+                "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND department_id = ? ORDER BY data_id DESC",
                 (rs, rowNum) -> rs.getInt("data_id"), kpiId, periodId, departmentId
             );
         }

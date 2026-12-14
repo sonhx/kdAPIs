@@ -28,7 +28,6 @@ public class KhcnServiceB {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    private final SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS");
 
     @PostMapping("/listloaidetai")
     public String listLoaiDeTai(@RequestBody String sReq) {
@@ -151,7 +150,7 @@ public class KhcnServiceB {
             if (type > 0) { sql += " and LoaiTapChi=?"; params.add(type); }
             if (year > 0) { sql += " and NamXuatBan=?"; params.add(year); }
             if (journalId > 0) { sql += " and TapChi=?"; params.add(journalId); }
-            if (!author.isEmpty()) { sql += " and UPPER(TacGiaPTIT) LIKE UPPER(?)"; params.add("%" + author + "%"); }
+            if (!author.isEmpty()) { sql += " and TacGiaPTIT LIKE ?"; params.add("%" + author + "%"); }
 
             List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, params.toArray());
             JSONArray ja = new JSONArray();

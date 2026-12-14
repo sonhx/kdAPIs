@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import com.common.LookupCacheService;
 import com.session.SessionService;
 import com.session.struct_session;
 
@@ -25,9 +26,13 @@ public class OrgService {
     private OrgExtend orgExtend;
 
     @Autowired
+    private LookupCacheService lookupCacheService;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    private final SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy/MM/dd HH:mm:ss");
+    private static final java.time.format.DateTimeFormatter DATE_FORMAT =
+            java.time.format.DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss");
 
     @PostMapping("/getorgtree")
     public String getOrgTree(@RequestBody String sReq) {
@@ -57,6 +62,7 @@ public class OrgService {
             int orgId = jin.getInt("org_id");
             fn_del_sub_org(orgId);
             jdbcTemplate.update("update tbl_org set IsDeleted=1 where ID=?", orgId);
+            lookupCacheService.evictOrgs();
 
             return "{\"code\":200}";
         } catch (Exception e) {
@@ -84,6 +90,7 @@ public class OrgService {
             if (jin.has("org_hotline")) jdbcTemplate.update("update TBL_ORG set Hotline=? where ID=?", jin.getString("org_hotline"), orgId);
             if (jin.has("org_email")) jdbcTemplate.update("update TBL_ORG set Email=? where ID=?", jin.getString("org_email"), orgId);
             if (jin.has("order_id")) jdbcTemplate.update("update TBL_ORG set OrderID=? where ID=?", jin.getInt("order_id"), orgId);
+            lookupCacheService.evictOrgs();
 
             return "{\"code\":200}";
         } catch (Exception e) {
@@ -114,7 +121,7 @@ public class OrgService {
 
             int parentId = jin.has("parent_org_id") ? jin.getInt("parent_org_id") : 0;
             String name = jin.getString("org_name");
-            String time = dateFormat.format(new Date());
+            String time = java.time.LocalDateTime.now().format(DATE_FORMAT);
 
             jdbcTemplate.update("insert into tbl_org (Name,CreatedBy,UrbanID,CreatedTime,ParentID) values(?,?,?,?,?)",
                     name, sst.UserID, sst.UrbanID, time, parentId);
@@ -126,6 +133,7 @@ public class OrgService {
             if (jin.has("org_hotline")) jdbcTemplate.update("update TBL_ORG set Hotline=? where ID=?", jin.getString("org_hotline"), orgId);
             if (jin.has("org_email")) jdbcTemplate.update("update TBL_ORG set Email=? where ID=?", jin.getString("org_email"), orgId);
             if (jin.has("order_id")) jdbcTemplate.update("update TBL_ORG set OrderID=? where ID=?", jin.getInt("order_id"), orgId);
+            lookupCacheService.evictOrgs();
 
             return "{\"code\":200}";
         } catch (Exception e) {

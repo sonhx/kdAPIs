@@ -28,6 +28,9 @@ public class SurveySyncScheduler {
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
+    private RestTemplate restTemplate;
+
+    @Autowired
     private PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
@@ -108,10 +111,6 @@ public class SurveySyncScheduler {
         boolean hasMore = true;
         
         String cleanApiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "";
-        org.springframework.http.client.SimpleClientHttpRequestFactory requestFactory = new org.springframework.http.client.SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(10000);
-        requestFactory.setReadTimeout(10000);
-        RestTemplate restTemplate = new RestTemplate(requestFactory);
         HttpHeaders headers = new HttpHeaders();
         headers.set("x-api-key", cleanApiKey);
         HttpEntity<String> entity = new HttpEntity<>(headers);
@@ -474,10 +473,6 @@ public class SurveySyncScheduler {
         int totalSaved = 0;
         try {
             String cleanApiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "";
-            org.springframework.http.client.SimpleClientHttpRequestFactory requestFactory = new org.springframework.http.client.SimpleClientHttpRequestFactory();
-            requestFactory.setConnectTimeout(15000);
-            requestFactory.setReadTimeout(15000);
-            RestTemplate restTemplate = new RestTemplate(requestFactory);
             HttpHeaders headers = new HttpHeaders();
             headers.set("x-api-key", cleanApiKey);
             HttpEntity<String> entity = new HttpEntity<>(headers);
@@ -691,10 +686,6 @@ public class SurveySyncScheduler {
     private void updateSurveyCampaigns(String surveyId) {
         try {
             String cleanApiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "";
-            org.springframework.http.client.SimpleClientHttpRequestFactory requestFactory = new org.springframework.http.client.SimpleClientHttpRequestFactory();
-            requestFactory.setConnectTimeout(10000);
-            requestFactory.setReadTimeout(10000);
-            RestTemplate restTemplate = new RestTemplate(requestFactory);
             HttpHeaders headers = new HttpHeaders();
             headers.set("x-api-key", cleanApiKey);
             HttpEntity<String> entity = new HttpEntity<>(headers);

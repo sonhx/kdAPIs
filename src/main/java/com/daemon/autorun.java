@@ -30,20 +30,15 @@ import jakarta.servlet.http.HttpServlet;
 import org.apache.commons.exec.CommandLine;
 import org.apache.commons.exec.DefaultExecutor;
 
-import com.db.IOCdbconnect;
 import com.email.SendMailTLS;
 
 class checkNewEventThread{
 
 	int i = 0;
 	Timer timer;
-	private static IOCdbconnect dbcon=null;	
 	static SendMailTLS test_mail_tls;
 	
 	public checkNewEventThread() {
-		dbcon=new IOCdbconnect();
-	  	
-		
 		System.out.println("START timer\n");
 		
 	    timer = new Timer();
@@ -116,12 +111,7 @@ class checkNewEventThread{
 @SuppressWarnings("serial")
 public class autorun extends HttpServlet {
 
-	private static IOCdbconnect dbcon=null;	
 	static DateFormat dateFormat;
-
-	public void autorun(){
-		dbcon=new IOCdbconnect();
-	}
 
 	public void init() throws ServletException{
 		  System.out.println("----ezFEEDBACK AUTORUN INIT------\n");

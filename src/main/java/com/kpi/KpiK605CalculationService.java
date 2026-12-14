@@ -127,7 +127,7 @@ public class KpiK605CalculationService {
                 }
             } else {
                 List<Map<String, Object>> monthlyCycles = jdbcTemplate.queryForList(
-                    "SELECT TOP 1 cycle_id FROM cycle_definitions WHERE LOWER(cycle_type) = 'monthly'"
+                    "SELECT TOP 1 cycle_id FROM cycle_definitions WHERE cycle_type = 'monthly'"
                 );
                 if (!monthlyCycles.isEmpty()) {
                     cycleId = ((Number) monthlyCycles.get(0).get("cycle_id")).intValue();

@@ -47,25 +47,11 @@ public class KdExtend {
 	    });
 	}*/
 
+    @Autowired
+    private com.common.LookupCacheService lookupCacheService;
+
     private Map<String, String> getCreatorNames(Set<String> createdByIds) {
-        Map<String, String> resultMap = new HashMap<>();
-        if (createdByIds == null || createdByIds.isEmpty()) return resultMap;
-
-        List<String> idList = new ArrayList<>(createdByIds);
-        String inSql = String.join(",", Collections.nCopies(idList.size(), "?"));
-
-        try {
-            String sql = "SELECT CAST(id AS VARCHAR(100)) as id, fullname FROM personnel WHERE CAST(id AS VARCHAR(100)) IN (" + inSql + ") AND isDeleted = 0";
-            List<Map<String, Object>> list = jdbcTemplate.queryForList(sql, idList.toArray());
-            for (Map<String, Object> r : list) {
-                if (r.get("id") != null && r.get("fullname") != null) {
-                    resultMap.put(r.get("id").toString().trim(), r.get("fullname").toString());
-                }
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-        return resultMap;
+        return lookupCacheService.getPersonnelNames(createdByIds);
     }
 
     public static String removeExtra(String sInput, String regex) {
@@ -83,7 +69,8 @@ public class KdExtend {
                 : type.equals("cs") ? " where c.abbr = 'cs'"
                         : type.equals("ct") ? " where c.abbr <> 'cs'" : " where c.abbr = ?";
 
-        String sql = "SELECT a.*, "
+        String sql = "SELECT a.ID, a.ten, a.ghi_chu, a.FromYear, a.ToYear, a.cycle, a.cycle_id, "
+                + " a.CreatedTime, a.CreatedBy, a.IsCurrent, a.CT_ID, "
                 + " f.ten as ten_ct, "
                 + " d.ten AS loai_hinh, d.ID as loai_hinh_id, "
                 + " e.id as standard_id, "
@@ -97,7 +84,7 @@ public class KdExtend {
                 + " INNER JOIN TBL_Nganh_daotao c on c.ID = a.CT_ID "
                 + sTypeClause + " )"
                 + sScopeClause
-                + " order by ID asc";
+                + " order by a.ID asc";
         
         System.out.println("SQL: " + sql);
 
@@ -146,7 +133,8 @@ public class KdExtend {
 
     public JSONObject kdInfo(int kd_id) {
         JSONObject joKd = new JSONObject();
-        String sql = "SELECT a.*, "
+        String sql = "SELECT a.ID, a.ten, a.ghi_chu, a.FromYear, a.ToYear, a.cycle, a.cycle_id, "
+                + " a.CreatedTime, a.CreatedBy, a.IsCurrent, a.CT_ID, "
                 + " f.ten as ten_ct, "
                 + " d.ten AS loai_hinh, d.ID as loai_hinh_id, "
                 + " e.id as standard_id, "
@@ -244,7 +232,7 @@ public class KdExtend {
     public JSONArray listCyclebyCT_ed(int kd_scope, String type, int ct_id) {
         JSONArray jsaKds = new JSONArray();
         String sScopeClause = kd_scope == -1 ? "" : " and e.loaihinh_id = ?";
-        String sql = "SELECT a.*, "
+        String sql = "SELECT a.ID, a.FromYear, a.ToYear, a.cycle, a.CreatedTime, a.CreatedBy, "
                 + " d.ten AS loai_hinh, d.ID as loai_hinh_id, "
                 + " e.id as standard_id, "
                 + " e.ten as standard  "
@@ -309,7 +297,7 @@ public class KdExtend {
 
     public JSONArray ListCTsbyKD(int kd_id) {
         JSONArray jsaCTs = new JSONArray();
-        String sql = "select b.* from TBL_KIEMDINH_CT a INNER JOIN TBL_Nganh_daotao b on b.ID = a.CT_ID where a.KD_ID = ? and (a.IsDeleted is null or a.IsDeleted =0)";
+        String sql = "SELECT b.ID, b.ten, b.abbr FROM TBL_KIEMDINH_CT a INNER JOIN TBL_Nganh_daotao b on b.ID = a.CT_ID where a.KD_ID = ? and (a.IsDeleted is null or a.IsDeleted =0)";
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, kd_id);
         for (Map<String, Object> row : rows) {
             JSONObject jo = new JSONObject();
@@ -433,7 +421,7 @@ public class KdExtend {
     public JSONArray listStandard(int loaihinh_id) {
         JSONArray jsaStandards = new JSONArray();
         String sLoaihinh_clause = loaihinh_id == -1 ? "" : " and a.loaihinh_id = ?";
-        String sql = "SELECT a.*, c.id as loaihinh_id, c.ten as loaihinh FROM TBL_Standard a "
+        String sql = "SELECT a.ID, a.ten, a.abbr, a.CreatedTime, a.CreatedBy, c.id as loaihinh_id, c.ten as loaihinh FROM TBL_Standard a "
                 + " INNER JOIN DEF_LOAIHINH_KD c on c.id = a.loaihinh_id "
                 + " where (a.IsDeleted is null or a.IsDeleted=0) "
                 + sLoaihinh_clause;
@@ -479,7 +467,7 @@ public class KdExtend {
     public JSONArray listCycleByStandard(int standard_id) {
         JSONArray jsaCycles = new JSONArray();
         String sStandard_clause = standard_id < 0 ? "" : " and StandardID = ?";
-        String sql = "SELECT a.*, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
+        String sql = "SELECT a.ID, a.ten, a.FromYear, a.ToYear, a.CreatedTime, a.CreatedBy, a.StandardID, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
                 + " FROM TBL_Cycle a "
                 + " INNER JOIN TBL_STANDARD c on c.id = a.StandardID "
                 + " INNER JOIN DEF_LOAIHINH_KD d on d.id = c.loaihinh_id "
@@ -515,7 +503,7 @@ public class KdExtend {
     public JSONArray listCycleByLoaihinh(int loaihinh_id) {
         JSONArray jsaCycles = new JSONArray();
         String sLoaihinh_clause = loaihinh_id < 0 ? "" : " and c.loaihinh_id = ?";
-        String sql = "SELECT a.*, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
+        String sql = "SELECT a.ID, a.ten, a.FromYear, a.ToYear, a.CreatedTime, a.CreatedBy, a.StandardID, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
                 + " FROM TBL_Cycle a "
                 + " INNER JOIN TBL_STANDARD c on c.id = a.StandardID "
                 + " INNER JOIN DEF_LOAIHINH_KD d on d.id = c.loaihinh_id "

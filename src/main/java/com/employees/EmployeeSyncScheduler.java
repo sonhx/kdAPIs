@@ -27,6 +27,9 @@ public class EmployeeSyncScheduler {
 	@Autowired
 	private JdbcTemplate jdbcTemplate;
 
+	@Autowired
+	private RestTemplate restTemplate;
+
 	@Value("${slink.api-key}")
 	private String slinkApiKey;
 
@@ -52,10 +55,6 @@ public class EmployeeSyncScheduler {
 		System.out.println("Starting monthly employee sync...");
 
 		try {
-			org.springframework.http.client.SimpleClientHttpRequestFactory requestFactory = new org.springframework.http.client.SimpleClientHttpRequestFactory();
-			requestFactory.setConnectTimeout(10000);
-			requestFactory.setReadTimeout(10000);
-			RestTemplate restTemplate = new RestTemplate(requestFactory);
 			String url = "https://gw.aisoftech.vn/ptit/tcns/internal/face-rec/log/user";
 			
 			String apiKey = slinkApiKey;

@@ -17,8 +17,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import com.db.dbconnect;
-
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -85,7 +83,7 @@ public class kpiExtend {
 				try {
 					if (departmentId != null && !departmentId.isBlank()) {
 						deptAssignmentId = jdbcTemplate.queryForObject(
-							"SELECT TOP 1 assignment_id FROM kpi_assignments WHERE kpi_id = ? AND role = 'A' AND CAST(department_id AS VARCHAR(100)) = ?",
+							"SELECT TOP 1 assignment_id FROM kpi_assignments WHERE kpi_id = ? AND role = 'A' AND department_id = ?",
 							Integer.class, kpiId, departmentId
 						);
 					} else {
@@ -164,12 +162,19 @@ public class kpiExtend {
 				String sql = "INSERT INTO kpi_assignments (kpi_id, department_id, role, assigned_date, assigned_by) "
 						+ "VALUES (?, ?, ?, GETDATE(), ?)";
 				
-				int rowsAffected = jdbcTemplate.update(sql, kpiId, departmentId, role, assignedBy);
+				org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+				final String finalAssignedBy = assignedBy;
+				int rowsAffected = jdbcTemplate.update(con -> {
+					PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+					ps.setInt(1, kpiId);
+					ps.setString(2, departmentId);
+					ps.setString(3, role);
+					ps.setString(4, finalAssignedBy);
+					return ps;
+				}, keyHolder);
 				
 				if (rowsAffected > 0) {
-					// Get the inserted assignment_id
-					String selectSql = "SELECT IDENT_CURRENT('kpi_assignments') as assignment_id";
-					Integer assignmentId = jdbcTemplate.queryForObject(selectSql, Integer.class);
+					Integer assignmentId = keyHolder.getKey() != null ? keyHolder.getKey().intValue() : null;
 					
 					response.put("code", 200);
 					response.put("description", "Thành công");
@@ -419,12 +424,23 @@ public class kpiExtend {
 			String sql = "INSERT INTO kpi_definitions (kpi_code, name, category, unit, measurement, source, cycle, target, target_rationale) "
 					+ "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 			
-			int rowsAffected = jdbcTemplate.update(sql, code, name, category, unit, measurement, source, cycle, target, targetRationale);
+			org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+			int rowsAffected = jdbcTemplate.update(con -> {
+				PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+				ps.setObject(1, code);
+				ps.setObject(2, name);
+				ps.setObject(3, category);
+				ps.setObject(4, unit);
+				ps.setObject(5, measurement);
+				ps.setObject(6, source);
+				ps.setObject(7, cycle);
+				ps.setObject(8, target);
+				ps.setObject(9, targetRationale);
+				return ps;
+			}, keyHolder);
 			
 			if (rowsAffected > 0) {
-				// Get the inserted kpi_id
-				String selectSql = "SELECT IDENT_CURRENT('kpi_definitions') as kpi_id";
-				Integer kpiId = jdbcTemplate.queryForObject(selectSql, Integer.class);
+				Integer kpiId = keyHolder.getKey() != null ? keyHolder.getKey().intValue() : null;
 				
 				response.put("code", 201);
 				response.put("description", "Thành công");
@@ -1019,9 +1035,18 @@ public class kpiExtend {
 				}
 			} else {
 				String insertSql = "INSERT INTO kpi_employee_assignments (assignment_id, employee_id, assigned_date, assigned_by, allow_manual_override, is_overridden) VALUES (?, ?, GETDATE(), ?, ?, ?)";
-				int rows = jdbcTemplate.update(insertSql, assignmentId, empIdStr, assignedBy, allowOverride ? 1 : 0, overridden ? 1 : 0);
+				org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+				int rows = jdbcTemplate.update(con -> {
+					PreparedStatement ps = con.prepareStatement(insertSql, java.sql.Statement.RETURN_GENERATED_KEYS);
+					ps.setInt(1, assignmentId);
+					ps.setString(2, empIdStr);
+					ps.setString(3, assignedBy);
+					ps.setInt(4, allowOverride ? 1 : 0);
+					ps.setInt(5, overridden ? 1 : 0);
+					return ps;
+				}, keyHolder);
 				if (rows > 0) {
-					Integer empAssignId = jdbcTemplate.queryForObject("SELECT IDENT_CURRENT('kpi_employee_assignments') as id", Integer.class);
+					Integer empAssignId = keyHolder.getKey() != null ? keyHolder.getKey().intValue() : null;
 					response.put("code", 200);
 					response.put("description", "Phân công cá nhân thành công");
 					response.put("employee_assignment_id", empAssignId);
@@ -1057,7 +1082,7 @@ public class kpiExtend {
 					"JOIN kpi_assignments ka ON ea.assignment_id = ka.assignment_id " +
 					"LEFT JOIN kpi_definitions kd ON ka.kpi_id = kd.kpi_id " +
 					"LEFT JOIN users u ON CAST(u.ID AS VARCHAR(100)) = CAST(ea.employee_id AS VARCHAR(100)) " +
-					"WHERE CAST(ka.department_id AS VARCHAR(100)) = ? " +
+					"WHERE ka.department_id = ? " +
 					"ORDER BY ea.employee_assignment_id DESC";
 
 			List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, String.valueOf(departmentId));
@@ -3006,7 +3031,7 @@ public class kpiExtend {
 
 			List<Map<String, Object>> rows = new ArrayList<>();
 			if (sDeptId != null) {
-				String sqlExact = "SELECT TOP 1 data_id, actual_value FROM kpi_data_points WHERE kpi_id = ? AND CAST(department_id AS VARCHAR(100)) = ? ORDER BY data_id DESC";
+				String sqlExact = "SELECT TOP 1 data_id, actual_value FROM kpi_data_points WHERE kpi_id = ? AND department_id = ? ORDER BY data_id DESC";
 				rows = jdbcTemplate.queryForList(sqlExact, kpiId, sDeptId);
 			}
 
@@ -3068,7 +3093,7 @@ public class kpiExtend {
 
 			List<Map<String, Object>> rows = new ArrayList<>();
 			if (sDeptId != null) {
-				String sqlExact = "SELECT TOP 1 data_id FROM kpi_data_points WHERE kpi_id = ? AND CAST(department_id AS VARCHAR(100)) = ? ORDER BY data_id DESC";
+				String sqlExact = "SELECT TOP 1 data_id FROM kpi_data_points WHERE kpi_id = ? AND department_id = ? ORDER BY data_id DESC";
 				rows = jdbcTemplate.queryForList(sqlExact, kpiId, sDeptId);
 			}
 

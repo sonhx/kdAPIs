@@ -50,7 +50,7 @@ public class kdclExtend {
             Object createdByObj = row.get("CreatedBy");
             if (createdByObj != null) {
                 try {
-                    List<String> list = jdbcTemplate.queryForList("select COALESCE(Fullname, Email, '') from users where CAST(ID AS VARCHAR(100)) = ?", String.class, createdByObj.toString());
+                    List<String> list = jdbcTemplate.queryForList("select COALESCE(Fullname, Email, '') from users where ID = ?", String.class, createdByObj.toString());
                     if (!list.isEmpty() && list.get(0) != null) creator = list.get(0);
                 } catch (Exception e) {}
             }

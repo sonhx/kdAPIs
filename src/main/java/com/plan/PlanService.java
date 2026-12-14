@@ -28,7 +28,6 @@ public class PlanService {
     @Autowired
     private SessionService sessionService;
 
-    private final DateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS");
 
     @PostMapping("/getplan")
     public String getPlan(@RequestBody String sReq) {

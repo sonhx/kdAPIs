@@ -25,7 +25,10 @@ public class PersonnelSyncScheduler {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    @Value("${slink.api-key:4sUgLOsrtFOkjQ84ar9kvVwjByhAiQPs}")
+    @Autowired
+    private RestTemplate restTemplate;
+
+    @Value("${slink.api-key:}")
     private String slinkApiKey;
 
 	/*@PostConstruct
@@ -147,13 +150,9 @@ public class PersonnelSyncScheduler {
         JSONObject result = new JSONObject();
         try {
             log.info("Starting personnel sync from TCNS API...");
-            SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-            requestFactory.setConnectTimeout(15000);
-            requestFactory.setReadTimeout(30000);
-            RestTemplate restTemplate = new RestTemplate(requestFactory);
 
             String url = "https://gw.aisoftech.vn/ptit/tcns/internal/tcns/sap-xep-nhan-su";
-            String apiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "4sUgLOsrtFOkjQ84ar9kvVwjByhAiQPs";
+            String apiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "";
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);

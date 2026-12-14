@@ -16,7 +16,8 @@ public class UpdateCBCNVFromSLink {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    private final SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy/MM/dd HH:mm:ss");
+    private static final java.time.format.DateTimeFormatter DATE_FORMAT =
+            java.time.format.DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss");
 
     @Scheduled(cron = "0 0 4 * * *") // Run at 4:00 AM every day
     public void syncCBCNVData() {
@@ -61,7 +62,7 @@ public class UpdateCBCNVFromSLink {
 
         // Check if CBCNV exists
         Integer count = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM TBL_CBCNV WHERE ID = ?", Integer.class, id);
-        String currentTime = dateFormat.format(new Date());
+        String currentTime = java.time.LocalDateTime.now().format(DATE_FORMAT);
 
         if (count != null && count > 0) {
             // Update existing

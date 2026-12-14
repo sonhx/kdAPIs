@@ -28,8 +28,8 @@ public class TccbService {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    private final SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS");
-    private final SimpleDateFormat sdfIso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
+    private static final java.time.format.DateTimeFormatter ISO_FORMATTER =
+            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
 
     @PostMapping("/listperson")
     public String listPerson(@RequestBody String sReq) {
@@ -49,7 +49,7 @@ public class TccbService {
             String startDateStr = jin.has("start_date") ? jin.getString("start_date") : "";
 
             if (startDateStr.isEmpty()) return "{\"code\":722, \"description\":\"Không có thời điểm kiểm tra\"}";
-            Date dStart = sdfIso.parse(startDateStr);
+            Date dStart = Date.from(java.time.OffsetDateTime.parse(startDateStr, ISO_FORMATTER).toInstant());
             SimpleDateFormat sdfCheck = new SimpleDateFormat("yyyy-MM-dd");
             String strCheckDate = sdfCheck.format(dStart);
 

@@ -44,6 +44,9 @@ public class SurveyController {
     private SessionService sessionService;
 
     @Autowired
+    private RestTemplate restTemplate;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
@@ -157,7 +160,6 @@ public class SurveyController {
             String accessToken = tokens.getString("access_token");
             String cleanApiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "";
 
-            RestTemplate restTemplate = new RestTemplate();
             String url = "https://gw.aisoftech.vn/ptit/slink/internal/khao-sat/page?page=" + page + "&limit=" + limit;
 
             HttpHeaders headers = new HttpHeaders();

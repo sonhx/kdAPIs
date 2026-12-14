@@ -4,50 +4,43 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 
+/**
+ * @deprecated Use Spring-managed HikariCP {@code DataSource}/{@code JdbcTemplate} beans
+ *             ({@code dataSource} for IQA, {@code evidenceDataSource} for kiemdinh).
+ */
+@Deprecated
 public class SQLServerConnUtils_SQLJDBC {
 	// Kết nối vào SQLServer.
 	 // (Sử dụng thư viện đi�?u khiển SQLJDBC)
 	 public static Connection getSQLServerConnection()
 	         throws SQLException, ClassNotFoundException {
 		 
-	     String hostName = "localhost";
+	     String hostName = System.getProperty("KD_DB_HOST", System.getenv().getOrDefault("KD_DB_HOST", "localhost"));
 	     String sqlInstanceName = "MSSQLSERVER";
-	     
-	     //String database = "PTITIoC";
 	     String database = "kiemdinh";
-	     //String userName = "sa1";	//localhóst
-	     //String password = "sa1";  
-	     
-	     //String userName = "sa1";
-	     String userName = "sa";
-	     String password = "Cdit@mothai34nam"; 	   //eyecheck  
-	   
-	     
-	    
+	     String userName = System.getProperty("KD_DB_USER", System.getenv("DB_EVIDENCE_USERNAME"));
+	     String password = System.getProperty("KD_DB_PASS", System.getenv("DB_EVIDENCE_PASSWORD"));
 	     return getSQLServerConnection(hostName, sqlInstanceName,
 	             database, userName, password);
 	 }
 	 public static Connection getSQLServerTNTHConnection()
 	         throws SQLException, ClassNotFoundException {
-	     String hostName = "localhost";
+	     String hostName = System.getProperty("TNTH_DB_HOST", System.getenv().getOrDefault("TNTH_DB_HOST", "localhost"));
 	     String sqlInstanceName = "MSSQLSERVER";
 	     String database = "TNTH";
-	     String userName = "sa";
-	     String password = "sa@123456";
-	     
-	    
+	     String userName = System.getProperty("TNTH_DB_USER", System.getenv("TNTH_DB_USER"));
+	     String password = System.getProperty("TNTH_DB_PASS", System.getenv("TNTH_DB_PASS"));
 	     return getSQLServerConnection(hostName, sqlInstanceName,
 	             database, userName, password);
 	 }
 	 
 	 public static Connection getSQLServerKiemdinhConnection()
 			 throws SQLException, ClassNotFoundException {
-		 String hostName = "localhost";
+		 String hostName = System.getProperty("KD_DB_HOST", System.getenv().getOrDefault("KD_DB_HOST", "localhost"));
 		 String sqlInstanceName = "MSSQLSERVER";
 		 String database = "kiemdinh";
-		 String userName = "sa1";
-		 String password = "Cdit@mothai34nam";
-		 
+		 String userName = System.getProperty("KD_DB_USER", System.getenv("DB_EVIDENCE_USERNAME"));
+		 String password = System.getProperty("KD_DB_PASS", System.getenv("DB_EVIDENCE_PASSWORD"));
 		 return getSQLServerConnection(hostName, sqlInstanceName,
 				 database, userName, password);
 	 }

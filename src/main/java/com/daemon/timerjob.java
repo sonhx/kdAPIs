@@ -10,8 +10,6 @@ import java.util.Date;
 import java.util.Timer;
 import java.util.TimerTask;
 
-import com.db.IOCdbconnect;
-
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServlet;
 
@@ -19,11 +17,8 @@ class checkNewTimeEventThread{
 
 	int i = 0;
 	Timer timer;
-	private static IOCdbconnect dbcon=null;	
 	
 	public checkNewTimeEventThread() {
-		dbcon=new IOCdbconnect();
-	  	
 		//System.out.println("TIMER JOBS: START timer\n");
 		
 	    timer = new Timer();
@@ -204,12 +199,7 @@ class checkNewTimeEventThread{
 @SuppressWarnings("serial")
 public class timerjob extends HttpServlet {
 
-private static IOCdbconnect dbcon=null;	
-static DateFormat dateFormat;
-
-	public timerjob(){
-		dbcon=new IOCdbconnect();
-	}
+	static DateFormat dateFormat;
 
 	public void init() throws ServletException{
 		  System.out.println("----timerjob INIT------\n");

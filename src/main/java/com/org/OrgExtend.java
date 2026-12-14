@@ -1,7 +1,12 @@
 package com.org;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -13,21 +18,51 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import com.common.LookupCacheService;
+
 @Service
 public class OrgExtend {
 
 	@Autowired
 	private JdbcTemplate jdbcTemplate;
 
+	@Autowired(required = false)
+	private LookupCacheService lookupCacheService;
+
 	public void fn_loop_org_all(int root_org_id, JSONArray result_arr, JSONArray result_leaves) {
 		try {
-			String sql = "select * from dbo.tbl_org where ParentID=? and (IsDeleted is null or IsDeleted='0') order by OrderID asc";
-			List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, root_org_id);
-
+			List<Map<String, Object>> rows;
+			if (lookupCacheService != null) {
+				rows = lookupCacheService.getActiveOrgs();
+			} else {
+				String sql = "SELECT ID, ParentID, OrderID, Code, Name, Url, Logo, Hotline, Email "
+						+ "FROM dbo.tbl_org "
+						+ "WHERE (IsDeleted IS NULL OR IsDeleted = '0') "
+						+ "ORDER BY OrderID ASC";
+				rows = jdbcTemplate.queryForList(sql);
+			}
+			Map<Integer, List<Map<String, Object>>> childrenByParent = new HashMap<>();
 			for (Map<String, Object> row : rows) {
-				JSONObject c = new JSONObject();
-				int org_id = (int) row.get("ID");
+				Object rawParent = row.get("ParentID");
+				int parentId = rawParent instanceof Number ? ((Number) rawParent).intValue() : 0;
+				childrenByParent.computeIfAbsent(parentId, k -> new ArrayList<>()).add(row);
+			}
+			buildOrgTree(root_org_id, result_arr, result_leaves, childrenByParent, new HashSet<>());
+		} catch (JSONException e) {
+			e.printStackTrace();
+		}
+	}
 
+	private void buildOrgTree(int parentId, JSONArray result_arr, JSONArray result_leaves,
+			Map<Integer, List<Map<String, Object>>> childrenByParent, Set<Integer> visiting) throws JSONException {
+		List<Map<String, Object>> rows = childrenByParent.getOrDefault(parentId, Collections.emptyList());
+		for (Map<String, Object> row : rows) {
+			int org_id = ((Number) row.get("ID")).intValue();
+			if (!visiting.add(org_id)) {
+				continue;
+			}
+			try {
+				JSONObject c = new JSONObject();
 				c.put("id", org_id);
 				c.put("order_id", row.get("OrderID"));
 				c.put("code", row.get("Code"));
@@ -38,19 +73,21 @@ public class OrgExtend {
 				c.put("email", row.get("Email"));
 
 				JSONArray sarr = new JSONArray();
-				fn_loop_org_all(org_id, sarr, result_leaves);
+				buildOrgTree(org_id, sarr, result_leaves, childrenByParent, visiting);
 				c.put("children", sarr);
 
 				if (sarr.length() == 0) {
 					c.put("is_leaf", true);
-					result_leaves.put(c);
+					if (result_leaves != null) {
+						result_leaves.put(c);
+					}
 				} else {
 					c.put("is_leaf", false);
 				}
 				result_arr.put(c);
+			} finally {
+				visiting.remove(org_id);
 			}
-		} catch (JSONException e) {
-			e.printStackTrace();
 		}
 	}
 
@@ -68,7 +105,7 @@ public class OrgExtend {
 
 	public JSONObject memberOrg(Object member_id) {
 		JSONObject joOrg = new JSONObject();
-		String sql = "SELECT o.* FROM [dbo].[TBL_ORG_MEMBER] m INNER JOIN TBL_ORG o ON o.ID = m.ORG_ID WHERE m.MEMBER_ID = ? AND (m.IsDeleted is null or m.IsDeleted =0)";
+		String sql = "SELECT o.ID, o.Name, o.Type FROM [dbo].[TBL_ORG_MEMBER] m INNER JOIN TBL_ORG o ON o.ID = m.ORG_ID WHERE m.MEMBER_ID = ? AND (m.IsDeleted is null or m.IsDeleted =0)";
 		try {
 			List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, member_id.toString());
 			if (!rows.isEmpty()) {

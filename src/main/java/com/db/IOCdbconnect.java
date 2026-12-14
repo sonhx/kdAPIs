@@ -4,6 +4,11 @@ package com.db;
 import java.sql.Connection;
 import java.sql.DriverManager;
 
+/**
+ * @deprecated Legacy unpooled static-connection helper. Inject Spring-managed
+ *             {@code JdbcTemplate} (IQA) or {@code evidenceJdbcTemplate} (kiemdinh) instead.
+ */
+@Deprecated
 public class IOCdbconnect 
     {
 	private static volatile Connection conn = null;
@@ -50,10 +55,13 @@ public class IOCdbconnect
             String pass = System.getProperty("KD_DB_PASS", System.getenv("KD_DB_PASS"));
 
             if (url == null || url.isEmpty()) {
-                // legacy default
                 url = "jdbc:sqlserver://localhost:1433;DatabaseName=kiemdinh;encrypt=false;";
-                user = (user == null) ? "sa1" : user;
-                pass = (pass == null) ? "Cdit@mothai34nam" : pass;
+            }
+            if (user == null || user.isEmpty()) {
+                user = System.getenv("DB_EVIDENCE_USERNAME");
+            }
+            if (pass == null || pass.isEmpty()) {
+                pass = System.getenv("DB_EVIDENCE_PASSWORD");
             }
 
             if (user != null && pass != null) {

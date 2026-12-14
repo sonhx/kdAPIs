@@ -316,7 +316,7 @@ public class KpiQ704CalculationService {
                     );
                     for (String deptId : assignedDeptIds) {
                         if (deptId != null && !deptId.trim().isEmpty() && !"null".equalsIgnoreCase(deptId.trim())) {
-                            String deptCheckSql = "SELECT TOP 1 data_id, is_auto_locked FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND CAST(department_id AS VARCHAR(100)) = ? ORDER BY data_id DESC OPTION (MAXDOP 1)";
+                            String deptCheckSql = "SELECT TOP 1 data_id, is_auto_locked FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id = ? ORDER BY data_id DESC OPTION (MAXDOP 1)";
                             List<Map<String, Object>> deptRows = jdbcTemplate.queryForList(deptCheckSql, kpiId, periodId, deptId);
                             if (!deptRows.isEmpty()) {
                                 Map<String, Object> dRow = deptRows.get(0);
@@ -483,7 +483,7 @@ public class KpiQ704CalculationService {
                     );
                     for (String deptId : assignedDeptIds) {
                         if (deptId != null && !deptId.trim().isEmpty() && !"null".equalsIgnoreCase(deptId.trim())) {
-                            String deptCheckSql = "SELECT TOP 1 data_id, is_auto_locked FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND CAST(department_id AS VARCHAR(100)) = ? ORDER BY data_id DESC OPTION (MAXDOP 1)";
+                            String deptCheckSql = "SELECT TOP 1 data_id, is_auto_locked FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id = ? ORDER BY data_id DESC OPTION (MAXDOP 1)";
                             List<Map<String, Object>> deptRows = jdbcTemplate.queryForList(deptCheckSql, kpiId, fPid, deptId);
                             if (!deptRows.isEmpty()) {
                                 Map<String, Object> dRow = deptRows.get(0);

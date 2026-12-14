@@ -28,6 +28,8 @@ import com.config.Config;
 @RequestMapping("/kpi")
 public class kpiServices {
 
+	private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(kpiServices.class);
+
 	@Autowired
 	private kpiExtend kpiExtend;
 
@@ -73,7 +75,7 @@ public class kpiServices {
 					"SELECT kpi_id FROM kpi_definitions WHERE kpi_code = ? AND (is_deleted = 0 OR is_deleted IS NULL)",
 					Integer.class, kpiCode.trim());
 		} catch (Exception e) {
-			System.err.println("Could not resolve kpi_id for code: " + kpiCode);
+			logger.warn("Could not resolve kpi_id for code: " + kpiCode);
 		}
 		return null;
 	}
@@ -99,7 +101,7 @@ public class kpiServices {
 							"SELECT TOP 1 id FROM orgs WHERE tenVietTat LIKE ? AND (IsDeleted = 0 OR IsDeleted IS NULL) ORDER BY level ASC",
 							String.class, "%" + name.trim() + "%");
 				} catch (Exception ex2) {
-					System.err.println("Could not resolve department ID for name: " + name);
+					logger.warn("Could not resolve department ID for name: " + name);
 					return null;
 				}
 			}
@@ -129,7 +131,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/definitions")
 	public String getKpiDefinitions() {
-		System.out.println("-------getKpiDefinitions");
+		logger.debug("-------getKpiDefinitions");
 		JSONObject jout = new JSONObject();
 		try {
 			JSONArray definitions = kpiExtend.getKpiDefinitions();
@@ -137,11 +139,11 @@ public class kpiServices {
 			jout.put("description", "Thành công");
 			jout.put("definitions", definitions);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Server error: " + e.getMessage());
 		}
-		System.out.println("RES(getKpiDefinitions):" + jout.toString());
+		logger.debug("RES(getKpiDefinitions):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -164,7 +166,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/definitions/{kpiId}")
 	public String getKpiDefinitionById(@PathVariable Integer kpiId) {
-		System.out.println("-------getKpiDefinitionById:" + kpiId);
+		logger.debug("-------getKpiDefinitionById:" + kpiId);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject definition = kpiExtend.getKpiDefinitionById(kpiId);
@@ -185,11 +187,11 @@ public class kpiServices {
 				jout.put("cycle", definition.get("cycle"));
 			}
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Server error: " + e.getMessage());
 		}
-		System.out.println("RES(getKpiDefinitionById):" + jout.toString());
+		logger.debug("RES(getKpiDefinitionById):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -209,7 +211,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/definitions/by-category")
 	public String getKpiDefinitionsByCategory(@RequestParam String category) {
-		System.out.println("-------getKpiDefinitionsByCategory:" + category);
+		logger.debug("-------getKpiDefinitionsByCategory:" + category);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONArray definitions = kpiExtend.getKpiDefinitionsByCategory(category);
@@ -218,11 +220,11 @@ public class kpiServices {
 			jout.put("category", category);
 			jout.put("definitions", definitions);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Server error: " + e.getMessage());
 		}
-		System.out.println("RES(getKpiDefinitionsByCategory):" + jout.toString());
+		logger.debug("RES(getKpiDefinitionsByCategory):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -241,7 +243,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/vertex-data/by-category")
 	public String getVertexDataByCategory(@RequestParam String category) {
-		System.out.println("-------getVertexDataByCategory:" + category);
+		logger.debug("-------getVertexDataByCategory:" + category);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONArray kpis = kpiExtend.getVertexDataByCategory(category);
@@ -250,11 +252,11 @@ public class kpiServices {
 			jout.put("category", category);
 			jout.put("kpis", kpis);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Server error: " + e.getMessage());
 		}
-		System.out.println("RES(getVertexDataByCategory):" + jout.toString());
+		logger.debug("RES(getVertexDataByCategory):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -294,7 +296,7 @@ public class kpiServices {
 	 */
 	@PostMapping(value = "/definition/add", produces = "application/json;charset=UTF-8")
 	public String addKpiDefinition(@RequestBody String sReq) {
-		System.out.println("-------addKpiDefinition:" + sReq);
+		logger.debug("-------addKpiDefinition:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -327,13 +329,13 @@ public class kpiServices {
 			}
 
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số?" + e + "\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"" + "Server error: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(addKpiDefinition):" + jout.toString());
+		logger.debug("RES(addKpiDefinition):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -341,7 +343,7 @@ public class kpiServices {
 	public String uploadKpiDefinitions(
 			@RequestParam("file") MultipartFile file,
 			@RequestParam(value = "session_id", required = false) String sessionId) {
-		System.out.println("-------uploadKpiDefinitions");
+		logger.debug("-------uploadKpiDefinitions");
 		JSONObject jout = new JSONObject();
 		try {
 			if (file.isEmpty()) {
@@ -438,14 +440,14 @@ public class kpiServices {
 			jout.put("error_count", errorCount);
 			jout.put("errors", errors);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			try {
 				jout.put("code", 500);
 				jout.put("description", "Lỗi tải tệp: " + e.getMessage());
 			} catch (Exception ignored) {
 			}
 		}
-		System.out.println("RES(uploadKpiDefinitions):" + jout.toString());
+		logger.debug("RES(uploadKpiDefinitions):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -476,7 +478,7 @@ public class kpiServices {
 	 */
 	@DeleteMapping("/definition/{kpiId}")
 	public String deleteKpiDefinition(@PathVariable Integer kpiId) {
-		System.out.println("-------deleteKpiDefinition:" + kpiId);
+		logger.debug("-------deleteKpiDefinition:" + kpiId);
 		JSONObject jout = new JSONObject();
 		try {
 			// Call service to delete KPI definition
@@ -491,16 +493,16 @@ public class kpiServices {
 			}
 
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"" + "Server error: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(deleteKpiDefinition):" + jout.toString());
+		logger.debug("RES(deleteKpiDefinition):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping(value = "/definition/edit", produces = "application/json;charset=UTF-8")
 	public String editKpiDefinition(@RequestBody String sReq) {
-		System.out.println("-------editKpiDefinition:" + sReq);
+		logger.debug("-------editKpiDefinition:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -538,13 +540,13 @@ public class kpiServices {
 			}
 
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e + "\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"" + "Server error: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(editKpiDefinition):" + jout.toString());
+		logger.debug("RES(editKpiDefinition):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -560,7 +562,7 @@ public class kpiServices {
 		int targetKpiId = kpiId != null ? kpiId : (kpi_id != null ? kpi_id : 0);
 		String targetCode = (code != null && !code.trim().isEmpty()) ? code.trim()
 				: ((kpi_code != null && !kpi_code.trim().isEmpty()) ? kpi_code.trim() : null);
-		System.out.println("-------getKpiDefinitionHistory for kpiId: " + targetKpiId + ", code: " + targetCode);
+		logger.debug("-------getKpiDefinitionHistory for kpiId: " + targetKpiId + ", code: " + targetCode);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONArray history = kpiExtend.getKpiDefinitionHistory(targetKpiId, targetCode);
@@ -568,7 +570,7 @@ public class kpiServices {
 			jout.put("description", "Thành công");
 			jout.put("history", history);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi lấy lịch sử chỉnh sửa KPI: " + e.getMessage());
 		}
@@ -595,7 +597,7 @@ public class kpiServices {
 	 */
 	@PostMapping("/assign")
 	public String assignKpi(@RequestBody String sReq) {
-		System.out.println("-------assignKpi:" + sReq);
+		logger.debug("-------assignKpi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -619,12 +621,12 @@ public class kpiServices {
 			Map<String, java.util.Set<String>> approverToKpis = new java.util.LinkedHashMap<>();
 			Map<String, java.util.Set<String>> deptToKpis = new java.util.LinkedHashMap<>();
 
-			System.out.println("Received " + jsAssignments.length() + " assignments to save.");
-			System.out.println(jsAssignments.toString());
+			logger.debug("Received " + jsAssignments.length() + " assignments to save.");
+			logger.debug(jsAssignments.toString());
 			for (int i = 0; i < jsAssignments.length(); i++) {
 				JSONObject assignment = jsAssignments.getJSONObject(i);
 
-				System.out.println(assignment.toString());
+				logger.debug(assignment.toString());
 
 				Integer kpiId = null;
 				String kpiCode = null;
@@ -660,7 +662,7 @@ public class kpiServices {
 						: rawAssignedTo;
 
 				if (kpiId != null) {
-					System.out.println("Saving/Deleting assignment: kpiId=" + kpiId + ", departmentId=" + departmentId
+					logger.debug("Saving/Deleting assignment: kpiId=" + kpiId + ", departmentId=" + departmentId
 							+ ", role=" + role + ", assignedBy=" + assignedBy + ", assignedTo=" + assignedTo);
 					JSONObject saveRes = kpiExtend.saveAssignment(kpiId, departmentId, role, assignedBy, assignedTo,
 							false);
@@ -688,7 +690,7 @@ public class kpiServices {
 						}
 					}
 				} else {
-					System.err.println("Skipping assignment due to unresolved KPI ID: kpiId=" + kpiId);
+					logger.warn("Skipping assignment due to unresolved KPI ID: kpiId=" + kpiId);
 				}
 			}
 
@@ -774,7 +776,7 @@ public class kpiServices {
 								"SYSTEM",
 								null);
 					} catch (Exception notifEx) {
-						System.err.println(
+						logger.warn(
 								"Error dispatching aggregated department notification: " + notifEx.getMessage());
 					}
 				}
@@ -783,13 +785,13 @@ public class kpiServices {
 			jout.put("code", 200);
 			jout.put("description", "Thành công");
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số?" + e + "\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\":" + 500 + ", \"description\":\"" + "Server error: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(assignKpi):" + jout.toString());
+		logger.debug("RES(assignKpi):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -819,7 +821,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/assignments/{departmentId}")
 	public String getAssignmentsByDepartment(@PathVariable Integer departmentId) {
-		System.out.println("-------getAssignmentsByDepartment:" + departmentId);
+		logger.debug("-------getAssignmentsByDepartment:" + departmentId);
 		JSONObject jout = new JSONObject();
 		try {
 			if (departmentId == null || departmentId <= 0) {
@@ -834,11 +836,11 @@ public class kpiServices {
 			jout.put("department_id", departmentId);
 			jout.put("assignments", assignments);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Server error: " + e.getMessage());
 		}
-		System.out.println("RES(getAssignmentsByDepartment):" + jout.toString());
+		logger.debug("RES(getAssignmentsByDepartment):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -871,7 +873,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/assignments/{departmentId}/details")
 	public String getAssignmentsWithDetailsByDepartment(@PathVariable Integer departmentId) {
-		System.out.println("-------getAssignmentsWithDetailsByDepartment:" + departmentId);
+		logger.debug("-------getAssignmentsWithDetailsByDepartment:" + departmentId);
 		JSONObject jout = new JSONObject();
 		try {
 			if (departmentId == null || departmentId <= 0) {
@@ -886,11 +888,11 @@ public class kpiServices {
 			jout.put("department_id", departmentId);
 			jout.put("assignments", assignments);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Server error: " + e.getMessage());
 		}
-		System.out.println("RES(getAssignmentsWithDetailsByDepartment):" + jout.toString());
+		logger.debug("RES(getAssignmentsWithDetailsByDepartment):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -939,7 +941,7 @@ public class kpiServices {
 	 */
 	@GetMapping({ "/definitions/with-assignments", "/with-assignments" })
 	public String getKpiDefinitionsWithAssignments() {
-		System.out.println("-------getKpiDefinitionsWithAssignments");
+		logger.debug("-------getKpiDefinitionsWithAssignments");
 		JSONObject jout = new JSONObject();
 		try {
 			JSONArray kpis = kpiExtend.getKpisWithAssignments();
@@ -947,7 +949,7 @@ public class kpiServices {
 			jout.put("description", "Thành công");
 			jout.put("kpis", kpis);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Server error: " + e.getMessage());
 		}
@@ -958,7 +960,7 @@ public class kpiServices {
 
 	@PostMapping("/update-weights")
 	public String updateKpiWeights(@RequestBody String sReq) {
-		System.out.println("-------updateKpiWeights:" + sReq);
+		logger.debug("-------updateKpiWeights:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -968,27 +970,27 @@ public class kpiServices {
 			jout.put("code", result.getInt("code"));
 			jout.put("description", result.getString("description"));
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 400, \"description\": \"JSON error: Invalid payload format.\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 500, \"description\": \"Server error: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(updateKpiWeights):" + jout.toString());
+		logger.debug("RES(updateKpiWeights):" + jout.toString());
 		return jout.toString();
 	}
 
 	@GetMapping("/deadlines/config")
 	public String getDeadlinesConfig() {
-		System.out.println("-------getDeadlinesConfig");
+		logger.debug("-------getDeadlinesConfig");
 		JSONObject result = kpiExtend.getDeadlinesConfig();
-		System.out.println("RES(getDeadlinesConfig):" + result.toString());
+		logger.debug("RES(getDeadlinesConfig):" + result.toString());
 		return result.toString();
 	}
 
 	@PostMapping("/deadlines/save-defaults")
 	public String saveCycleDefaults(@RequestBody String sReq) {
-		System.out.println("-------saveCycleDefaults:" + sReq);
+		logger.debug("-------saveCycleDefaults:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -997,19 +999,19 @@ public class kpiServices {
 			jout.put("code", result.getInt("code"));
 			jout.put("description", result.getString("description"));
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 400, \"description\": \"JSON error: Invalid payload format.\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 500, \"description\": \"Server error: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(saveCycleDefaults):" + jout.toString());
+		logger.debug("RES(saveCycleDefaults):" + jout.toString());
 		return jout.toString();
 	}
 
 	@PostMapping("/deadlines/save-kpi-override")
 	public String saveKpiDeadlineOverride(@RequestBody String sReq) {
-		System.out.println("-------saveKpiDeadlineOverride:" + sReq);
+		logger.debug("-------saveKpiDeadlineOverride:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -1028,27 +1030,27 @@ public class kpiServices {
 			jout.put("code", result.getInt("code"));
 			jout.put("description", result.getString("description"));
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 400, \"description\": \"JSON error: Invalid payload format.\"}";
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			return "{\"code\": 500, \"description\": \"Server error: " + e.getMessage() + "\"}";
 		}
-		System.out.println("RES(saveKpiDeadlineOverride):" + jout.toString());
+		logger.debug("RES(saveKpiDeadlineOverride):" + jout.toString());
 		return jout.toString();
 	}
 
 	@GetMapping("/{id}/periods")
 	public String getKpiPeriods(@PathVariable("id") int kpiId,
 			@RequestParam(value = "department_id", required = false) String deptId) {
-		System.out.println("-------getKpiPeriods: kpiId=" + kpiId + ", deptId=" + deptId);
+		logger.debug("-------getKpiPeriods: kpiId=" + kpiId + ", deptId=" + deptId);
 		JSONObject result = kpiExtend.getKpiPeriods(kpiId, deptId);
 		return result.toString();
 	}
 
 	@GetMapping("/entry-policy")
 	public String getEntryPolicy() {
-		System.out.println("-------getEntryPolicy");
+		logger.debug("-------getEntryPolicy");
 		JSONObject policy = kpiExtend.getEntryPolicy();
 		JSONObject jout = new JSONObject();
 		jout.put("code", 200);
@@ -1058,7 +1060,7 @@ public class kpiServices {
 
 	@PostMapping("/entry-policy/save")
 	public String saveEntryPolicy(@RequestBody String sReq) {
-		System.out.println("-------saveEntryPolicy: " + sReq);
+		logger.debug("-------saveEntryPolicy: " + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -1085,7 +1087,7 @@ public class kpiServices {
 					}
 				}
 			} catch (Exception ex) {
-				ex.printStackTrace();
+				logger.error("Unexpected error", ex);
 			}
 
 			if (!isAdmin) {
@@ -1098,7 +1100,7 @@ public class kpiServices {
 			JSONObject result = kpiExtend.saveEntryPolicy(policyData, sst.UserID);
 			return result.toString();
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi lưu cấu hình chính sách: " + e.getMessage());
 			return jout.toString();
@@ -1110,7 +1112,7 @@ public class kpiServices {
 			@RequestParam("file") MultipartFile file,
 			@RequestParam("session_id") String sessionId,
 			@RequestParam("kpi_code") String kpiCode) {
-		System.out.println("-------uploadEvidence:" + kpiCode);
+		logger.debug("-------uploadEvidence:" + kpiCode);
 		JSONObject jout = new JSONObject();
 		try {
 			struct_session sst = sessionService.getSessionInfo(sessionId);
@@ -1163,11 +1165,11 @@ public class kpiServices {
 			jout.put("file_name", originalName);
 			jout.put("file_size", formattedSize);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi tải tệp: " + e.getMessage());
 		}
-		System.out.println("RES(uploadEvidence):" + jout.toString());
+		logger.debug("RES(uploadEvidence):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -1205,7 +1207,7 @@ public class kpiServices {
 
 	@PostMapping("/value/save")
 	public String saveKpiValue(@RequestBody String sReq) {
-		System.out.println("-------saveKpiValue:" + sReq);
+		logger.debug("-------saveKpiValue:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -1232,7 +1234,7 @@ public class kpiServices {
 				try {
 					referenceDate = new java.text.SimpleDateFormat("yyyy-MM-dd").parse(testDateStr.trim());
 				} catch (Exception ex) {
-					System.err.println("Invalid test_date format: " + testDateStr);
+					logger.warn("Invalid test_date format: " + testDateStr);
 				}
 			}
 
@@ -1257,7 +1259,7 @@ public class kpiServices {
 					}
 				}
 			} catch (Exception ex) {
-				ex.printStackTrace();
+				logger.error("Unexpected error", ex);
 			}
 
 			Integer explicitPeriodId = jin.has("period_id") && !jin.isNull("period_id") ? jin.getInt("period_id")
@@ -1267,7 +1269,7 @@ public class kpiServices {
 					: (jin.has("period") && !jin.isNull("period") ? jin.getString("period") : null);
 			boolean isBackfill = jin.has("is_backfill") && !jin.isNull("is_backfill") && jin.getBoolean("is_backfill");
 
-			System.out.println(
+			logger.debug(
 					"-------chkpnt #1:" + kpiId + ", dept:" + deptId + ", value:" + actualValue + ", notes:" + notes
 							+ ", evidenceLink:" + evidenceLink + ", fileName:" + fileName + ", fileSize:" + fileSize
 							+ ", userId:" + sst.UserID + ", isAdmin:" + isAdmin + ", referenceDate:" + referenceDate
@@ -1276,7 +1278,7 @@ public class kpiServices {
 
 			JSONObject result = kpiExtend.saveKpiValue(kpiId, deptId, actualValue, notes, evidenceLink, fileName,
 					fileSize, sst.UserID, isAdmin, referenceDate, explicitPeriodId, explicitPeriodCode, isBackfill);
-			System.out.println("-------chkpnt #2: result=" + result.toString());
+			logger.debug("-------chkpnt #2: result=" + result.toString());
 
 			jout.put("code", result.getInt("code"));
 			jout.put("description", result.getString("description"));
@@ -1287,15 +1289,15 @@ public class kpiServices {
 			if (result.has("version_number"))
 				jout.put("version_number", result.get("version_number"));
 		} catch (JSONException e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 400);
 			jout.put("description", "Lỗi định dạng dữ liệu (JSON error): " + e.getMessage());
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi máy chủ: " + e.getMessage());
 		}
-		System.out.println("RES(saveKpiValue):" + jout.toString());
+		logger.debug("RES(saveKpiValue):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -1310,7 +1312,7 @@ public class kpiServices {
 	public String getKpiValueHistory(
 			@RequestParam("kpi_code") String kpiCode,
 			@RequestParam(value = "department_id", required = false) String departmentId) {
-		System.out.println("-------getKpiValueHistory:" + kpiCode + ", dept:" + departmentId);
+		logger.debug("-------getKpiValueHistory:" + kpiCode + ", dept:" + departmentId);
 		JSONObject jout = new JSONObject();
 		try {
 			Integer kpiId = resolveKpiId(kpiCode);
@@ -1325,11 +1327,11 @@ public class kpiServices {
 			jout.put("description", "Thành công");
 			jout.put("history", history);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi máy chủ: " + e.getMessage());
 		}
-		System.out.println("RES(getKpiValueHistory):" + jout.toString());
+		logger.debug("RES(getKpiValueHistory):" + jout.toString());
 		return jout.toString();
 	}
 
@@ -1345,7 +1347,7 @@ public class kpiServices {
 			@RequestParam(value = "status", required = false) String status,
 			@RequestParam(value = "search", required = false) String search,
 			@RequestParam(value = "latest_only", required = false) Boolean latestOnly) {
-		System.out.println("-------getKpiReportEntries: cycleId=" + cycleId + ", periodId=" + periodId + ", deptId="
+		logger.debug("-------getKpiReportEntries: cycleId=" + cycleId + ", periodId=" + periodId + ", deptId="
 				+ departmentId + ", status=" + status + ", search=" + search + ", latestOnly=" + latestOnly);
 		JSONObject result = kpiExtend.getKpiReportEntries(cycleId, periodId, departmentId, status, search, latestOnly);
 		return result.toString();
@@ -1358,7 +1360,7 @@ public class kpiServices {
 					"SET QUOTED_IDENTIFIER ON; UPDATE kpi_assignments SET last_synced_at = GETDATE(), sync_status = 'SUCCESS' WHERE kpi_id = (SELECT TOP 1 kpi_id FROM kpi_definitions WHERE kpi_code = '"
 							+ safeCode + "' AND (is_deleted = 0 OR is_deleted IS NULL));");
 		} catch (Exception e) {
-			System.err.println("Error updating kpi_assignments last_synced_at for " + kpiCode + ": " + e.getMessage());
+			logger.warn("Error updating kpi_assignments last_synced_at for " + kpiCode + ": " + e.getMessage());
 		}
 		try {
 			kpiExtend.invalidateKpisWithAssignmentsCache();
@@ -1371,7 +1373,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/n306", "/calculate-n306" })
 	public String calculateN306() {
-		System.out.println("-------calculateN306 requested");
+		logger.debug("-------calculateN306 requested");
 		JSONObject result = kpiN306CalculationService.calculateAndSaveN306(null);
 		onKpiSyncCompleted("N3.06");
 		return result.toString();
@@ -1382,7 +1384,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/n308", "/calculate-n308" })
 	public String calculateN308() {
-		System.out.println("-------calculateN308 requested");
+		logger.debug("-------calculateN308 requested");
 		JSONObject result = kpiN308CalculationService.calculateAndSaveN308(null);
 		onKpiSyncCompleted("N3.08");
 		return result.toString();
@@ -1393,7 +1395,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/g205", "/calculate-g205", "/calculate/g2.05" })
 	public String calculateG205() {
-		System.out.println("-------calculateG205 requested");
+		logger.debug("-------calculateG205 requested");
 		JSONObject result = kpiG205CalculationService.calculateAndSaveG205(null);
 		onKpiSyncCompleted("G2.05");
 		return result.toString();
@@ -1404,7 +1406,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/n303", "/calculate-n303", "/calculate/n3.03" })
 	public String calculateN303() {
-		System.out.println("-------calculateN303 requested");
+		logger.debug("-------calculateN303 requested");
 		JSONObject result = kpiN303CalculationService.calculateAndSaveN303(null);
 		onKpiSyncCompleted("N3.03");
 		return result.toString();
@@ -1415,7 +1417,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/g201", "/calculate-g201", "/calculate/g2.01" })
 	public String calculateG201() {
-		System.out.println("-------calculateG201 requested");
+		logger.debug("-------calculateG201 requested");
 		JSONObject result = kpiG201CalculationService.calculateAndSaveG201(null);
 		onKpiSyncCompleted("G2.01");
 		return result.toString();
@@ -1426,7 +1428,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/k605", "/calculate-k605", "/calculate/k6.05" })
 	public String calculateK605() {
-		System.out.println("-------calculateK605 requested");
+		logger.debug("-------calculateK605 requested");
 		JSONObject result = kpiK605CalculationService.calculateAndSaveK605(null);
 		onKpiSyncCompleted("K6.05");
 		return result.toString();
@@ -1437,7 +1439,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/d807", "/calculate-d807", "/calculate/d8.07" })
 	public String calculateD807() {
-		System.out.println("-------calculateD807 requested");
+		logger.debug("-------calculateD807 requested");
 		JSONObject result = kpiD807CalculationService.calculateAndSaveD807(null);
 		onKpiSyncCompleted("D8.07");
 		return result.toString();
@@ -1448,7 +1450,7 @@ public class kpiServices {
 	 */
 	@RequestMapping(value = { "/calculate/d804", "/calculate-d804", "/calculate/d8.04" })
 	public String calculateD804() {
-		System.out.println("-------calculateD804 requested");
+		logger.debug("-------calculateD804 requested");
 		JSONObject result = kpiD804CalculationService.calculateAndSaveD804(null);
 		onKpiSyncCompleted("D8.04");
 		return result.toString();
@@ -1489,7 +1491,7 @@ public class kpiServices {
 
 	@PostMapping("/approve")
 	public String approveKpiData(@RequestBody String sReq) {
-		System.out.println("-------approveKpiData:" + sReq);
+		logger.debug("-------approveKpiData:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -1506,7 +1508,7 @@ public class kpiServices {
 			jout.put("code", result.getInt("code"));
 			jout.put("description", result.getString("description"));
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi phê duyệt: " + e.getMessage());
 		}
@@ -1515,7 +1517,7 @@ public class kpiServices {
 
 	@PostMapping("/unapprove")
 	public String unapproveKpiData(@RequestBody String sReq) {
-		System.out.println("-------unapproveKpiData:" + sReq);
+		logger.debug("-------unapproveKpiData:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -1532,7 +1534,7 @@ public class kpiServices {
 			jout.put("code", result.getInt("code"));
 			jout.put("description", result.getString("description"));
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi hủy phê duyệt: " + e.getMessage());
 		}
@@ -1545,7 +1547,7 @@ public class kpiServices {
 	 */
 	@PostMapping(value = { "/employee-assignments/assign", "/employee-assignments" })
 	public String assignEmployeeKpi(@RequestBody String sReq) {
-		System.out.println("-------assignEmployeeKpi:" + sReq);
+		logger.debug("-------assignEmployeeKpi:" + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -1590,7 +1592,7 @@ public class kpiServices {
 					isOverridden);
 			return res.toString();
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi phân công cá nhân: " + e.getMessage());
 			return jout.toString();
@@ -1612,7 +1614,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/employee-assignments/by-department/{departmentId}")
 	public String getEmployeeAssignmentsByDepartment(@PathVariable Object departmentId) {
-		System.out.println("-------getEmployeeAssignmentsByDepartment:" + departmentId);
+		logger.debug("-------getEmployeeAssignmentsByDepartment:" + departmentId);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONArray assignments = kpiExtend.getEmployeeAssignmentsByDepartment(departmentId);
@@ -1621,7 +1623,7 @@ public class kpiServices {
 			jout.put("department_id", departmentId);
 			jout.put("assignments", assignments);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi lấy danh sách phân công cá nhân theo đơn vị: " + e.getMessage());
 		}
@@ -1634,7 +1636,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/employee-assignments/by-employee/{employeeId}")
 	public String getEmployeeAssignmentsByEmployee(@PathVariable Integer employeeId) {
-		System.out.println("-------getEmployeeAssignmentsByEmployee:" + employeeId);
+		logger.debug("-------getEmployeeAssignmentsByEmployee:" + employeeId);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONArray assignments = kpiExtend.getEmployeeAssignmentsByEmployee(employeeId);
@@ -1643,7 +1645,7 @@ public class kpiServices {
 			jout.put("employee_id", employeeId);
 			jout.put("assignments", assignments);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi lấy danh sách KPI phân công cho cá nhân: " + e.getMessage());
 		}
@@ -1656,7 +1658,7 @@ public class kpiServices {
 	 */
 	@GetMapping("/employee-assignments/{employeeAssignmentId}")
 	public String getEmployeeAssignmentById(@PathVariable Integer employeeAssignmentId) {
-		System.out.println("-------getEmployeeAssignmentById:" + employeeAssignmentId);
+		logger.debug("-------getEmployeeAssignmentById:" + employeeAssignmentId);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject assignment = kpiExtend.getEmployeeAssignmentById(employeeAssignmentId);
@@ -1669,7 +1671,7 @@ public class kpiServices {
 				jout.put("assignment", assignment);
 			}
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi lấy thông tin phân công cá nhân: " + e.getMessage());
 		}
@@ -1682,7 +1684,7 @@ public class kpiServices {
 	 */
 	@PutMapping("/employee-assignments/{employeeAssignmentId}")
 	public String updateEmployeeAssignment(@PathVariable Integer employeeAssignmentId, @RequestBody String sReq) {
-		System.out.println("-------updateEmployeeAssignment:" + employeeAssignmentId + " -> " + sReq);
+		logger.debug("-------updateEmployeeAssignment:" + employeeAssignmentId + " -> " + sReq);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject jin = new JSONObject(sReq);
@@ -1694,7 +1696,7 @@ public class kpiServices {
 					isOverridden);
 			return result.toString();
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi cập nhật phân công cá nhân: " + e.getMessage());
 			return jout.toString();
@@ -1707,13 +1709,13 @@ public class kpiServices {
 	 */
 	@DeleteMapping("/employee-assignments/{employeeAssignmentId}")
 	public String deleteEmployeeAssignment(@PathVariable Integer employeeAssignmentId) {
-		System.out.println("-------deleteEmployeeAssignment:" + employeeAssignmentId);
+		logger.debug("-------deleteEmployeeAssignment:" + employeeAssignmentId);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject result = kpiExtend.deleteEmployeeAssignment(employeeAssignmentId);
 			return result.toString();
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi xóa phân công cá nhân: " + e.getMessage());
 			return jout.toString();
@@ -1726,13 +1728,13 @@ public class kpiServices {
 	 */
 	@DeleteMapping("/employee-assignments/by-assignment/{assignmentId}")
 	public String deleteEmployeeAssignmentByAssignmentId(@PathVariable Integer assignmentId) {
-		System.out.println("-------deleteEmployeeAssignmentByAssignmentId:" + assignmentId);
+		logger.debug("-------deleteEmployeeAssignmentByAssignmentId:" + assignmentId);
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject result = kpiExtend.deleteEmployeeAssignmentByAssignmentId(assignmentId);
 			return result.toString();
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi xóa phân công cá nhân theo assignment_id: " + e.getMessage());
 			return jout.toString();
@@ -1746,7 +1748,7 @@ public class kpiServices {
 	@RequestMapping(value = "/recalculate-vertices", method = { RequestMethod.GET,
 			RequestMethod.POST }, produces = "application/json;charset=UTF-8")
 	public String recalculateVertices() {
-		System.out.println("-------recalculateVertices");
+		logger.debug("-------recalculateVertices");
 		JSONObject jout = new JSONObject();
 		try {
 			JSONObject res = kpiExtend.recalculateAllVertexValues();
@@ -1755,7 +1757,7 @@ public class kpiServices {
 			jout.put("description", "Tính toán lại và cập nhật giá trị các đỉnh chiều (Vertices) thành công!");
 			jout.put("data", res);
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("status", "ERROR");
 			jout.put("description", "Lỗi tính toán lại đỉnh chiều: " + e.getMessage());
@@ -1789,7 +1791,7 @@ public class kpiServices {
 			JSONObject res = kpiExtend.unlockPeriodAutoSync(kpiId, periodId, deptId, String.valueOf(sst.UserID));
 			return res.toString();
 		} catch (Exception e) {
-			e.printStackTrace();
+			logger.error("Unexpected error", e);
 			jout.put("code", 500);
 			jout.put("description", "Lỗi khi mở khóa tự động cập nhật: " + e.getMessage());
 			return jout.toString();

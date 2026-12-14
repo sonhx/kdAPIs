@@ -19,7 +19,12 @@ public class TimeTableExtend {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    private final DateFormat dateFormat = new SimpleDateFormat("yyyy/MM/dd HH:mm:ss");
+    private static final java.time.format.DateTimeFormatter DATE_FORMAT =
+            java.time.format.DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss");
+
+    private static String formatDate(Date date) {
+        return DATE_FORMAT.format(java.time.Instant.ofEpochMilli(date.getTime()).atZone(java.time.ZoneId.systemDefault()));
+    }
 
     public int max_day_of_month(int year, int month) {
         Calendar calendar = Calendar.getInstance();
@@ -47,7 +52,7 @@ public class TimeTableExtend {
 
     public JSONObject getUTDTotal(Date date) {
         String sql = "select NumberOfBlock, TestType from TBL_TimeTable where EndTime <= CONVERT(DATETIME, ?, 102)";
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, dateFormat.format(date));
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, formatDate(date));
         return calculateStats(rows, "grand_utd", "inclass_utd", "lab_utd");
     }
 
@@ -90,7 +95,7 @@ public class TimeTableExtend {
 
     public JSONObject getCurrentClasses(Date date) {
         String sql = "select * from TBL_TimeTable where StartTime <= CONVERT(DATETIME, ?, 102) and EndTime >= CONVERT(DATETIME, ?, 102)";
-        String dateStr = dateFormat.format(date);
+        String dateStr = formatDate(date);
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, dateStr, dateStr);
 
         JSONArray jsaInClass = new JSONArray();

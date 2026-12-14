@@ -38,6 +38,9 @@ public class GroupController {
     @Autowired
     private MCExtend mcExtend;
 
+    @Autowired
+    private com.common.LookupCacheService lookupCacheService;
+
     private static boolean isNumericStr(String str) {
         if (str == null || str.isBlank()) return false;
         try {
@@ -138,23 +141,10 @@ public class GroupController {
                                           .distinct()
                                           .collect(Collectors.toList());
 
-            Map<String, String> creatorNameMap = new java.util.HashMap<>();
-            if (!creatorIds.isEmpty()) {
-                List<String> creatorIdStrs = creatorIds.stream()
-                                                       .map(String::valueOf)
-                                                       .collect(Collectors.toList());
-                String sqlUsers = "SELECT CAST(p.ID AS VARCHAR(100)) as user_id, p.fullname as creator_name " +
-                                  "FROM personnel p " +
-                                  "WHERE p.isDeleted = 0 " +
-                                  "AND CAST(p.ID AS VARCHAR(100)) IN (" +
-                                  creatorIdStrs.stream().map(id -> "?").collect(Collectors.joining(",")) + ")";
-                List<Map<String, Object>> userRows = jdbcTemplate.queryForList(sqlUsers, creatorIdStrs.toArray());
-                for (Map<String, Object> uRow : userRows) {
-                    if (uRow.get("user_id") != null && uRow.get("creator_name") != null) {
-                        creatorNameMap.put(String.valueOf(uRow.get("user_id")), (String) uRow.get("creator_name"));
-                    }
-                }
-            }
+            java.util.Set<String> creatorIdStrs = creatorIds.stream()
+                                                            .map(String::valueOf)
+                                                            .collect(Collectors.toSet());
+            Map<String, String> creatorNameMap = lookupCacheService.getPersonnelNames(creatorIdStrs);
 
             JSONArray jaGroups = new JSONArray();
             for (Map<String, Object> row : rows) {
@@ -248,11 +238,11 @@ public class GroupController {
                                                .distinct()
                                                .collect(Collectors.toList());
 
-            // Step 3: Query user info from core DB using CAST to VARCHAR(100)
+            // Step 3: Query user info from core DB
             String sqlUsers = "SELECT CAST(u.ID AS VARCHAR(100)) as member_id, p.fullname as ten_day_du, u.Email, p.sdtCaNhan as Mobile " +
                               "FROM users u " +
                               "LEFT JOIN personnel p ON (p.emailCanBo = u.Email OR p.email = u.Email) AND p.isDeleted = 0 " +
-                              "WHERE CAST(u.ID AS VARCHAR(100)) IN (" +
+                              "WHERE u.ID IN (" +
                               memberIds.stream().map(id -> "?").collect(Collectors.joining(",")) + ")";
             List<Map<String, Object>> userRows = jdbcTemplate.queryForList(sqlUsers, memberIds.toArray());
 

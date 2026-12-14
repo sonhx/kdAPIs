@@ -28,25 +28,11 @@ public class TdgExtend {
     @Qualifier("evidenceJdbcTemplate")
     private JdbcTemplate evidenceJdbcTemplate;
 
+    @Autowired
+    private com.common.LookupCacheService lookupCacheService;
+
     private Map<String, String> getCreatorNames(Set<String> createdByIds) {
-        Map<String, String> resultMap = new HashMap<>();
-        if (createdByIds == null || createdByIds.isEmpty()) return resultMap;
-
-        List<String> idList = new ArrayList<>(createdByIds);
-        String inSql = String.join(",", Collections.nCopies(idList.size(), "?"));
-
-        try {
-            String sql = "SELECT CAST(id AS VARCHAR(100)) as id, fullname FROM personnel WHERE CAST(id AS VARCHAR(100)) IN (" + inSql + ") AND isDeleted = 0";
-            List<Map<String, Object>> list = jdbcTemplate.queryForList(sql, idList.toArray());
-            for (Map<String, Object> r : list) {
-                if (r.get("id") != null && r.get("fullname") != null) {
-                    resultMap.put(r.get("id").toString().trim(), r.get("fullname").toString());
-                }
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-        return resultMap;
+        return lookupCacheService.getPersonnelNames(createdByIds);
     }
 
     public JSONArray listTdg(int kd_id, int kd_scope, int status, String doituong_kd) {

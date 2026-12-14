@@ -75,3 +75,6 @@ logs/kdAPIs.log.2026-09-27.0.gz
 logs/kdAPIs.log.2026-09-28.0.gz
 logs/kdAPIs.log.2026-09-29.0.gz
 *.gz
+OPTIMIZATION_CHECKLIST.md
+.env
+src/main/resources/application-local.properties

@@ -35,8 +35,14 @@ public class MCExtend {
     @Qualifier("evidenceJdbcTemplate")
     private JdbcTemplate evidenceJdbcTemplate;
 
+    @org.springframework.beans.factory.annotation.Value("${app.schema.auto-init:false}")
+    private boolean schemaAutoInit;
+
     @jakarta.annotation.PostConstruct
     public void initIndexes() {
+        if (!schemaAutoInit) {
+            return;
+        }
         try {
             evidenceJdbcTemplate.execute(
                 "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MINHCHUNG_SEARCH' AND object_id = OBJECT_ID('TBL_MINHCHUNG')) " +
@@ -59,25 +65,11 @@ public class MCExtend {
         }
     }
 
+    @Autowired
+    private com.common.LookupCacheService lookupCacheService;
+
     private Map<String, String> getCreatorNames(Set<String> createdByIds) {
-        Map<String, String> resultMap = new HashMap<>();
-        if (createdByIds == null || createdByIds.isEmpty()) return resultMap;
-
-        List<String> idList = new ArrayList<>(createdByIds);
-        String inSql = String.join(",", Collections.nCopies(idList.size(), "?"));
-
-        try {
-            String sql = "SELECT CAST(id AS VARCHAR(100)) as id, fullname FROM personnel WHERE CAST(id AS VARCHAR(100)) IN (" + inSql + ") AND isDeleted = 0";
-            List<Map<String, Object>> list = jdbcTemplate.queryForList(sql, idList.toArray());
-            for (Map<String, Object> r : list) {
-                if (r.get("id") != null && r.get("fullname") != null) {
-                    resultMap.put(r.get("id").toString().trim(), r.get("fullname").toString());
-                }
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-        return resultMap;
+        return lookupCacheService.getPersonnelNames(createdByIds);
     }
 
     public int UploadFrame(JSONArray jsFrame) {
@@ -119,36 +111,80 @@ public class MCExtend {
 
     public JSONArray loop_frame(int root_org_id, JSONArray result_arr, 
             int kd_id, String doituong_kd, int status, JSONArray mc_list) {
-        String sql = "select * from TBL_FRAME where ParentID=? and kd_id = ? and doituong_kd = ? and status = ? and (IsDeleted is null or IsDeleted=0)";
-        List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, root_org_id, kd_id, doituong_kd, status);
-        
-        for (Map<String, Object> row : rows) {
-            JSONObject c = new JSONObject();
-            int frame_id = (int) row.get("ID");
-            c.put("id", frame_id);
-            c.put("type", row.get("Type"));
-            c.put("f_index", row.get("F_INDEX"));
-            c.put("label", row.get("NAME"));
-            
-            String sqlMC = "select * from TBL_MINHCHUNG WHERE F_ID = ? and (IsDeleted is null or IsDeleted = 0)";
-            List<Map<String, Object>> mcRows = evidenceJdbcTemplate.queryForList(sqlMC, frame_id);
-            for (Map<String, Object> mcRow : mcRows) {
-                JSONObject joMC = new JSONObject();
-                joMC.put("ID", mcRow.get("ID"));
-                joMC.put("ma_mc", mcRow.get("ma_mc"));
-                joMC.put("ten_mc", mcRow.get("ten_mc"));
-                joMC.put("path", mcRow.get("path"));
-                joMC.put("status", mcRow.get("status"));
-                joMC.put("is_locked", mcRow.get("is_locked"));
-                mc_list.put(joMC);
-            }
-            
-            JSONArray sarr = new JSONArray();
-            loop_frame(frame_id, sarr, kd_id, doituong_kd, status, mc_list);
-            c.put("children", sarr);
-            result_arr.put(c);
+        Map<Integer, List<Map<String, Object>>> framesByParent = loadFramesByParent(kd_id, doituong_kd, status);
+        if (framesByParent.isEmpty()) {
+            return result_arr;
         }
+
+        String sqlMC = "SELECT m.ID, m.F_ID, m.ma_mc, m.ten_mc, m.path, m.status, m.is_locked "
+                + "FROM TBL_MINHCHUNG m "
+                + "INNER JOIN TBL_FRAME f ON f.ID = m.F_ID "
+                + "WHERE f.kd_id = ? AND f.doituong_kd = ? AND f.status = ? "
+                + "AND (f.IsDeleted IS NULL OR f.IsDeleted = 0) "
+                + "AND (m.IsDeleted IS NULL OR m.IsDeleted = 0)";
+        List<Map<String, Object>> mcRows = evidenceJdbcTemplate.queryForList(sqlMC, kd_id, doituong_kd, status);
+        Map<Integer, List<Map<String, Object>>> mcByFrameId = new HashMap<>();
+        for (Map<String, Object> mcRow : mcRows) {
+            int fId = ((Number) mcRow.get("F_ID")).intValue();
+            mcByFrameId.computeIfAbsent(fId, k -> new ArrayList<>()).add(mcRow);
+        }
+
+        buildFrameTree(root_org_id, result_arr, framesByParent, mcByFrameId, mc_list, new HashSet<>());
         return result_arr;
+    }
+
+    private Map<Integer, List<Map<String, Object>>> loadFramesByParent(int kd_id, String doituong_kd, int status) {
+        String sql = "SELECT ID, ParentID, Type, F_INDEX, NAME FROM TBL_FRAME "
+                + "WHERE kd_id = ? AND doituong_kd = ? AND status = ? AND (IsDeleted IS NULL OR IsDeleted = 0)";
+        List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, kd_id, doituong_kd, status);
+        Map<Integer, List<Map<String, Object>>> framesByParent = new HashMap<>();
+        for (Map<String, Object> row : rows) {
+            Object rawParent = row.get("ParentID");
+            int parentId = rawParent instanceof Number ? ((Number) rawParent).intValue() : 0;
+            framesByParent.computeIfAbsent(parentId, k -> new ArrayList<>()).add(row);
+        }
+        return framesByParent;
+    }
+
+    private void buildFrameTree(int parentId, JSONArray result_arr,
+            Map<Integer, List<Map<String, Object>>> framesByParent,
+            Map<Integer, List<Map<String, Object>>> mcByFrameId,
+            JSONArray mc_list,
+            Set<Integer> visiting) {
+        List<Map<String, Object>> rows = framesByParent.getOrDefault(parentId, Collections.emptyList());
+        for (Map<String, Object> row : rows) {
+            int frame_id = ((Number) row.get("ID")).intValue();
+            if (!visiting.add(frame_id)) {
+                continue;
+            }
+            try {
+                JSONObject c = new JSONObject();
+                c.put("id", frame_id);
+                c.put("type", row.get("Type"));
+                c.put("f_index", row.get("F_INDEX"));
+                c.put("label", row.get("NAME"));
+
+                if (mc_list != null && mcByFrameId != null) {
+                    for (Map<String, Object> mcRow : mcByFrameId.getOrDefault(frame_id, Collections.emptyList())) {
+                        JSONObject joMC = new JSONObject();
+                        joMC.put("ID", mcRow.get("ID"));
+                        joMC.put("ma_mc", mcRow.get("ma_mc"));
+                        joMC.put("ten_mc", mcRow.get("ten_mc"));
+                        joMC.put("path", mcRow.get("path"));
+                        joMC.put("status", mcRow.get("status"));
+                        joMC.put("is_locked", mcRow.get("is_locked"));
+                        mc_list.put(joMC);
+                    }
+                }
+
+                JSONArray sarr = new JSONArray();
+                buildFrameTree(frame_id, sarr, framesByParent, mcByFrameId, mc_list, visiting);
+                c.put("children", sarr);
+                result_arr.put(c);
+            } finally {
+                visiting.remove(frame_id);
+            }
+        }
     }
 
     public JSONArray listFilesbyMc(String kd_type, int kd_id, String ma_mc) {
@@ -177,7 +213,9 @@ public class MCExtend {
 
     public JSONArray listMCbyFrame(int frame_id, String sGroups) {
         JSONArray mc_list = new JSONArray();
-        StringBuilder sql = new StringBuilder("select a.*, d.group_name "
+        StringBuilder sql = new StringBuilder("SELECT a.ID, a.ma_mc, a.ten_mc, a.ten_file, a.path, a.is_locked, "
+                + " a.CreatedTime, a.CreatedBy, a.emp_id, a.org_id, a.group_id, a.deadline, a.UploadedBy, a.UploadedTime, "
+                + " CASE WHEN a.content IS NOT NULL THEN 1 ELSE 0 END AS has_ocr, d.group_name "
                 + " from TBL_MINHCHUNG a "
                 + " left join TBL_GROUP d on d.ID = a.group_id "
                 + " where a.f_id = ? "
@@ -207,7 +245,7 @@ public class MCExtend {
             joMc.put("path", row.get("path"));
             joMc.put("is_locked", row.get("is_locked"));
             joMc.put("created_time", row.get("CreatedTime") != null ? row.get("CreatedTime").toString() : "");
-            joMc.put("has_ocr", row.get("content") != null);
+            joMc.put("has_ocr", row.get("has_ocr") != null && ((Number) row.get("has_ocr")).intValue() == 1);
 
             String cbStr = row.get("CreatedBy") != null ? row.get("CreatedBy").toString().trim() : "";
             joMc.put("creator", userNames.getOrDefault(cbStr, ""));
@@ -772,26 +810,16 @@ public class MCExtend {
     }
 
     public JSONArray fn_loop_org_all(int root_org_id, JSONArray result_arr, int kd_id, String doituong_kd, int status) {
-        String sql = "select * from TBL_FRAME where ParentID=? and kd_id = ? and doituong_kd = ? and status = ? and (IsDeleted is null or IsDeleted=0)";
-        List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, root_org_id, kd_id, doituong_kd, status);
-        for (Map<String, Object> row : rows) {
-            JSONObject c = new JSONObject();
-            int frame_id = (int) row.get("ID");
-            c.put("id", frame_id);
-            c.put("type", row.get("Type"));
-            c.put("f_index", row.get("F_INDEX"));
-            c.put("label", row.get("NAME"));
-            JSONArray sarr = new JSONArray();
-            fn_loop_org_all(frame_id, sarr, kd_id, doituong_kd, status);
-            c.put("children", sarr);
-            result_arr.put(c);
+        Map<Integer, List<Map<String, Object>>> framesByParent = loadFramesByParent(kd_id, doituong_kd, status);
+        if (!framesByParent.isEmpty()) {
+            buildFrameTree(root_org_id, result_arr, framesByParent, null, null, new HashSet<>());
         }
         return result_arr;
     }
 
     public JSONArray fn_loop_org_all_edited(int root_org_id, JSONArray result_arr, int kd_id, String sGroups, String doituong_kd) {
         try {
-            String sql = "select * from TBL_FRAME where ParentID = ? and kd_id = ? and doituong_kd = ? and (IsDeleted is null or IsDeleted = 0)";
+            String sql = "SELECT ID, Type, F_INDEX, NAME FROM TBL_FRAME WHERE ParentID = ? AND kd_id = ? AND doituong_kd = ? AND (IsDeleted IS NULL OR IsDeleted = 0)";
             List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, root_org_id, kd_id, doituong_kd);
             int skipped_id = -1;
             for (Map<String, Object> row : rows) {
@@ -911,7 +939,7 @@ public class MCExtend {
     }
 
     public JSONObject mcDetailbyID(int mc_id) {
-        String sql = "select * from TBL_Minhchung where ID = ?";
+        String sql = "SELECT ID, ma_mc, ten_mc, path, kd_id, doituong_kd FROM TBL_Minhchung WHERE ID = ?";
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, mc_id);
         JSONObject jo = new JSONObject();
         if (!rows.isEmpty()) {
@@ -939,7 +967,7 @@ public class MCExtend {
     }
 
     public JSONObject frameInfo(int id) {
-        String sql = "select * from TBL_FRAME where ID = ?";
+        String sql = "SELECT ID, F_INDEX, F_F_INDEX FROM TBL_FRAME WHERE ID = ?";
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, id);
         JSONObject jo = new JSONObject();
         if (!rows.isEmpty()) {
@@ -952,7 +980,7 @@ public class MCExtend {
     }
 
     public JSONObject parentInfo(int id) {
-        String sql = "select * from TBL_FRAME where ID in (select ParentID from TBL_FRAME where ID = ?)";
+        String sql = "SELECT ID, F_INDEX, F_F_INDEX FROM TBL_FRAME WHERE ID IN (SELECT ParentID FROM TBL_FRAME WHERE ID = ?)";
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, id);
         JSONObject jo = new JSONObject();
         if (!rows.isEmpty()) {
@@ -1108,7 +1136,7 @@ public class MCExtend {
     }
 
     public JSONArray fn_loop_org_all_with_assigment(int root_org_id, JSONArray result_arr, int tc_id, int kd_id, String doituong_kd) {
-        String sql = "select * from TBL_FRAME where ParentID=? and kd_id = ? and doituong_kd = ? and (IsDeleted is null or IsDeleted=0)";
+        String sql = "SELECT ID, Type, F_INDEX, NAME FROM TBL_FRAME WHERE ParentID = ? AND kd_id = ? AND doituong_kd = ? AND (IsDeleted IS NULL OR IsDeleted = 0)";
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, root_org_id, kd_id, doituong_kd);
         for (Map<String, Object> row : rows) {
             JSONObject c = new JSONObject();
@@ -1145,14 +1173,14 @@ public class MCExtend {
     }
 
     public JSONArray level1ProofsWithAssigment(String f_index, int org_id, int kd_id, String doituong_kd) {
-        String sql = "select a.*, b.Name as org_name, b.Code as org_code from TBL_Minhchung a left join TBL_ORG b on b.ID = a.org_id "
+        String sql = "SELECT a.ID, a.tieu_chuan, a.tieu_chi, a.ma_mc, a.ten_mc, a.path, a.org_id, a.is_locked, a.CreatedTime, b.Name AS org_name, b.Code AS org_code FROM TBL_Minhchung a LEFT JOIN TBL_ORG b ON b.ID = a.org_id "
                 + " where a.tieu_chuan in (select concat('H',F_INDEX) from TBL_frame where ParentID in (select ID from TBL_FRAME where F_INDEX= ? and type = 'LV' and kd_id = ? and doituong_kd = ?)) "
                 + " and a.kd_id = ? and a.doituong_kd = ? and (a.IsDeleted is null or a.IsDeleted =0) and a.org_id = ?";
         return rowsToJSONArray(evidenceJdbcTemplate.queryForList(sql, f_index, kd_id, doituong_kd, kd_id, doituong_kd, org_id));
     }
 
     public JSONArray level2ProofsWithAssigment(String f_index, int org_id, int kd_id, String doituong_kd) {
-        String sql = "select a.*, b.Name as org_name, b.Code as org_code from TBL_Minhchung a left join TBL_ORG b on b.ID = a.org_id "
+        String sql = "SELECT a.ID, a.tieu_chuan, a.tieu_chi, a.ma_mc, a.ten_mc, a.path, a.org_id, a.is_locked, a.CreatedTime, b.Name AS org_name, b.Code AS org_code FROM TBL_Minhchung a LEFT JOIN TBL_ORG b ON b.ID = a.org_id "
                 + " where a.tieu_chuan = ? and a.kd_id = ? and a.doituong_kd = ? and (a.IsDeleted is null or a.IsDeleted =0) and a.org_id = ?";
         return rowsToJSONArray(evidenceJdbcTemplate.queryForList(sql, "H" + f_index, kd_id, doituong_kd, org_id));
     }
@@ -1160,20 +1188,20 @@ public class MCExtend {
     public JSONArray level3ProofsWithAssigment(String f_index, int org_id, int kd_id, String doituong_kd) {
         String[] idx = f_index.split("\\.");
         String tieu_chi = padLeftZeros(idx[0], 2) + "." + padLeftZeros(idx[1], 2);
-        String sql = "select a.*, b.Name as org_name, b.Code as org_code from TBL_Minhchung a left join TBL_ORG b on b.ID = a.org_id "
+        String sql = "SELECT a.ID, a.tieu_chuan, a.tieu_chi, a.ma_mc, a.ten_mc, a.path, a.org_id, a.is_locked, a.CreatedTime, b.Name AS org_name, b.Code AS org_code FROM TBL_Minhchung a LEFT JOIN TBL_ORG b ON b.ID = a.org_id "
                 + " where a.tieu_chi = ? and a.kd_id = ? and a.doituong_kd = ? and (a.IsDeleted is null or a.IsDeleted =0) and a.org_id = ?";
         return rowsToJSONArray(evidenceJdbcTemplate.queryForList(sql, tieu_chi, kd_id, doituong_kd, org_id));
     }
 
     public JSONArray level1Proofs(String f_index, int kd_id, String doituong_kd, int status) {
-        String sql = "select a.*, b.Name as org_name, b.Code as org_code from TBL_Minhchung a left join TBL_ORG b on b.ID = a.org_id "
+        String sql = "SELECT a.ID, a.tieu_chuan, a.tieu_chi, a.ma_mc, a.ten_mc, a.path, a.org_id, a.is_locked, a.CreatedTime, b.Name AS org_name, b.Code AS org_code FROM TBL_Minhchung a LEFT JOIN TBL_ORG b ON b.ID = a.org_id "
                 + " where a.tieu_chuan in (select concat('H',F_INDEX) from TBL_frame where ParentID in (select ID from TBL_FRAME where F_INDEX= ? and type = 'LV' and kd_id = ? and doituong_kd = ?)) "
                 + " and a.kd_id = ? and a.doituong_kd = ? and a.status = ? and (a.IsDeleted is null or a.IsDeleted =0)";
         return rowsToJSONArray(evidenceJdbcTemplate.queryForList(sql, f_index, kd_id, doituong_kd, kd_id, doituong_kd, status));
     }
 
     public JSONArray level2Proofs(String f_index, int kd_id, String doituong_kd, int status) {
-        String sql = "select a.*, b.Name as org_name, b.Code as org_code from TBL_Minhchung a left join TBL_ORG b on b.ID = a.org_id "
+        String sql = "SELECT a.ID, a.tieu_chuan, a.tieu_chi, a.ma_mc, a.ten_mc, a.path, a.org_id, a.is_locked, a.CreatedTime, b.Name AS org_name, b.Code AS org_code FROM TBL_Minhchung a LEFT JOIN TBL_ORG b ON b.ID = a.org_id "
                 + " where a.tieu_chuan = ? and a.kd_id = ? and a.doituong_kd = ? and a.status = ? and (a.IsDeleted is null or a.IsDeleted =0)";
         return rowsToJSONArray(evidenceJdbcTemplate.queryForList(sql, "H" + f_index, kd_id, doituong_kd, status));
     }
@@ -1181,7 +1209,7 @@ public class MCExtend {
     public JSONArray level3Proofs(String f_index, int kd_id, String doituong_kd, int status) {
         String[] idx = f_index.split("\\.");
         String tieu_chi = padLeftZeros(idx[0], 2) + "." + padLeftZeros(idx[1], 2);
-        String sql = "select a.*, b.Name as org_name, b.Code as org_code from TBL_Minhchung a left join TBL_ORG b on b.ID = a.org_id "
+        String sql = "SELECT a.ID, a.tieu_chuan, a.tieu_chi, a.ma_mc, a.ten_mc, a.path, a.org_id, a.is_locked, a.CreatedTime, b.Name AS org_name, b.Code AS org_code FROM TBL_Minhchung a LEFT JOIN TBL_ORG b ON b.ID = a.org_id "
                 + " where a.tieu_chi = ? and a.kd_id = ? and a.doituong_kd = ? and a.status = ? and (a.IsDeleted is null or a.IsDeleted =0)";
         return rowsToJSONArray(evidenceJdbcTemplate.queryForList(sql, tieu_chi, kd_id, doituong_kd, status));
     }
@@ -1236,7 +1264,7 @@ public class MCExtend {
     }
 
     public void convert(int kd_id, String doituong_kd) {
-        String sql = "select * from tbl_minhchung where kd_id = ? and doituong_kd = ?";
+        String sql = "SELECT ID, tieu_chi FROM tbl_minhchung WHERE kd_id = ? AND doituong_kd = ?";
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, kd_id, doituong_kd);
         for (Map<String, Object> row : rows) {
             String tieu_chi = (String) row.get("tieu_chi");
@@ -1248,7 +1276,7 @@ public class MCExtend {
 
     public void convert1() {
         DecimalFormat df = new DecimalFormat("00");
-        List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList("select * from tbl_frame where type = 'tieuchi'");
+        List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList("SELECT ID, F_INDEX FROM tbl_frame WHERE type = 'tieuchi'");
         for (Map<String, Object> row : rows) {
             String F_INDEX = (String) row.get("F_INDEX");
             String[] parts = F_INDEX.split("\\.");
@@ -1258,7 +1286,7 @@ public class MCExtend {
     }
 
     public JSONArray kdProofs(int kd_id, String doituong_kd, int status) {
-        StringBuilder sql = new StringBuilder("select * from TBL_MINHCHUNG where kd_id = ? and (IsDeleted is null or IsDeleted =0)");
+        StringBuilder sql = new StringBuilder("SELECT ID, tieu_chuan, tieu_chi, ma_mc, ten_mc, path, org_id, is_locked, CreatedTime FROM TBL_MINHCHUNG WHERE kd_id = ? AND (IsDeleted IS NULL OR IsDeleted = 0)");
         List<Object> params = new ArrayList<>();
         params.add(kd_id);
         if (doituong_kd != null) { sql.append(" and doituong_kd = ?"); params.add(doituong_kd); }
@@ -1342,7 +1370,7 @@ public class MCExtend {
     }
 
     public JSONArray searchByMaMc(String ma_mc, int kd_id) {
-        String sql = "select * from TBL_MINHCHUNG where kd_id = ? and ma_mc = ? and (IsDeleted is null or IsDeleted = 0)";
+        String sql = "SELECT ID, tieu_chuan, tieu_chi, ma_mc, ten_mc, path, org_id, is_locked, CreatedTime FROM TBL_MINHCHUNG WHERE kd_id = ? AND ma_mc = ? AND (IsDeleted IS NULL OR IsDeleted = 0)";
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, kd_id, ma_mc);
         return rowsToJSONArray(rows);
     }
