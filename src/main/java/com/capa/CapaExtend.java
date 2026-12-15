@@ -364,6 +364,14 @@ public class CapaExtend {
                           String openDate, String dueDate, String departmentName, String departmentId,
                           String priority, String source, String rootCause, String actionPlan,
                           String assignedToName, String createdBy) {
+        return createCapa(title, description, capaType, openDate, dueDate, departmentName, departmentId,
+                priority, source, null, rootCause, actionPlan, assignedToName, createdBy);
+    }
+
+    public int createCapa(String title, String description, String capaType,
+                          String openDate, String dueDate, String departmentName, String departmentId,
+                          String priority, String source, String sourceRef, String rootCause, String actionPlan,
+                          String assignedToName, String createdBy) {
         String capaCode = generateCapaCode();
         String typeVal = (capaType != null && !capaType.isBlank()) ? capaType : "Khắc phục";
 
@@ -373,11 +381,11 @@ public class CapaExtend {
         String sql =
             "INSERT INTO dbo.capa " +
             "(capa_code, title, description, capa_type, status, department_id, " +
-            " open_date, due_date, effectiveness, priority, source, root_cause, action_plan, assigned_to_name, created_by, is_deleted, created_at, updated_at) " +
+            " open_date, due_date, effectiveness, priority, source, source_ref, root_cause, action_plan, assigned_to_name, created_by, is_deleted, created_at, updated_at) " +
             "VALUES (?, ?, ?, ?, 'processing', ?, " +
             " COALESCE(TRY_CONVERT(DATE, ?, 120), TRY_CONVERT(DATE, ?, 103), CAST(GETDATE() AS DATE)), " +
             " COALESCE(TRY_CONVERT(DATE, ?, 120), TRY_CONVERT(DATE, ?, 103)), " +
-            " N'Đang đánh giá', ?, ?, ?, ?, ?, ?, 0, GETDATE(), GETDATE()); " +
+            " N'Đang đánh giá', ?, ?, ?, ?, ?, ?, ?, 0, GETDATE(), GETDATE()); " +
             "SELECT SCOPE_IDENTITY();";
 
         Object[] params = {
@@ -385,7 +393,7 @@ public class CapaExtend {
             openDate, openDate,
             dueDate, dueDate,
             (priority != null ? priority : "Medium"),
-            source, rootCause, actionPlan, assignedToName, createdBy
+            source, sourceRef, rootCause, actionPlan, assignedToName, createdBy
         };
 
         Integer newId = jdbcTemplate.queryForObject(sql, Integer.class, params);
@@ -957,6 +965,22 @@ public class CapaExtend {
         String sql = "DELETE FROM dbo.capa_sources_def WHERE source_id = ?";
         int rows = jdbcTemplate.update(sql, sourceId);
         return rows > 0;
+    }
+
+    public String findOpenCapaCodeBySourceRef(String sourceRef) {
+        if (sourceRef == null || sourceRef.isBlank()) return null;
+        try {
+            List<String> list = jdbcTemplate.queryForList(
+                "SELECT TOP 1 capa_code FROM dbo.capa " +
+                "WHERE source_ref = ? AND (is_deleted = 0 OR is_deleted IS NULL) " +
+                "  AND status NOT IN ('closed', 'rejected') " +
+                "ORDER BY created_at DESC",
+                String.class, sourceRef.trim()
+            );
+            return list.isEmpty() ? null : list.get(0);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private String generateCapaCode() {
