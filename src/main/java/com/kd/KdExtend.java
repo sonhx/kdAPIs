@@ -69,8 +69,8 @@ public class KdExtend {
                 : type.equals("cs") ? " where c.abbr = 'cs'"
                         : type.equals("ct") ? " where c.abbr <> 'cs'" : " where c.abbr = ?";
 
-        String sql = "SELECT a.ID, a.ten, a.ghi_chu, a.FromYear, a.ToYear, a.cycle, a.cycle_id, "
-                + " a.CreatedTime, a.CreatedBy, a.IsCurrent, a.CT_ID, "
+        String sql = "SELECT a.ID, a.ghi_chu, a.FromYear, a.ToYear, a.cycle, "
+                + " a.CreatedTime, a.CreatedBy, a.CT_ID, "
                 + " f.ten as ten_ct, "
                 + " d.ten AS loai_hinh, d.ID as loai_hinh_id, "
                 + " e.id as standard_id, "
@@ -133,8 +133,8 @@ public class KdExtend {
 
     public JSONObject kdInfo(int kd_id) {
         JSONObject joKd = new JSONObject();
-        String sql = "SELECT a.ID, a.ten, a.ghi_chu, a.FromYear, a.ToYear, a.cycle, a.cycle_id, "
-                + " a.CreatedTime, a.CreatedBy, a.IsCurrent, a.CT_ID, "
+        String sql = "SELECT a.ID, a.ghi_chu, a.FromYear, a.ToYear, a.cycle, "
+                + " a.CreatedTime, a.CreatedBy, a.CT_ID, "
                 + " f.ten as ten_ct, "
                 + " d.ten AS loai_hinh, d.ID as loai_hinh_id, "
                 + " e.id as standard_id, "
@@ -467,7 +467,7 @@ public class KdExtend {
     public JSONArray listCycleByStandard(int standard_id) {
         JSONArray jsaCycles = new JSONArray();
         String sStandard_clause = standard_id < 0 ? "" : " and StandardID = ?";
-        String sql = "SELECT a.ID, a.ten, a.FromYear, a.ToYear, a.CreatedTime, a.CreatedBy, a.StandardID, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
+        String sql = "SELECT a.ID, a.ten, a.FROM_DATE, a.TO_DATE, a.CreatedTime, a.CreatedBy, a.StandardID, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
                 + " FROM TBL_Cycle a "
                 + " INNER JOIN TBL_STANDARD c on c.id = a.StandardID "
                 + " INNER JOIN DEF_LOAIHINH_KD d on d.id = c.loaihinh_id "
@@ -485,7 +485,7 @@ public class KdExtend {
             JSONObject joCycle = new JSONObject();
             joCycle.put("id", row.get("ID"));
             joCycle.put("ten", row.get("ten"));
-            joCycle.put("giaidoan", row.get("FromYear") + " - " + row.get("ToYear"));
+            joCycle.put("giaidoan", row.get("FROM_DATE") + " - " + row.get("TO_DATE"));
             joCycle.put("created_time", row.get("CreatedTime"));
 
             String cbStr = row.get("CreatedBy") != null ? row.get("CreatedBy").toString().trim() : "";
@@ -503,7 +503,7 @@ public class KdExtend {
     public JSONArray listCycleByLoaihinh(int loaihinh_id) {
         JSONArray jsaCycles = new JSONArray();
         String sLoaihinh_clause = loaihinh_id < 0 ? "" : " and c.loaihinh_id = ?";
-        String sql = "SELECT a.ID, a.ten, a.FromYear, a.ToYear, a.CreatedTime, a.CreatedBy, a.StandardID, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
+        String sql = "SELECT a.ID, a.ten, a.FROM_DATE, a.TO_DATE, a.CreatedTime, a.CreatedBy, a.StandardID, c.ten as standard, c.ID as standard_id, d.ten as loaihinh, d.id as loaihinh_id "
                 + " FROM TBL_Cycle a "
                 + " INNER JOIN TBL_STANDARD c on c.id = a.StandardID "
                 + " INNER JOIN DEF_LOAIHINH_KD d on d.id = c.loaihinh_id "
@@ -521,7 +521,7 @@ public class KdExtend {
             JSONObject joCycle = new JSONObject();
             joCycle.put("id", row.get("ID"));
             joCycle.put("ten", row.get("ten"));
-            joCycle.put("giaidoan", row.get("FromYear") + " - " + row.get("ToYear"));
+            joCycle.put("giaidoan", row.get("FROM_DATE") + " - " + row.get("TO_DATE"));
             joCycle.put("created_time", row.get("CreatedTime"));
 
             String cbStr = row.get("CreatedBy") != null ? row.get("CreatedBy").toString().trim() : "";
