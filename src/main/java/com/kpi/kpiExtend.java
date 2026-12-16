@@ -1081,7 +1081,7 @@ public class kpiExtend {
 					"FROM kpi_employee_assignments ea " +
 					"JOIN kpi_assignments ka ON ea.assignment_id = ka.assignment_id " +
 					"LEFT JOIN kpi_definitions kd ON ka.kpi_id = kd.kpi_id " +
-					"LEFT JOIN users u ON CAST(u.ID AS VARCHAR(100)) = CAST(ea.employee_id AS VARCHAR(100)) " +
+					"OUTER APPLY (SELECT TOP 1 u.Email FROM users u WHERE CAST(u.ID AS VARCHAR(100)) = CAST(ea.employee_id AS VARCHAR(100))) u " +
 					"WHERE ka.department_id = ? " +
 					"ORDER BY ea.employee_assignment_id DESC";
 
@@ -1484,8 +1484,8 @@ public class kpiExtend {
 							   "u.Email as assigned_by_email, " +
 							   "a.update_mode, a.source_system, a.sync_frequency, a.last_synced_at, a.sync_status, a.allow_manual_override " +
 							   "FROM kpi_assignments a WITH (NOLOCK) " +
-							   "LEFT JOIN orgs o WITH (NOLOCK) ON a.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL) " +
-							   "LEFT JOIN users u WITH (NOLOCK) ON a.assigned_by = u.ID " +
+							   "OUTER APPLY (SELECT TOP 1 o.ten, o.tenVietTat FROM orgs o WITH (NOLOCK) WHERE a.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL)) o " +
+							   "OUTER APPLY (SELECT TOP 1 u.Email FROM users u WITH (NOLOCK) WHERE a.assigned_by = u.ID) u " +
 							   "OPTION (MAXDOP 1)";
 				
 				assignRows = jdbcTemplate.queryForList(assignSql);
@@ -1497,8 +1497,8 @@ public class kpiExtend {
 											   "COALESCE(u.Email, CAST(a.assigned_by AS VARCHAR(100))) as assigned_by_name, " +
 											   "u.Email as assigned_by_email " +
 											   "FROM kpi_assignments a WITH (NOLOCK) " +
-											   "LEFT JOIN orgs o WITH (NOLOCK) ON a.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL) " +
-											   "LEFT JOIN users u WITH (NOLOCK) ON a.assigned_by = u.ID " +
+											   "OUTER APPLY (SELECT TOP 1 o.ten, o.tenVietTat FROM orgs o WITH (NOLOCK) WHERE a.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL)) o " +
+											   "OUTER APPLY (SELECT TOP 1 u.Email FROM users u WITH (NOLOCK) WHERE a.assigned_by = u.ID) u " +
 											   "OPTION (MAXDOP 1)";
 					assignRows = jdbcTemplate.queryForList(fallbackAssignSql);
 				} catch (Exception ex) {
@@ -1506,11 +1506,16 @@ public class kpiExtend {
 				}
 			}
 
-			// Group assignments by kpi_id
+			// Group assignments by kpi_id (deduplicated by assignment_id)
 			java.util.Map<Integer, List<JSONObject>> assignmentsMap = new java.util.HashMap<>();
+			java.util.Set<String> seenAssignmentIds = new java.util.HashSet<>();
 			for (Map<String, Object> row : assignRows) {
 				Integer kpiId = (Integer) row.get("kpi_id");
 				if (kpiId != null) {
+					Object rawAssignId = row.get("assignment_id");
+					if (rawAssignId != null && !seenAssignmentIds.add(String.valueOf(rawAssignId))) {
+						continue;
+					}
 					JSONObject joAssign = new JSONObject();
 					joAssign.put("assignment_id", row.get("assignment_id"));
 					joAssign.put("department_id", row.get("department_id"));
@@ -1596,8 +1601,8 @@ public class kpiExtend {
 									  "u.Email as employee_email " +
 									  "FROM kpi_employee_assignments ea WITH (NOLOCK) " +
 									  "JOIN kpi_assignments ka WITH (NOLOCK) ON ea.assignment_id = ka.assignment_id " +
-									  "LEFT JOIN orgs o WITH (NOLOCK) ON ka.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL) " +
-									  "LEFT JOIN users u WITH (NOLOCK) ON (CAST(u.ID AS VARCHAR(100)) = CAST(ea.employee_id AS VARCHAR(100)) OR u.Email = CAST(ea.employee_id AS VARCHAR(100))) " +
+									  "OUTER APPLY (SELECT TOP 1 o.ten, o.tenVietTat FROM orgs o WITH (NOLOCK) WHERE ka.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL)) o " +
+									  "OUTER APPLY (SELECT TOP 1 u.Email FROM users u WITH (NOLOCK) WHERE CAST(u.ID AS VARCHAR(100)) = CAST(ea.employee_id AS VARCHAR(100)) OR u.Email = CAST(ea.employee_id AS VARCHAR(100))) u " +
 									  "OPTION (MAXDOP 1)";
 				List<Map<String, Object>> empRows = new ArrayList<>();
 				try {
@@ -1611,15 +1616,20 @@ public class kpiExtend {
 											"u.Email as employee_email " +
 											"FROM kpi_employee_assignments ea WITH (NOLOCK) " +
 											"JOIN kpi_assignments ka WITH (NOLOCK) ON ea.assignment_id = ka.assignment_id " +
-											"LEFT JOIN orgs o WITH (NOLOCK) ON ka.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL) " +
-											"LEFT JOIN users u WITH (NOLOCK) ON (CAST(u.ID AS VARCHAR(100)) = CAST(ea.employee_id AS VARCHAR(100)) OR u.Email = CAST(ea.employee_id AS VARCHAR(100))) " +
+											"OUTER APPLY (SELECT TOP 1 o.ten, o.tenVietTat FROM orgs o WITH (NOLOCK) WHERE ka.department_id = o.id AND (o.IsDeleted = 0 OR o.IsDeleted IS NULL)) o " +
+											"OUTER APPLY (SELECT TOP 1 u.Email FROM users u WITH (NOLOCK) WHERE CAST(u.ID AS VARCHAR(100)) = CAST(ea.employee_id AS VARCHAR(100)) OR u.Email = CAST(ea.employee_id AS VARCHAR(100))) u " +
 											"OPTION (MAXDOP 1)";
 					empRows = jdbcTemplate.queryForList(fallbackEmpSql);
 				}
 				logger.info("Found " + empRows.size() + " employee assignment rows (Role C)");
+				java.util.Set<String> seenEmpAssignmentIds = new java.util.HashSet<>();
 				for (Map<String, Object> eRow : empRows) {
 					Integer kpiId = (Integer) eRow.get("kpi_id");
 					if (kpiId != null) {
+						Object rawEmpAssignId = eRow.get("employee_assignment_id");
+						if (rawEmpAssignId != null && !seenEmpAssignmentIds.add(String.valueOf(rawEmpAssignId))) {
+							continue;
+						}
 						JSONObject joEmp = new JSONObject();
 						joEmp.put("employee_assignment_id", eRow.get("employee_assignment_id"));
 						joEmp.put("assignment_id", eRow.get("assignment_id"));
@@ -1653,7 +1663,7 @@ public class kpiExtend {
 							   "FROM kpi_data_points dp WITH (NOLOCK) " +
 							   "INNER JOIN kpi_definitions k WITH (NOLOCK) ON dp.kpi_id = k.kpi_id " +
 							   "LEFT JOIN period_instances pi WITH (NOLOCK) ON dp.period_id = pi.period_id " +
-							   "LEFT JOIN users u WITH (NOLOCK) ON dp.approved_by = u.ID " +
+							   "OUTER APPLY (SELECT TOP 1 u.Email FROM users u WITH (NOLOCK) WHERE dp.approved_by = u.ID) u " +
 							   "ORDER BY dp.data_id DESC OPTION (MAXDOP 1)";
 				dpRows = jdbcTemplate.queryForList(dpSql);
 			} catch (Exception e) {
@@ -1670,11 +1680,16 @@ public class kpiExtend {
 				}
 			}
  
-			// Group data points by kpi_id
+			// Group data points by kpi_id (deduplicated by data_id)
 			java.util.Map<Integer, List<JSONObject>> dpMap = new java.util.HashMap<>();
+			java.util.Set<String> seenDataIds = new java.util.HashSet<>();
 			for (Map<String, Object> row : dpRows) {
 				Integer kpiId = (Integer) row.get("kpi_id");
 				if (kpiId != null) {
+					Object rawDataId = row.get("data_id");
+					if (rawDataId != null && !seenDataIds.add(String.valueOf(rawDataId))) {
+						continue;
+					}
 					JSONObject joDp = new JSONObject();
 					joDp.put("data_id", row.get("data_id"));
 					joDp.put("period_id", row.get("period_id"));
@@ -2995,8 +3010,8 @@ public class kpiExtend {
 						 "COALESCE(p.fullname, u.Email, CAST(v.updated_by AS VARCHAR(100)), N'Hệ thống') as updated_by_name " +
 						 "FROM kpi_value_versions v " +
 						 "JOIN kpi_data_points d ON v.data_id = d.data_id " +
-						 "LEFT JOIN users u ON (CAST(v.updated_by AS VARCHAR(100)) = CAST(u.ID AS VARCHAR(100)) OR u.Email = CAST(v.updated_by AS VARCHAR(100))) " +
-						 "LEFT JOIN personnel p ON (p.emailCanBo = u.Email OR p.email = u.Email OR CAST(p.id AS VARCHAR(100)) = CAST(u.ID AS VARCHAR(100))) " +
+						 "OUTER APPLY (SELECT TOP 1 u.ID, u.Email FROM users u WHERE CAST(v.updated_by AS VARCHAR(100)) = CAST(u.ID AS VARCHAR(100)) OR u.Email = CAST(v.updated_by AS VARCHAR(100))) u " +
+						 "OUTER APPLY (SELECT TOP 1 p.fullname FROM personnel p WHERE p.emailCanBo = u.Email OR p.email = u.Email OR CAST(p.id AS VARCHAR(100)) = CAST(u.ID AS VARCHAR(100))) p " +
 						 "WHERE d.kpi_id = ? AND (v.department_id = ? OR (v.department_id IS NULL AND ? IS NULL) OR ? IS NULL) " +
 						 "ORDER BY v.version_number DESC";
 			List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, kpiId, safeDeptId, safeDeptId, safeDeptId);
@@ -3340,7 +3355,7 @@ public class kpiExtend {
 						   "dp.entry_source, dp.is_auto_locked, dp.locked_at, dp.locked_by, " +
 						   "u.Email AS approved_by_name, dp.updated_at, dp.department_id " +
 						   "FROM kpi_data_points dp WITH (NOLOCK) " +
-						   "LEFT JOIN users u WITH (NOLOCK) ON dp.approved_by = u.ID " +
+						   "OUTER APPLY (SELECT TOP 1 u.Email FROM users u WITH (NOLOCK) WHERE dp.approved_by = u.ID) u " +
 						   "WHERE dp.kpi_id = ? AND (CAST(dp.department_id AS VARCHAR(100)) = ? OR dp.department_id IS NULL) " +
 						   "ORDER BY dp.data_id ASC OPTION (MAXDOP 1)";
 			List<Map<String, Object>> dpRows = jdbcTemplate.queryForList(dpSql, kpiId, sDeptId);
@@ -3567,10 +3582,10 @@ public class kpiExtend {
 			   .append("  ORDER BY a.assignment_id DESC ")
 			   .append(") la ")
 			   .append("LEFT JOIN orgs la_o WITH (NOLOCK) ON CAST(la.department_id AS VARCHAR(100)) = CAST(la_o.id AS VARCHAR(100)) AND (la_o.isDeleted = 0 OR la_o.isDeleted IS NULL) ")
-			   .append("LEFT JOIN users u_up WITH (NOLOCK) ON (CAST(dp.updated_by AS VARCHAR(100)) = CAST(u_up.ID AS VARCHAR(100)) OR u_up.Email = CAST(dp.updated_by AS VARCHAR(100))) ")
-			   .append("LEFT JOIN personnel p_up WITH (NOLOCK) ON (p_up.emailCanBo = u_up.Email OR p_up.email = u_up.Email OR CAST(p_up.id AS VARCHAR(100)) = CAST(u_up.ID AS VARCHAR(100))) AND (p_up.isDeleted = 0 OR p_up.isDeleted IS NULL) ")
-			   .append("LEFT JOIN users u_ap WITH (NOLOCK) ON (CAST(dp.approved_by AS VARCHAR(100)) = CAST(u_ap.ID AS VARCHAR(100)) OR u_ap.Email = CAST(dp.approved_by AS VARCHAR(100))) ")
-			   .append("LEFT JOIN personnel p_ap WITH (NOLOCK) ON (p_ap.emailCanBo = u_ap.Email OR p_ap.email = u_ap.Email OR CAST(p_ap.id AS VARCHAR(100)) = CAST(u_ap.ID AS VARCHAR(100))) AND (p_ap.isDeleted = 0 OR p_ap.isDeleted IS NULL) ")
+			   .append("OUTER APPLY (SELECT TOP 1 u.ID, u.Email FROM users u WITH (NOLOCK) WHERE CAST(dp.updated_by AS VARCHAR(100)) = CAST(u.ID AS VARCHAR(100)) OR u.Email = CAST(dp.updated_by AS VARCHAR(100))) u_up ")
+			   .append("OUTER APPLY (SELECT TOP 1 p.fullname FROM personnel p WITH (NOLOCK) WHERE (p.emailCanBo = u_up.Email OR p.email = u_up.Email OR CAST(p.id AS VARCHAR(100)) = CAST(u_up.ID AS VARCHAR(100))) AND (p.isDeleted = 0 OR p.isDeleted IS NULL)) p_up ")
+			   .append("OUTER APPLY (SELECT TOP 1 u.ID, u.Email FROM users u WITH (NOLOCK) WHERE CAST(dp.approved_by AS VARCHAR(100)) = CAST(u.ID AS VARCHAR(100)) OR u.Email = CAST(dp.approved_by AS VARCHAR(100))) u_ap ")
+			   .append("OUTER APPLY (SELECT TOP 1 p.fullname FROM personnel p WITH (NOLOCK) WHERE (p.emailCanBo = u_ap.Email OR p.email = u_ap.Email OR CAST(p.id AS VARCHAR(100)) = CAST(u_ap.ID AS VARCHAR(100))) AND (p.isDeleted = 0 OR p.isDeleted IS NULL)) p_ap ")
 			   .append("WHERE (k.is_deleted = 0 OR k.is_deleted IS NULL) ");
 
 			List<Object> params = new ArrayList<>();
