@@ -33,8 +33,6 @@ import java.util.regex.Pattern;
 /**
  * KpiT109Controller - Dedicated REST endpoints for KPI T1.09 (P. QLKHCN & HTQT)
  * - T1.09: "Tỷ lệ SV tham gia NCKH" = SV có đề tài hoặc công trình / tổng SV × 100%
- * - Denominator ("tổng SV") integrates with institutional Base Metric TOTAL_STUDENTS
- *   (both on Excel upload when left blank or locked, and on quick manual entry).
  * Period cycle: Năm học (School Year, cycle_id = 7, e.g. SCHOOLYEAR_2025-2026).
  */
 @RestController
@@ -49,9 +47,6 @@ public class KpiT109Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
-
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
 
     @PostConstruct
     public void initTable() {
@@ -131,7 +126,7 @@ public class KpiT109Controller {
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So SV co de tai hoac cong trinh NCKH (*)",
-                "Tong so SV (Tuy chon - lay tu So lieu nen)", "Ty le T1.09 (%)", "Ghi chu"
+                "Tong so SV (*)", "Ty le T1.09 (%)", "Ghi chu"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -151,9 +146,8 @@ public class KpiT109Controller {
             info.setColumnWidth(0, 24000);
             String[] lines = {
                 "HUONG DAN SU DUNG BIEU MAU KPI T1.09 (P. QLKHCN & HTQT - CHU KY NAM HOC)",
-                "1. Nhap So SV co de tai hoac cong trinh NCKH theo tung nam hoc.",
-                "2. Cot Tong so SV co the de trong de he thong tu dong lay tu So lieu nen TOTAL_STUDENTS da duoc TTKT duyet.",
-                "3. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI T1.09."
+                "1. Nhap day du So SV co de tai hoac cong trinh NCKH va Tong so SV (> 0) theo tung nam hoc.",
+                "2. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI T1.09."
             };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -310,13 +304,10 @@ public class KpiT109Controller {
 
             String periodCode = "SCHOOLYEAR_" + sy;
             Integer resolvedTotal = excelTotalStudents;
-            if (kpiBaseMetricService != null) {
-                resolvedTotal = kpiBaseMetricService.resolveDenominator("TOTAL_STUDENTS", periodCode, excelTotalStudents);
-            }
 
             String label = "Năm học " + sy;
             if (resolvedTotal == null || resolvedTotal <= 0) {
-                errors.add(label + ": Chưa có Tổng số SV hợp lệ (vui lòng nhập vào cột Tổng số SV hoặc đợi TTKT phê duyệt Số liệu nền TOTAL_STUDENTS).");
+                errors.add(label + ": Vui lòng nhập Tổng số SV hợp lệ (> 0) vào cột Tổng số SV.");
                 continue;
             }
             if (researchStudents == null || researchStudents < 0 || researchStudents > resolvedTotal) {
@@ -353,9 +344,6 @@ public class KpiT109Controller {
 
             Integer totalStudents = payload.has("total_students") && !payload.isNull("total_students") && !payload.optString("total_students").isBlank()
                     ? payload.optInt("total_students", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalStudents = kpiBaseMetricService.resolveDenominator("TOTAL_STUDENTS", periodCode, totalStudents);
-            }
             Integer researchStudents = payload.has("research_students") && !payload.isNull("research_students") && !payload.optString("research_students").isBlank()
                     ? payload.optInt("research_students", -1) : null;
 

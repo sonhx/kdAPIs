@@ -33,8 +33,6 @@ import java.util.regex.Pattern;
 /**
  * KpiQ705Controller - Dedicated REST endpoints for KPI Q7.05 (P. Giáo vụ)
  * - Q7.05: "Tỷ lệ GV đạt chuẩn khối lượng giảng dạy" = GV đạt chuẩn / tổng GV × 100%
- * - Denominator ("tổng GV") integrates with institutional Base Metric TOTAL_LECTURERS
- *   (both on Excel upload when left blank or locked, and on quick manual entry).
  * Period cycle: Năm học (School Year, cycle_id = 7, e.g. SCHOOLYEAR_2025-2026).
  */
 @RestController
@@ -49,9 +47,6 @@ public class KpiQ705Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
-
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
 
     @PostConstruct
     public void initTable() {
@@ -131,7 +126,7 @@ public class KpiQ705Controller {
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So GV dat chuan khoi luong giang day (*)",
-                "Tong so GV (Tuy chon - lay tu So lieu nen)", "Ty le Q7.05 (%)", "Ghi chu"
+                "Tong so GV (*)", "Ty le Q7.05 (%)", "Ghi chu"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -151,9 +146,8 @@ public class KpiQ705Controller {
             info.setColumnWidth(0, 24000);
             String[] lines = {
                 "HUONG DAN SU DUNG BIEU MAU KPI Q7.05 (P. GIAO VU - CHU KY NAM HOC)",
-                "1. Nhap So GV dat chuan khoi luong giang day theo tung nam hoc.",
-                "2. Cot Tong so GV co the de trong de he thong tu dong lay tu So lieu nen TOTAL_LECTURERS da duoc TTKT duyet.",
-                "3. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI Q7.05."
+                "1. Nhap day du So GV dat chuan khoi luong giang day va Tong so GV (> 0) theo tung nam hoc.",
+                "2. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI Q7.05."
             };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -310,13 +304,10 @@ public class KpiQ705Controller {
 
             String periodCode = "SCHOOLYEAR_" + sy;
             Integer resolvedTotal = excelTotalLecturers;
-            if (kpiBaseMetricService != null) {
-                resolvedTotal = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, excelTotalLecturers);
-            }
 
             String label = "Năm học " + sy;
             if (resolvedTotal == null || resolvedTotal <= 0) {
-                errors.add(label + ": Chưa có Tổng số GV hợp lệ (vui lòng nhập vào cột Tổng số GV hoặc đợi TTKT phê duyệt Số liệu nền TOTAL_LECTURERS).");
+                errors.add(label + ": Vui lòng nhập Tổng số GV hợp lệ (> 0) vào cột Tổng số GV.");
                 continue;
             }
             if (qualifiedLecturers == null || qualifiedLecturers < 0 || qualifiedLecturers > resolvedTotal) {
@@ -353,9 +344,6 @@ public class KpiQ705Controller {
 
             Integer totalLecturers = payload.has("total_lecturers") && !payload.isNull("total_lecturers") && !payload.optString("total_lecturers").isBlank()
                     ? payload.optInt("total_lecturers", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalLecturers = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, totalLecturers);
-            }
             Integer qualifiedLecturers = payload.has("qualified_lecturers") && !payload.isNull("qualified_lecturers") && !payload.optString("qualified_lecturers").isBlank()
                     ? payload.optInt("qualified_lecturers", -1) : null;
 

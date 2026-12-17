@@ -2,6 +2,8 @@ package com.kpi;
 
 import jakarta.annotation.PostConstruct;
 import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -10,11 +12,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.SqlParameterValue;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.math.BigDecimal;
@@ -23,21 +26,22 @@ import java.nio.file.Paths;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * KpiT102Controller - Combined REST endpoints for KPI T1.02 & KPI T1.05
+ * KpiT102Controller - Standalone REST endpoints for KPI T1.02 (Phòng Giáo vụ)
  * - T1.02: "Tỷ lệ duy trì sinh viên qua các năm học" = Số SV tiếp tục học / Tổng SV đầu năm × 100%
- * - T1.05: "Tỷ lệ SV thôi học, bảo lưu" = Số SV thôi học, bảo lưu / Tổng SV đầu năm × 100%
- * Chu kỳ: Năm học (School Year, e.g. SCHOOLYEAR_2025-2026)
+ * Period cycle: Năm học (School Year, cycle_id = 7, e.g. SCHOOLYEAR_2025-2026).
  */
 @RestController
-@RequestMapping({"/api/kpi/t102", "/kpi/t102", "/api/kpi/t105", "/kpi/t105"})
+@RequestMapping({"/api/kpi/t102", "/kpi/t102"})
 public class KpiT102Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiT102Controller.class);
+    private static final String TEMPLATE_FILENAME = "mau_t102_duy_tri_sinh_vien.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -47,20 +51,20 @@ public class KpiT102Controller {
 
     @PostConstruct
     public void initTable() {
-        // Table dbo.kpi_t102_retention_data is managed via migrations V50 & V51.
+        // Table dbo.kpi_t102_retention_data is managed via migrations V50 & V89.
+    }
+
+    private Object toNVarChar(String val) {
+        return val == null ? null : new SqlParameterValue(Types.NVARCHAR, val);
     }
 
     private String normalizeSchoolYear(String raw) {
         if (raw == null) return null;
-        String clean = raw.trim();
-        Matcher m = Pattern.compile("(\\d{4})\\s*[-_–]\\s*(\\d{4})").matcher(clean);
-        if (m.find()) {
-            return m.group(1) + "-" + m.group(2);
-        }
-        return null;
+        Matcher m = Pattern.compile("(\\d{4})\\s*[-_–]\\s*(\\d{4})").matcher(raw.trim());
+        return m.find() ? (m.group(1) + "-" + m.group(2)) : null;
     }
 
-    private String normalizePeriod(String period, String fallbackSchoolYear) {
+    private String normalizePeriod(String period, String fallbackPeriodCode) {
         if (period != null && !period.trim().isEmpty()) {
             String sy = normalizeSchoolYear(period);
             if (sy != null) {
@@ -68,183 +72,130 @@ public class KpiT102Controller {
             }
             return period.trim().toUpperCase();
         }
-        if (fallbackSchoolYear != null) {
-            return "SCHOOLYEAR_" + fallbackSchoolYear;
+        if (fallbackPeriodCode != null && !fallbackPeriodCode.isEmpty()) {
+            return fallbackPeriodCode;
         }
         return "SCHOOLYEAR_2025-2026";
     }
 
-    private String normalizeKpiCode(String kpiCode) {
-        if (kpiCode != null && kpiCode.trim().equalsIgnoreCase("T1.05")) {
-            return "T1.05";
-        }
-        return "T1.02";
+    private String normalizeText(String s) {
+        if (s == null) return "";
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD);
+        return n.replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('đ', 'd')
+                .replace('Đ', 'D')
+                .toLowerCase(Locale.ROOT)
+                .trim();
     }
 
     // -------------------------------------------------------------------------
-    // 1. GET /kpi/t102/template & /kpi/t105/template
+    // 1. GET /kpi/t102/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate() {
         try {
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/mau_t102_t105_duy_tri_thoi_hoc.xlsx",
-                "public/templates/mau_t102_t105_duy_tri_thoi_hoc.xlsx"
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
+                "public/templates/" + TEMPLATE_FILENAME
             };
-
             for (String p : possiblePaths) {
                 File f = new File(p);
                 if (f.exists() && f.canRead()) {
                     byte[] data = Files.readAllBytes(Paths.get(p));
-                    HttpHeaders headers = new HttpHeaders();
-                    headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-                    headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"mau_t102_t105_duy_tri_thoi_hoc.xlsx\"");
-                    headers.setContentLength(data.length);
-                    return ResponseEntity.ok().headers(headers).body(data);
+                    return buildXlsxDownloadResponse(data);
                 }
             }
-            return ResponseEntity.notFound().build();
+            byte[] dynamicData = buildFallbackWorkbook();
+            return buildXlsxDownloadResponse(dynamicData);
         } catch (Exception e) {
-            log.error("Error downloading T1.02/T1.05 template", e);
+            log.error("Error downloading T1.02 template", e);
             return ResponseEntity.internalServerError().build();
         }
     }
 
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+        headers.setContentLength(data.length);
+        return ResponseEntity.ok().headers(headers).body(data);
+    }
+
+    private byte[] buildFallbackWorkbook() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
+
+            XSSFSheet sheet = wb.createSheet("T1.02 - Duy tri SV");
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI T1.02 - TY LE DUY TRI SINH VIEN QUA CAC NAM HOC");
+
+            Row hdr = sheet.createRow(3);
+            String[] headers = {
+                "STT", "Nam hoc (*)", "So SV tiep tuc hoc (*)",
+                "Tong SV dau nam (*)", "Ty le T1.02 (%)", "Ghi chu"
+            };
+            for (int i = 0; i < headers.length; i++) {
+                hdr.createCell(i).setCellValue(headers[i]);
+            }
+            for (int i = 0; i < years.length; i++) {
+                int rIdx = 4 + i;
+                Row r = sheet.createRow(rIdx);
+                r.createCell(0).setCellValue(i + 1);
+                r.createCell(1).setCellValue(years[i]);
+                int excelRow = rIdx + 1;
+                r.createCell(4).setCellFormula(
+                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
+                );
+            }
+
+            XSSFSheet info = wb.createSheet("Huong dan");
+            info.setColumnWidth(0, 24000);
+            String[] lines = {
+                "HUONG DAN SU DUNG BIEU MAU KPI T1.02 (P. GIAO VU - CHU KY NAM HOC)",
+                "1. Cong thuc: (So SV tiep tuc hoc / Tong SV dau nam) * 100%.",
+                "2. Nhap day du ca 2 cot: So SV tiep tuc hoc va Tong SV dau nam (> 0) theo tung nam hoc.",
+                "3. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI T1.02."
+            };
+            for (int i = 0; i < lines.length; i++) {
+                info.createRow(i).createCell(0).setCellValue(lines[i]);
+            }
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // 2. POST /kpi/t102/upload & /kpi/t105/upload
+    // 2. POST /kpi/t102/upload
     // -------------------------------------------------------------------------
-    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    public ResponseEntity<String> uploadRetentionData(
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> uploadExcel(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "kpi_code", defaultValue = "T1.02") String kpiCode,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
-
         JSONObject result = new JSONObject();
-        String activeKpi = normalizeKpiCode(kpiCode);
-
-        if (file == null || file.isEmpty()) {
-            result.put("status", "ERROR");
-            result.put("message", "Tệp Excel không được để trống.");
-            return ResponseEntity.badRequest().body(result.toString());
-        }
-
-        String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : "mau_t102_t105_duy_tri_thoi_hoc.xlsx";
-
-        try (InputStream is = file.getInputStream();
-             Workbook workbook = WorkbookFactory.create(is)) {
-
-            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
-            Sheet sheet = workbook.getNumberOfSheets() > 0 ? workbook.getSheetAt(0) : null;
-
-            if (sheet == null) {
+        try {
+            if (file == null || file.isEmpty()) {
                 result.put("status", "ERROR");
-                result.put("message", "Tệp Excel không chứa sheet dữ liệu hợp lệ.");
+                result.put("message", "Vui lòng chọn tệp Excel (.xlsx) hợp lệ.");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            // Locate header row (contains "Năm học")
-            int headerRowIdx = -1;
-            int colStt = 0;
-            int colYear = 1;
-            int colInitial = 2;
-            int colRetained = 3;
-            int colDropout = 4;
-            int colNotes = 8;
-
-            for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
-                Row row = sheet.getRow(r);
-                if (row == null) continue;
-                for (int c = 0; c < row.getLastCellNum(); c++) {
-                    String val = getCellString(row.getCell(c), evaluator).toLowerCase();
-                    if (val.contains("năm học")) {
-                        headerRowIdx = r;
-                        colYear = c;
-                        break;
-                    }
-                }
-                if (headerRowIdx >= 0) {
-                    for (int c = 0; c < row.getLastCellNum(); c++) {
-                        String val = getCellString(row.getCell(c), evaluator).toLowerCase();
-                        if (val.contains("stt")) colStt = c;
-                        else if (val.contains("đầu năm")) colInitial = c;
-                        else if (val.contains("tiếp tục")) colRetained = c;
-                        else if ((val.contains("thôi học") || val.contains("bảo lưu")) && !val.contains("tỷ lệ") && !val.contains("%")) colDropout = c;
-                        else if (val.contains("ghi chú")) colNotes = c;
-                    }
-                    break;
-                }
-            }
-
-            if (headerRowIdx < 0) {
-                headerRowIdx = 4; // Fallback to row 5 (0-based 4)
-            }
-
-            List<RetentionRow> parsedRows = new ArrayList<>();
-            List<String> validationErrors = new ArrayList<>();
+            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
             String batchId = UUID.randomUUID().toString();
 
-            for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
-                Row row = sheet.getRow(r);
-                if (row == null) continue;
+            Map<String, SummaryRecord> parsedMap = new LinkedHashMap<>();
+            List<String> validationErrors = new ArrayList<>();
 
-                String yearRaw = getCellString(row.getCell(colYear), evaluator);
-                String sttRaw = getCellString(row.getCell(colStt), evaluator);
-
-                if (sttRaw.toLowerCase().startsWith("ghi chú") || yearRaw.toLowerCase().startsWith("ghi chú")) {
-                    break;
+            try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
+                FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+                Sheet dataSheet = findDataSheet(workbook);
+                if (dataSheet == null) {
+                    result.put("status", "ERROR");
+                    result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho KPI T1.02.");
+                    return ResponseEntity.badRequest().body(result.toString());
                 }
-
-                String schoolYear = normalizeSchoolYear(yearRaw);
-                if (schoolYear == null) {
-                    continue;
-                }
-
-                String initialStr = getCellString(row.getCell(colInitial), evaluator);
-                String retainedStr = getCellString(row.getCell(colRetained), evaluator);
-                String dropoutStr = getCellString(row.getCell(colDropout), evaluator);
-                String notes = getCellString(row.getCell(colNotes), evaluator);
-
-                // Skip rows where all numeric inputs are blank
-                if (initialStr.isEmpty() && retainedStr.isEmpty() && dropoutStr.isEmpty()) {
-                    continue;
-                }
-
-                Integer initialVal = parseNonNegativeInt(row.getCell(colInitial), evaluator);
-                Integer retainedVal = parseNonNegativeInt(row.getCell(colRetained), evaluator);
-                Integer dropoutVal = dropoutStr.isEmpty() ? 0 : parseNonNegativeInt(row.getCell(colDropout), evaluator);
-                Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
-
-                if (initialVal == null || retainedVal == null || dropoutVal == null) {
-                    validationErrors.add("Năm học " + schoolYear + ": Số liệu SV đầu năm, tiếp tục học hoặc thôi học/bảo lưu không hợp lệ.");
-                    continue;
-                }
-                if (initialVal <= 0) {
-                    validationErrors.add("Năm học " + schoolYear + ": Tổng SV đầu năm phải > 0.");
-                    continue;
-                }
-                if (retainedVal + dropoutVal > initialVal) {
-                    validationErrors.add("Năm học " + schoolYear + ": Tổng SV tiếp tục học (" + retainedVal + ") + SV thôi học, bảo lưu (" + dropoutVal + ") vượt quá Tổng SV đầu năm (" + initialVal + ").");
-                    continue;
-                }
-
-                double retentionRate = Math.round(((double) retainedVal / initialVal) * 10000.0) / 100.0;
-                double dropoutRate = Math.round(((double) dropoutVal / initialVal) * 10000.0) / 100.0;
-
-                RetentionRow rr = new RetentionRow();
-                rr.rowOrder = sttVal != null ? sttVal : (parsedRows.size() + 1);
-                rr.schoolYear = schoolYear;
-                rr.periodCode = "SCHOOLYEAR_" + schoolYear;
-                rr.initialStudents = initialVal;
-                rr.retainedStudents = retainedVal;
-                rr.dropoutSuspendedStudents = dropoutVal;
-                rr.retentionRate = retentionRate;
-                rr.dropoutRate = dropoutRate;
-                rr.validationStatus = "OK";
-                rr.notes = notes;
-                rr.fileName = originalFilename;
-                rr.batchId = batchId;
-                parsedRows.add(rr);
+                parseSheet(dataSheet, evaluator, parsedMap, validationErrors);
             }
 
             if (!validationErrors.isEmpty()) {
@@ -254,116 +205,345 @@ public class KpiT102Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            if (parsedRows.isEmpty()) {
+            if (parsedMap.isEmpty()) {
                 result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel.");
+                result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong tệp Excel KPI T1.02.");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            for (RetentionRow rr : parsedRows) {
-                jdbcTemplate.update("DELETE FROM dbo.kpi_t102_retention_data WHERE school_year = ?", rr.schoolYear);
+            String lastPeriodCode = null;
+            for (SummaryRecord rec : parsedMap.values()) {
+                rec.fileName = originalFilename;
+                rec.batchId = batchId;
+                upsertRecord(rec, "EXCEL_UPLOAD", uploadedBy);
+                syncRecordToKpiDataPoints(rec, "EXCEL_UPLOAD", originalFilename);
+                lastPeriodCode = rec.periodCode;
             }
 
-            String insertSql = "INSERT INTO dbo.kpi_t102_retention_data " +
-                    "(period_code, school_year, row_order, initial_students, retained_students, dropout_suspended_students, " +
-                    "retention_rate, dropout_rate, validation_status, notes, file_name, uploaded_by, batch_id) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            invalidateKpiCache();
 
-            jdbcTemplate.batchUpdate(insertSql, new BatchPreparedStatementSetter() {
-                @Override
-                public void setValues(PreparedStatement ps, int i) throws SQLException {
-                    RetentionRow rr = parsedRows.get(i);
-                    ps.setString(1, rr.periodCode);
-                    ps.setString(2, rr.schoolYear);
-                    ps.setInt(3, rr.rowOrder);
-                    ps.setInt(4, rr.initialStudents);
-                    ps.setInt(5, rr.retainedStudents);
-                    ps.setInt(6, rr.dropoutSuspendedStudents);
-                    ps.setBigDecimal(7, BigDecimal.valueOf(rr.retentionRate));
-                    ps.setBigDecimal(8, BigDecimal.valueOf(rr.dropoutRate));
-                    ps.setString(9, rr.validationStatus);
-                    ps.setString(10, rr.notes);
-                    ps.setString(11, rr.fileName);
-                    if (uploadedBy != null) ps.setInt(12, uploadedBy);
-                    else ps.setNull(12, Types.INTEGER);
-                    ps.setString(13, rr.batchId);
-                }
-
-                @Override
-                public int getBatchSize() {
-                    return parsedRows.size();
-                }
-            });
-
-            // Sync both T1.02 and T1.05 to kpi_data_points for each uploaded school year
-            for (RetentionRow rr : parsedRows) {
-                String t102Note = String.format(
-                    "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d SV tiếp tục học → Tỷ lệ duy trì T1.02: %.2f%%.",
-                    originalFilename, rr.schoolYear, rr.retainedStudents, rr.initialStudents, rr.retentionRate
-                );
-                syncToKpiDataPoints("T1.02", rr.schoolYear, rr.periodCode, rr.retentionRate, t102Note);
-
-                String t105Note = String.format(
-                    "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d SV thôi học, bảo lưu → Tỷ lệ T1.05: %.2f%%.",
-                    originalFilename, rr.schoolYear, rr.dropoutSuspendedStudents, rr.initialStudents, rr.dropoutRate
-                );
-                syncToKpiDataPoints("T1.05", rr.schoolYear, rr.periodCode, rr.dropoutRate, t105Note);
-            }
-
-            if (kpiExtendService != null) {
-                try {
-                    kpiExtendService.invalidateKpisWithAssignmentsCache();
-                } catch (Exception ignore) {}
-            }
-
-            String targetPeriod = normalizePeriod(period, parsedRows.get(parsedRows.size() - 1).schoolYear);
-            JSONObject responsePayload = buildDataResponse(targetPeriod, activeKpi);
+            String targetPeriod = normalizePeriod(period, lastPeriodCode);
+            JSONObject responsePayload = buildDataResponse(targetPeriod);
             responsePayload.put("status", "SUCCESS");
-            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI T1.02 & T1.05 thành công (" + parsedRows.size() + " năm học).");
-            responsePayload.put("uploaded_count", parsedRows.size());
+            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI T1.02 thành công (" + parsedMap.size() + " năm học).");
+            responsePayload.put("uploaded_count", parsedMap.size());
             responsePayload.put("batch_id", batchId);
             responsePayload.put("file_name", originalFilename);
 
             return ResponseEntity.ok(responsePayload.toString());
-
         } catch (Exception e) {
-            log.error("Error processing T1.02/T1.05 Excel upload", e);
+            log.error("Error processing T1.02 Excel upload", e);
             result.put("status", "ERROR");
             result.put("message", "Lỗi đọc tệp Excel: " + e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
     }
 
+    private Sheet findDataSheet(Workbook wb) {
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String norm = normalizeText(wb.getSheetName(i));
+            if (norm.contains("huong dan") || norm.contains("huongdan")) continue;
+            if (norm.contains("t1.02") || norm.contains("t102") || norm.contains("duy tri") || norm.contains("tong hop")) {
+                return wb.getSheetAt(i);
+            }
+        }
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String norm = normalizeText(wb.getSheetName(i));
+            if (!norm.contains("huong dan") && !norm.contains("huongdan")) {
+                return wb.getSheetAt(i);
+            }
+        }
+        return null;
+    }
+
+    private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
+                            Map<String, SummaryRecord> parsedMap, List<String> errors) {
+        int headerRowIdx = -1;
+        int colStt = 0, colYear = 1, colRetained = 2, colInitial = 3, colNotes = 5;
+
+        for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            int foundYearCol = -1;
+            int foundMetricCol = -1;
+            for (int c = 0; c < row.getLastCellNum(); c++) {
+                String text = normalizeText(getCellString(row.getCell(c), evaluator));
+                if (text.isEmpty() || text.length() > 80) continue;
+                if (text.contains("nam hoc")) {
+                    foundYearCol = c;
+                } else if (text.contains("tiep tuc") || text.contains("dau nam") || text.contains("duy tri")) {
+                    foundMetricCol = c;
+                }
+            }
+            if (foundYearCol >= 0 && foundMetricCol >= 0) {
+                headerRowIdx = r;
+                for (int c = 0; c < row.getLastCellNum(); c++) {
+                    String h = normalizeText(getCellString(row.getCell(c), evaluator));
+                    if (h.equals("stt")) colStt = c;
+                    else if (h.contains("nam hoc")) colYear = c;
+                    else if (h.contains("dau nam") && !h.contains("ty le") && !h.contains("%")) colInitial = c;
+                    else if (h.contains("tiep tuc") && !h.contains("ty le") && !h.contains("%")) colRetained = c;
+                    else if (h.contains("ghi chu")) colNotes = c;
+                }
+                break;
+            }
+        }
+
+        if (headerRowIdx < 0) headerRowIdx = 3;
+
+        int order = 0;
+        for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+
+            String yearRaw = getCellString(row.getCell(colYear), evaluator);
+            String sy = normalizeSchoolYear(yearRaw);
+            if (sy == null) continue;
+
+            Integer retainedStudents = parseNonNegativeInt(row.getCell(colRetained), evaluator);
+            Integer initialStudents = parseNonNegativeInt(row.getCell(colInitial), evaluator);
+            String note = getCellString(row.getCell(colNotes), evaluator);
+
+            if (retainedStudents == null && initialStudents == null) {
+                continue;
+            }
+
+            String label = "Năm học " + sy;
+            if (initialStudents == null || initialStudents <= 0) {
+                errors.add(label + ": Vui lòng nhập Tổng SV đầu năm hợp lệ (> 0).");
+                continue;
+            }
+            if (retainedStudents == null || retainedStudents < 0 || retainedStudents > initialStudents) {
+                errors.add(label + ": Số SV tiếp tục học không hợp lệ (0 ≤ Số SV tiếp tục học ≤ Tổng SV đầu năm [" + initialStudents + "]).");
+                continue;
+            }
+
+            order++;
+            Integer stt = parseNonNegativeInt(row.getCell(colStt), evaluator);
+            String periodCode = "SCHOOLYEAR_" + sy;
+
+            SummaryRecord rec = new SummaryRecord();
+            rec.rowOrder = (stt != null && stt > 0) ? stt : order;
+            rec.periodCode = periodCode;
+            rec.schoolYear = sy;
+            rec.retainedStudents = retainedStudents;
+            rec.initialStudents = initialStudents;
+            rec.retentionRate = Math.round(((double) retainedStudents / initialStudents) * 10000.0) / 100.0;
+            rec.notes = note;
+            parsedMap.put(periodCode, rec);
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // 3. GET /kpi/t102/data & /kpi/t105/data
+    // 3. POST /kpi/t102/save (Quick Manual Entry)
     // -------------------------------------------------------------------------
-    @GetMapping("/data")
-    public ResponseEntity<String> getRetentionData(
-            @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "kpi_code", defaultValue = "T1.02") String kpiCode) {
+    @PostMapping(value = "/save", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> saveManual(@RequestBody String body) {
+        JSONObject res = new JSONObject();
+        try {
+            JSONObject payload = new JSONObject(body);
+            String periodCode = normalizePeriod(payload.optString("period", ""), null);
+            String sy = normalizeSchoolYear(periodCode);
+            String schoolYear = sy != null ? sy : "2025-2026";
+
+            Integer initialStudents = payload.has("initial_students") && !payload.isNull("initial_students") && !payload.optString("initial_students").isBlank()
+                    ? payload.optInt("initial_students", -1) : null;
+            Integer retainedStudents = payload.has("retained_students") && !payload.isNull("retained_students") && !payload.optString("retained_students").isBlank()
+                    ? payload.optInt("retained_students", -1) : null;
+
+            if (initialStudents == null || initialStudents <= 0 || retainedStudents == null || retainedStudents < 0 || retainedStudents > initialStudents) {
+                res.put("status", "ERROR");
+                res.put("message", "Số liệu T1.02 không hợp lệ: Tổng SV đầu năm > 0 và 0 ≤ Số SV tiếp tục học ≤ Tổng SV đầu năm.");
+                return ResponseEntity.badRequest().body(res.toString());
+            }
+
+            Integer uploadedBy = payload.has("uploaded_by") && !payload.isNull("uploaded_by") ? payload.optInt("uploaded_by") : null;
+            String batchId = UUID.randomUUID().toString();
+
+            SummaryRecord rec = new SummaryRecord();
+            rec.periodCode = periodCode;
+            rec.schoolYear = schoolYear;
+            rec.rowOrder = 1;
+            rec.retainedStudents = retainedStudents;
+            rec.initialStudents = initialStudents;
+            rec.retentionRate = Math.round(((double) retainedStudents / initialStudents) * 10000.0) / 100.0;
+            rec.notes = payload.optString("notes", "");
+            rec.fileName = "Nhập trực tiếp trên hệ thống";
+            rec.batchId = batchId;
+
+            upsertRecord(rec, "MANUAL_SUMMARY", uploadedBy);
+            syncRecordToKpiDataPoints(rec, "MANUAL_SUMMARY", null);
+            invalidateKpiCache();
+
+            JSONObject responsePayload = buildDataResponse(periodCode);
+            responsePayload.put("status", "SUCCESS");
+            responsePayload.put("message", "Đã lưu và đồng bộ số liệu KPI T1.02 thành công.");
+            return ResponseEntity.ok(responsePayload.toString());
+        } catch (Exception e) {
+            log.error("Error saving manual T1.02 data", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi lưu số liệu T1.02: " + e.getMessage());
+            return ResponseEntity.badRequest().body(res.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. GET /kpi/t102/data
+    // -------------------------------------------------------------------------
+    @GetMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> getData(@RequestParam(value = "period", required = false) String period) {
         try {
             String normalizedPeriod = normalizePeriod(period, null);
-            String activeKpi = normalizeKpiCode(kpiCode);
-            JSONObject response = buildDataResponse(normalizedPeriod, activeKpi);
+            JSONObject response = buildDataResponse(normalizedPeriod);
             response.put("status", "SUCCESS");
             return ResponseEntity.ok(response.toString());
         } catch (Exception e) {
-            log.error("Error fetching T1.02/T1.05 data", e);
+            log.error("Error fetching T1.02 data", e);
             JSONObject err = new JSONObject();
             err.put("status", "ERROR");
-            err.put("message", "Lỗi tải dữ liệu T1.02/T1.05: " + e.getMessage());
+            err.put("message", "Lỗi tải dữ liệu T1.02: " + e.getMessage());
             return ResponseEntity.internalServerError().body(err.toString());
         }
     }
 
-    private JSONObject buildDataResponse(String targetPeriod, String activeKpi) {
+    // -------------------------------------------------------------------------
+    // 5. DELETE /kpi/t102/data
+    // -------------------------------------------------------------------------
+    @DeleteMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteData(@RequestParam(value = "period", required = false) String period) {
         JSONObject res = new JSONObject();
-        res.put("kpi_code", activeKpi);
+        try {
+            String normalizedPeriod = normalizePeriod(period, null);
+            int deleted = jdbcTemplate.update("DELETE FROM dbo.kpi_t102_retention_data WHERE period_code = ?", normalizedPeriod);
+            res.put("status", "SUCCESS");
+            res.put("deleted", deleted);
+            res.put("period_code", normalizedPeriod);
+            return ResponseEntity.ok(res.toString());
+        } catch (Exception e) {
+            log.error("Error deleting T1.02 data", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi xóa dữ liệu T1.02: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(res.toString());
+        }
+    }
+
+    private void upsertRecord(SummaryRecord rec, String sourceMode, Integer uploadedBy) {
+        List<Map<String, Object>> existing = jdbcTemplate.queryForList(
+            "SELECT TOP 1 id FROM dbo.kpi_t102_retention_data WHERE period_code = ?",
+            rec.periodCode
+        );
+
+        if (!existing.isEmpty()) {
+            long id = ((Number) existing.get(0).get("id")).longValue();
+            jdbcTemplate.update(
+                "UPDATE dbo.kpi_t102_retention_data SET " +
+                "school_year = ?, row_order = ?, initial_students = ?, retained_students = ?, retention_rate = ?, " +
+                "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, " +
+                "uploaded_by = ?, updated_at = SYSDATETIME(), batch_id = ? " +
+                "WHERE id = ?",
+                ps -> {
+                    ps.setString(1, rec.schoolYear);
+                    ps.setInt(2, rec.rowOrder);
+                    ps.setInt(3, rec.initialStudents);
+                    ps.setInt(4, rec.retainedStudents);
+                    setNullableDecimal(ps, 5, rec.retentionRate);
+                    ps.setString(6, sourceMode);
+                    ps.setNString(7, rec.notes != null ? rec.notes : "");
+                    ps.setNString(8, rec.fileName);
+                    setNullableInt(ps, 9, uploadedBy);
+                    ps.setString(10, rec.batchId);
+                    ps.setLong(11, id);
+                }
+            );
+        } else {
+            jdbcTemplate.update(
+                "INSERT INTO dbo.kpi_t102_retention_data " +
+                "(period_code, school_year, row_order, initial_students, retained_students, retention_rate, " +
+                "source_mode, validation_status, notes, file_name, uploaded_by, batch_id) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, N'OK', ?, ?, ?, ?)",
+                ps -> {
+                    ps.setString(1, rec.periodCode);
+                    ps.setString(2, rec.schoolYear);
+                    ps.setInt(3, rec.rowOrder);
+                    ps.setInt(4, rec.initialStudents);
+                    ps.setInt(5, rec.retainedStudents);
+                    setNullableDecimal(ps, 6, rec.retentionRate);
+                    ps.setString(7, sourceMode);
+                    ps.setNString(8, rec.notes != null ? rec.notes : "");
+                    ps.setNString(9, rec.fileName);
+                    setNullableInt(ps, 10, uploadedBy);
+                    ps.setString(11, rec.batchId);
+                }
+            );
+        }
+    }
+
+    private void syncRecordToKpiDataPoints(SummaryRecord rec, String entrySource, String fileName) {
+        if (rec.retentionRate == null || rec.initialStudents == null || rec.retainedStudents == null) return;
+        String prefix = fileName != null ? String.format("[Từ tệp \"%s\"]: ", fileName) : "[Nhập trực tiếp]: ";
+        String note = String.format(
+            "%sNăm học %s có %,d / %,d SV tiếp tục học → Tỷ lệ duy trì T1.02: %.2f%%.",
+            prefix, rec.schoolYear, rec.retainedStudents, rec.initialStudents, rec.retentionRate
+        );
+        syncToKpiDataPoints(rec.periodCode, rec.schoolYear, rec.retentionRate, note, entrySource);
+    }
+
+    private void syncToKpiDataPoints(String periodCode, String schoolYear, double actualValue, String notes, String entrySource) {
+        try {
+            Integer kpiId = null;
+            try {
+                kpiId = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 kpi_id FROM dbo.kpi_definitions WHERE kpi_code = 'T1.02' AND (is_deleted = 0 OR is_deleted IS NULL)",
+                    Integer.class
+                );
+            } catch (Exception ignore) {}
+
+            if (kpiId == null) {
+                log.warn("KPI definition T1.02 not found in dbo.kpi_definitions; skipping kpi_data_points sync.");
+                return;
+            }
+
+            Integer periodId = null;
+            try {
+                periodId = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 period_id FROM dbo.period_instances WHERE cycle_id = 7 AND (period_code = ? OR period_code = ?)",
+                    Integer.class, periodCode, schoolYear
+                );
+            } catch (Exception ignore) {}
+
+            if (periodId == null) {
+                log.info("No matching period_id in dbo.period_instances for {} ({}); skipping kpi_data_points sync for T1.02.", periodCode, schoolYear);
+                return;
+            }
+
+            String checkSql = "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL ORDER BY data_id DESC";
+            List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(checkSql, kpiId, periodId);
+
+            if (!existingRows.isEmpty()) {
+                int dataId = ((Number) existingRows.get(0).get("data_id")).intValue();
+                jdbcTemplate.update(
+                    "UPDATE dbo.kpi_data_points SET actual_value = ?, updated_at = GETDATE(), notes = ?, entry_source = ?, updated_by_system = 'KpiT102Controller', is_auto_locked = 1 WHERE data_id = ?",
+                    actualValue, toNVarChar(notes), entrySource, dataId
+                );
+            } else {
+                jdbcTemplate.update(
+                    "INSERT INTO dbo.kpi_data_points (kpi_id, period_id, actual_value, updated_at, status_id, notes, entry_source, updated_by_system, is_auto_locked) VALUES (?, ?, ?, GETDATE(), 5, ?, ?, 'KpiT102Controller', 1)",
+                    kpiId, periodId, actualValue, toNVarChar(notes), entrySource
+                );
+            }
+        } catch (Exception e) {
+            log.warn("Could not sync KPI T1.02 ({}) to kpi_data_points: {}", periodCode, e.getMessage());
+        }
+    }
+
+    private JSONObject buildDataResponse(String targetPeriod) {
+        JSONObject res = new JSONObject();
+        res.put("kpi_code", "T1.02");
         res.put("active_period", targetPeriod);
 
         List<Map<String, Object>> dbRows = jdbcTemplate.queryForList(
-            "SELECT id, period_code, school_year, row_order, initial_students, retained_students, " +
-            "dropout_suspended_students, retention_rate, dropout_rate, validation_status, notes, file_name, batch_id, uploaded_at " +
+            "SELECT id, period_code, school_year, row_order, initial_students, retained_students, retention_rate, " +
+            "validation_status, notes, file_name, batch_id, uploaded_at " +
             "FROM dbo.kpi_t102_retention_data ORDER BY school_year ASC"
         );
 
@@ -377,22 +557,15 @@ public class KpiT102Controller {
         for (Map<String, Object> row : dbRows) {
             JSONObject jo = new JSONObject();
             String pCode = Objects.toString(row.get("period_code"), "");
-            String sy = Objects.toString(row.get("school_year"), "");
-            int initial = row.get("initial_students") != null ? ((Number) row.get("initial_students")).intValue() : 0;
-            int retained = row.get("retained_students") != null ? ((Number) row.get("retained_students")).intValue() : 0;
-            int dropout = row.get("dropout_suspended_students") != null ? ((Number) row.get("dropout_suspended_students")).intValue() : 0;
-            double rate = row.get("retention_rate") != null ? ((Number) row.get("retention_rate")).doubleValue() : 0.0;
-            double dRate = row.get("dropout_rate") != null ? ((Number) row.get("dropout_rate")).doubleValue() : 0.0;
-
             jo.put("id", row.get("id"));
             jo.put("period_code", pCode);
-            jo.put("school_year", sy);
+            jo.put("school_year", Objects.toString(row.get("school_year"), ""));
             jo.put("row_order", row.get("row_order"));
-            jo.put("initial_students", initial);
-            jo.put("retained_students", retained);
-            jo.put("dropout_suspended_students", dropout);
-            jo.put("retention_rate", rate);
-            jo.put("dropout_rate", dRate);
+
+            putNullableInt(jo, "initial_students", row.get("initial_students"));
+            putNullableInt(jo, "retained_students", row.get("retained_students"));
+            putNullableDouble(jo, "retention_rate", row.get("retention_rate"));
+
             jo.put("validation_status", Objects.toString(row.get("validation_status"), "OK"));
             jo.put("notes", Objects.toString(row.get("notes"), ""));
             jo.put("file_name", Objects.toString(row.get("file_name"), ""));
@@ -400,7 +573,7 @@ public class KpiT102Controller {
             jo.put("uploaded_at", row.get("uploaded_at") != null ? row.get("uploaded_at").toString() : "");
             rowsArr.put(jo);
 
-            if (pCode.equalsIgnoreCase(targetPeriod) || targetPeriod.contains(sy)) {
+            if (pCode.equalsIgnoreCase(targetPeriod)) {
                 activeRow = jo;
             }
             latestRow = jo;
@@ -411,34 +584,21 @@ public class KpiT102Controller {
 
         JSONObject selected = activeRow != null ? activeRow : latestRow;
         res.put("rows", rowsArr);
+
         if (selected != null) {
-            double t102Rate = selected.getDouble("retention_rate");
-            double t105Rate = selected.getDouble("dropout_rate");
-            double activeRate = "T1.05".equals(activeKpi) ? t105Rate : t102Rate;
-
+            Object rate = selected.opt("retention_rate");
             res.put("active_row", selected);
+            res.put("active_period_code", selected.getString("period_code"));
             res.put("active_school_year", selected.getString("school_year"));
-            res.put("active_t102_rate", t102Rate);
-            res.put("active_t105_rate", t105Rate);
-            res.put("active_rate", activeRate);
+            res.put("active_rate", rate != null ? rate : JSONObject.NULL);
 
-            if ("T1.05".equals(activeKpi)) {
+            if (rate != null && rate != JSONObject.NULL) {
+                String fileSrc = selected.optString("file_name", "Excel");
                 res.put("calc_note", String.format(
-                    "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d SV thôi học, bảo lưu → Tỷ lệ T1.05: %.2f%%.",
-                    selected.optString("file_name", "Excel"),
-                    selected.getString("school_year"),
-                    selected.getInt("dropout_suspended_students"),
-                    selected.getInt("initial_students"),
-                    t105Rate
-                ));
-            } else {
-                res.put("calc_note", String.format(
-                    "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d SV tiếp tục học → Tỷ lệ duy trì T1.02: %.2f%%.",
-                    selected.optString("file_name", "Excel"),
-                    selected.getString("school_year"),
-                    selected.getInt("retained_students"),
-                    selected.getInt("initial_students"),
-                    t102Rate
+                    "[Từ \"%s\"]: Năm học %s có %,d / %,d SV tiếp tục học → Tỷ lệ duy trì T1.02: %.2f%%.",
+                    fileSrc, selected.getString("school_year"),
+                    selected.optInt("retained_students", 0), selected.optInt("initial_students", 0),
+                    selected.optDouble("retention_rate", 0.0)
                 ));
             }
         } else {
@@ -452,48 +612,32 @@ public class KpiT102Controller {
         return res;
     }
 
-    private void syncToKpiDataPoints(String kpiCode, String schoolYear, String periodCode, double actualValue, String notes) {
-        try {
-            Integer kpiId = null;
+    private void invalidateKpiCache() {
+        if (kpiExtendService != null) {
             try {
-                kpiId = jdbcTemplate.queryForObject(
-                    "SELECT TOP 1 kpi_id FROM dbo.kpi_definitions WHERE kpi_code = ? AND (is_deleted = 0 OR is_deleted IS NULL)",
-                    Integer.class, kpiCode
-                );
+                kpiExtendService.invalidateKpisWithAssignmentsCache();
             } catch (Exception ignore) {}
-
-            if (kpiId == null) {
-                log.warn("KPI definition {} not found in dbo.kpi_definitions; skipping kpi_data_points sync.", kpiCode);
-                return;
-            }
-
-            Integer periodId = null;
-            try {
-                periodId = jdbcTemplate.queryForObject(
-                    "SELECT TOP 1 period_id FROM dbo.timeline WHERE period = ? OR period LIKE ?",
-                    Integer.class, periodCode, "%" + schoolYear + "%"
-                );
-            } catch (Exception ignore) {}
-
-            if (periodId == null) {
-                log.info("No matching period_id in dbo.timeline for {}; skipping kpi_data_points sync for {}.", periodCode, kpiCode);
-                return;
-            }
-
-            String checkSql = "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL ORDER BY data_id DESC";
-            List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(checkSql, kpiId, periodId);
-
-            if (!existingRows.isEmpty()) {
-                int dataId = ((Number) existingRows.get(0).get("data_id")).intValue();
-                String updateSql = "UPDATE dbo.kpi_data_points SET actual_value = ?, updated_at = GETDATE(), notes = ?, entry_source = 'EXCEL_UPLOAD', updated_by_system = 'KpiT102Controller', is_auto_locked = 1 WHERE data_id = ?";
-                jdbcTemplate.update(updateSql, actualValue, notes, dataId);
-            } else {
-                String insertSql = "INSERT INTO dbo.kpi_data_points (kpi_id, period_id, actual_value, updated_at, status_id, notes, entry_source, updated_by_system, is_auto_locked) VALUES (?, ?, ?, GETDATE(), 5, ?, 'EXCEL_UPLOAD', 'KpiT102Controller', 1)";
-                jdbcTemplate.update(insertSql, kpiId, periodId, actualValue, notes);
-            }
-        } catch (Exception e) {
-            log.warn("Could not sync KPI {} ({}) to kpi_data_points: {}", kpiCode, schoolYear, e.getMessage());
         }
+    }
+
+    private void setNullableInt(PreparedStatement ps, int idx, Integer val) throws SQLException {
+        if (val != null) ps.setInt(idx, val);
+        else ps.setNull(idx, Types.INTEGER);
+    }
+
+    private void setNullableDecimal(PreparedStatement ps, int idx, Double val) throws SQLException {
+        if (val != null) ps.setBigDecimal(idx, BigDecimal.valueOf(val));
+        else ps.setNull(idx, Types.DECIMAL);
+    }
+
+    private void putNullableInt(JSONObject jo, String key, Object val) {
+        if (val != null) jo.put(key, ((Number) val).intValue());
+        else jo.put(key, JSONObject.NULL);
+    }
+
+    private void putNullableDouble(JSONObject jo, String key, Object val) {
+        if (val != null) jo.put(key, ((Number) val).doubleValue());
+        else jo.put(key, JSONObject.NULL);
     }
 
     private String getCellString(Cell cell, FormulaEvaluator evaluator) {
@@ -505,8 +649,7 @@ public class KpiT102Controller {
                 case STRING -> cv.getStringValue().trim();
                 case NUMERIC -> {
                     double d = cv.getNumberValue();
-                    if (d == Math.floor(d)) yield String.valueOf((long) d);
-                    yield String.valueOf(d);
+                    yield (d == Math.floor(d)) ? String.valueOf((long) d) : String.valueOf(d);
                 }
                 case BOOLEAN -> String.valueOf(cv.getBooleanValue());
                 default -> "";
@@ -523,8 +666,7 @@ public class KpiT102Controller {
             if (cv == null) return null;
             if (cv.getCellType() == CellType.NUMERIC) {
                 double d = cv.getNumberValue();
-                if (d < 0) return null;
-                return (int) Math.round(d);
+                return d < 0 ? null : (int) Math.round(d);
             }
             if (cv.getCellType() == CellType.STRING) {
                 String s = cv.getStringValue().replaceAll("[,\\s]", "").trim();
@@ -538,16 +680,13 @@ public class KpiT102Controller {
         }
     }
 
-    private static class RetentionRow {
+    private static class SummaryRecord {
         int rowOrder;
-        String schoolYear;
         String periodCode;
-        int initialStudents;
-        int retainedStudents;
-        int dropoutSuspendedStudents;
-        double retentionRate;
-        double dropoutRate;
-        String validationStatus;
+        String schoolYear;
+        Integer retainedStudents;
+        Integer initialStudents;
+        Double retentionRate;
         String notes;
         String fileName;
         String batchId;

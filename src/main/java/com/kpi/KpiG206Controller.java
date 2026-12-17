@@ -33,9 +33,6 @@ import java.util.regex.Pattern;
 /**
  * KpiG206Controller - Dedicated REST endpoints for KPI G2.06 (P. QLKHCN & HTQT)
  * - G2.06: "Tỷ lệ GV tham gia hội thảo quốc tế" = GV tham dự / tổng GV × 100%
- * - Denominator ("tổng GV") integrates with institutional Base Metric TOTAL_LECTURERS
- *   (pre-filled on template download when approved, resolved on Excel upload when left blank or locked,
- *   and on quick manual entry).
  * Period cycle: Năm học (School Year, cycle_id = 7, e.g. SCHOOLYEAR_2025-2026).
  */
 @RestController
@@ -53,9 +50,6 @@ public class KpiG206Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
-
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
 
     @PostConstruct
     public void initTable() {
@@ -94,7 +88,7 @@ public class KpiG206Controller {
 
     // -------------------------------------------------------------------------
     // 1. GET /kpi/g206/template
-    //    Dynamically builds styled template with approved TOTAL_LECTURERS pre-filled
+    //    Dynamically builds styled Excel template for KPI G2.06
     // -------------------------------------------------------------------------
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate() {
@@ -220,15 +214,6 @@ public class KpiG206Controller {
             inputNumStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0"));
             applyThinBorders(inputNumStyle);
 
-            XSSFCellStyle baseMetricStyle = wb.createCellStyle();
-            baseMetricStyle.setFont(baseFont);
-            baseMetricStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 236, (byte) 253, (byte) 245}, null));
-            baseMetricStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-            baseMetricStyle.setAlignment(HorizontalAlignment.RIGHT);
-            baseMetricStyle.setVerticalAlignment(VerticalAlignment.CENTER);
-            baseMetricStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0"));
-            applyThinBorders(baseMetricStyle);
-
             XSSFCellStyle rateStyle = wb.createCellStyle();
             XSSFFont rateFont = wb.createFont();
             rateFont.setFontName("Calibri");
@@ -263,7 +248,7 @@ public class KpiG206Controller {
             Row r1 = sheet.createRow(1);
             r1.setHeightInPoints(20);
             Cell c1 = r1.createCell(0);
-            c1.setCellValue("Công thức: (GV tham dự ÷ Tổng GV) × 100% | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học | Tổng GV tự động lấy từ Số liệu nền TOTAL_LECTURERS");
+            c1.setCellValue("Công thức: (GV tham dự ÷ Tổng GV) × 100% | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
             c1.setCellStyle(subStyle);
             sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
 
@@ -276,7 +261,7 @@ public class KpiG206Controller {
                 "STT",
                 "Năm học (*)",
                 "Số GV tham gia hội thảo quốc tế (*)",
-                "Tổng số GV (Tùy chọn — lấy từ Số liệu nền)",
+                "Tổng số GV (*)",
                 "Tỷ lệ G2.06 (%)",
                 "Ghi chú"
             };
@@ -286,7 +271,7 @@ public class KpiG206Controller {
                 hc.setCellStyle(headerStyle);
             }
 
-            // Rows 5..9: School years with approved TOTAL_LECTURERS pre-filled if available
+            // Rows 5..9: School years
             for (int i = 0; i < TEMPLATE_SCHOOL_YEARS.length; i++) {
                 String sy = TEMPLATE_SCHOOL_YEARS[i];
                 int rIdx = 4 + i;
@@ -306,41 +291,17 @@ public class KpiG206Controller {
                 partCell.setCellStyle(inputNumStyle);
 
                 Cell totalCell = r.createCell(3);
-                totalCell.setCellStyle(baseMetricStyle);
-                if (kpiBaseMetricService != null) {
-                    Optional<KpiBaseMetricService.ApprovedBaseMetric> bm =
-                        kpiBaseMetricService.getApprovedMetric("TOTAL_LECTURERS", "SCHOOLYEAR_" + sy);
-                    if (bm.isPresent() && bm.get().intValue() > 0) {
-                        totalCell.setCellValue(bm.get().intValue());
-                    }
-                }
+                totalCell.setCellStyle(inputNumStyle);
 
                 Cell rateCell = r.createCell(4);
                 rateCell.setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),IF(ISNUMBER(C" + excelRow + "),\"Tính từ Số liệu nền\",\"\"))"
+                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
                 );
                 rateCell.setCellStyle(rateStyle);
 
                 Cell noteCell = r.createCell(5);
                 noteCell.setCellStyle(noteInputStyle);
             }
-
-            // Footnote
-            int noteRowIdx = 4 + TEMPLATE_SCHOOL_YEARS.length + 1;
-            Row fnRow = sheet.createRow(noteRowIdx);
-            fnRow.setHeightInPoints(28);
-            Cell fnCell = fnRow.createCell(0);
-            fnCell.setCellValue("Lưu ý: Cột D (Tổng số GV) tự động điền từ Số liệu nền TOTAL_LECTURERS đã được TT KT&ĐBCLGD phê duyệt (hoặc để trống để hệ thống tự áp dụng khi tải lên).");
-            XSSFCellStyle fnStyle = wb.createCellStyle();
-            XSSFFont fnFont = wb.createFont();
-            fnFont.setFontName("Calibri");
-            fnFont.setItalic(true);
-            fnFont.setFontHeightInPoints((short) 9);
-            fnFont.setColor(new XSSFColor(new byte[]{(byte) 4, (byte) 120, (byte) 87}, null));
-            fnStyle.setFont(fnFont);
-            fnStyle.setWrapText(true);
-            fnCell.setCellStyle(fnStyle);
-            sheet.addMergedRegion(new CellRangeAddress(noteRowIdx, noteRowIdx, 0, 5));
 
             // Sheet 2: Instructions
             XSSFSheet info = wb.createSheet("Hướng dẫn");
@@ -350,9 +311,8 @@ public class KpiG206Controller {
                 "",
                 "1. Tên chỉ số: G2.06 — Tỷ lệ GV tham gia hội thảo quốc tế (%).",
                 "2. Công thức tính: (Số GV tham gia hội thảo quốc tế ÷ Tổng số GV) × 100%.",
-                "3. Nhập Số GV tham gia hội thảo quốc tế theo từng năm học vào Cột C (ô màu vàng).",
-                "4. Cột D (Tổng số GV) tự động điền sẵn từ Số liệu nền TOTAL_LECTURERS đã được TTKT phê duyệt; có thể để trống để hệ thống tự lấy khi tải lên.",
-                "5. Tải lên tệp Excel đã điền để hệ thống tự động tính tỷ lệ % và đồng bộ KPI G2.06."
+                "3. Nhập đầy đủ cả 2 cột màu vàng theo từng năm học: Cột C (Số GV tham gia hội thảo quốc tế) và Cột D (Tổng số GV > 0).",
+                "4. Tải lên tệp Excel đã điền để hệ thống tự động tính tỷ lệ % và đồng bộ KPI G2.06."
             };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -503,23 +463,19 @@ public class KpiG206Controller {
             Integer excelTotalLecturers = parseNonNegativeInt(row.getCell(colTotal), evaluator);
             String note = getCellString(row.getCell(colNotes), evaluator);
 
-            // Skip rows where the numerator wasn't entered at all (even if col D was pre-filled with base metric)
-            if (participatingLecturers == null) {
+            if (participatingLecturers == null && excelTotalLecturers == null) {
                 continue;
             }
 
             String periodCode = "SCHOOLYEAR_" + sy;
             Integer resolvedTotal = excelTotalLecturers;
-            if (kpiBaseMetricService != null) {
-                resolvedTotal = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, excelTotalLecturers);
-            }
 
             String label = "Năm học " + sy;
             if (resolvedTotal == null || resolvedTotal <= 0) {
-                errors.add(label + ": Chưa có Tổng số GV hợp lệ (vui lòng nhập vào cột Tổng số GV hoặc đợi TTKT phê duyệt Số liệu nền TOTAL_LECTURERS).");
+                errors.add(label + ": Vui lòng nhập Tổng số GV hợp lệ (> 0) vào cột Tổng số GV.");
                 continue;
             }
-            if (participatingLecturers < 0 || participatingLecturers > resolvedTotal) {
+            if (participatingLecturers == null || participatingLecturers < 0 || participatingLecturers > resolvedTotal) {
                 errors.add(label + ": Số GV tham gia hội thảo quốc tế không hợp lệ (0 ≤ Số GV tham dự ≤ Tổng số GV [" + resolvedTotal + "]).");
                 continue;
             }
@@ -553,9 +509,6 @@ public class KpiG206Controller {
 
             Integer totalLecturers = payload.has("total_lecturers") && !payload.isNull("total_lecturers") && !payload.optString("total_lecturers").isBlank()
                     ? payload.optInt("total_lecturers", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalLecturers = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, totalLecturers);
-            }
             Integer participatingLecturers = payload.has("participating_lecturers") && !payload.isNull("participating_lecturers") && !payload.optString("participating_lecturers").isBlank()
                     ? payload.optInt("participating_lecturers", -1) : null;
 

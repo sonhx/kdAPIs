@@ -63,9 +63,6 @@ public class KpiG204Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
-
     private Object toNVarChar(String val) {
         return val == null ? null : new SqlParameterValue(Types.NVARCHAR, val);
     }
@@ -1093,23 +1090,6 @@ public class KpiG204Controller {
             deptsArr.put(buildDepartmentJson(oid, sc, subByOrg.get(oid), prevByOrg.get(oid), true));
         }
 
-        // Institutional base metric FULLTIME_LECTURERS soft sanity check
-        Integer institutionalFulltime = null;
-        if (kpiBaseMetricService != null) {
-            try {
-                institutionalFulltime = kpiBaseMetricService.getApprovedMetric("FULLTIME_LECTURERS", periodCode)
-                    .map(KpiBaseMetricService.ApprovedBaseMetric::intValue)
-                    .orElse(null);
-            } catch (Exception ignore) {}
-        }
-        String sanityWarning = null;
-        if (institutionalFulltime != null && institutionalFulltime > 0 && agg.totalFulltime > institutionalFulltime) {
-            sanityWarning = String.format(
-                "Cảnh báo đối chiếu: Tổng GV cơ hữu cộng dồn từ các Khoa (%,d GV) đang vượt Số liệu nền toàn Học viện FULLTIME_LECTURERS (%,d GV). Vui lòng kiểm tra lại số liệu các Khoa.",
-                agg.totalFulltime, institutionalFulltime
-            );
-        }
-
         JSONObject summary = new JSONObject();
         summary.put("period_code", periodCode);
         summary.put("school_year", agg.schoolYear);
@@ -1128,8 +1108,6 @@ public class KpiG204Controller {
         summary.put("publish_mode", agg.publishMode != null ? agg.publishMode : "");
         summary.put("finalized_by_name", agg.finalizedByName != null ? agg.finalizedByName : "");
         summary.put("finalized_at", agg.finalizedAt != null ? agg.finalizedAt : "");
-        summary.put("institutional_fulltime_base_metric", institutionalFulltime != null ? institutionalFulltime : JSONObject.NULL);
-        summary.put("sanity_warning", sanityWarning != null ? sanityWarning : JSONObject.NULL);
 
         if (agg.aggregatedRate != null) {
             String tag = agg.isPublished

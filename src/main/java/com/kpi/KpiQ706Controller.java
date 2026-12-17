@@ -48,9 +48,6 @@ public class KpiQ706Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
-
     @PostConstruct
     public void initTable() {
         // Table dbo.kpi_q706_task_completion_summary is managed via migration V67.
@@ -345,9 +342,6 @@ public class KpiQ706Controller {
 
             Integer totalEmployees = payload.has("total_employees") && !payload.isNull("total_employees") && !payload.optString("total_employees").isBlank()
                     ? payload.optInt("total_employees", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalEmployees = kpiBaseMetricService.resolveDenominator("TOTAL_EMPLOYEES", periodCode, totalEmployees);
-            }
             Integer completedEmployees = payload.has("completed_employees") && !payload.isNull("completed_employees") && !payload.optString("completed_employees").isBlank()
                     ? payload.optInt("completed_employees", -1) : null;
 

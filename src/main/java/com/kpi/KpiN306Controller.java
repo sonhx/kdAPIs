@@ -33,9 +33,6 @@ import java.util.regex.Pattern;
 /**
  * KpiN306Controller - Dedicated REST endpoints for manual/Excel input of KPI N3.06 (P. QLKHCN & HTQT)
  * - N3.06: "Tỷ lệ giảng viên có công trình được trích dẫn" = GV có bài trích dẫn / tổng GV × 100%
- * - Denominator ("tổng GV") integrates with institutional Base Metric TOTAL_LECTURERS
- *   (pre-filled on template download when approved, resolved on Excel upload when left blank or locked,
- *   and on quick manual entry).
  * - Manual/Excel entries lock the period (is_auto_locked = 1) so automated OpenAlex sync will not overwrite them.
  * Period cycle: Năm học (School Year, cycle_id = 7, e.g. SCHOOLYEAR_2025-2026).
  */
@@ -54,9 +51,6 @@ public class KpiN306Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
-
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
 
     @PostConstruct
     public void initTable() {
@@ -95,7 +89,7 @@ public class KpiN306Controller {
 
     // -------------------------------------------------------------------------
     // 1. GET /kpi/n306/template
-    //    Dynamically builds styled template with approved TOTAL_LECTURERS pre-filled
+    //    Dynamically builds styled Excel template for KPI N3.06
     // -------------------------------------------------------------------------
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate() {
@@ -221,15 +215,6 @@ public class KpiN306Controller {
             inputNumStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0"));
             applyThinBorders(inputNumStyle);
 
-            XSSFCellStyle baseMetricStyle = wb.createCellStyle();
-            baseMetricStyle.setFont(baseFont);
-            baseMetricStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 236, (byte) 253, (byte) 245}, null));
-            baseMetricStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-            baseMetricStyle.setAlignment(HorizontalAlignment.RIGHT);
-            baseMetricStyle.setVerticalAlignment(VerticalAlignment.CENTER);
-            baseMetricStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0"));
-            applyThinBorders(baseMetricStyle);
-
             XSSFCellStyle rateStyle = wb.createCellStyle();
             XSSFFont rateFont = wb.createFont();
             rateFont.setFontName("Calibri");
@@ -264,7 +249,7 @@ public class KpiN306Controller {
             Row r1 = sheet.createRow(1);
             r1.setHeightInPoints(20);
             Cell c1 = r1.createCell(0);
-            c1.setCellValue("Công thức: (GV có bài trích dẫn ÷ Tổng GV) × 100% | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học | Tổng GV tự động lấy từ Số liệu nền TOTAL_LECTURERS");
+            c1.setCellValue("Công thức: (GV có bài trích dẫn ÷ Tổng GV) × 100% | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
             c1.setCellStyle(subStyle);
             sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
 
@@ -277,7 +262,7 @@ public class KpiN306Controller {
                 "STT",
                 "Năm học (*)",
                 "Số GV có công trình được trích dẫn (*)",
-                "Tổng số GV (Tùy chọn — lấy từ Số liệu nền)",
+                "Tổng số GV (*)",
                 "Tỷ lệ N3.06 (%)",
                 "Ghi chú"
             };
@@ -287,7 +272,7 @@ public class KpiN306Controller {
                 hc.setCellStyle(headerStyle);
             }
 
-            // Rows 5..9: School years with approved TOTAL_LECTURERS pre-filled if available
+            // Rows 5..9: School years
             for (int i = 0; i < TEMPLATE_SCHOOL_YEARS.length; i++) {
                 String sy = TEMPLATE_SCHOOL_YEARS[i];
                 int rIdx = 4 + i;
@@ -307,41 +292,17 @@ public class KpiN306Controller {
                 citedCell.setCellStyle(inputNumStyle);
 
                 Cell totalCell = r.createCell(3);
-                totalCell.setCellStyle(baseMetricStyle);
-                if (kpiBaseMetricService != null) {
-                    Optional<KpiBaseMetricService.ApprovedBaseMetric> bm =
-                        kpiBaseMetricService.getApprovedMetric("TOTAL_LECTURERS", "SCHOOLYEAR_" + sy);
-                    if (bm.isPresent() && bm.get().intValue() > 0) {
-                        totalCell.setCellValue(bm.get().intValue());
-                    }
-                }
+                totalCell.setCellStyle(inputNumStyle);
 
                 Cell rateCell = r.createCell(4);
                 rateCell.setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),IF(ISNUMBER(C" + excelRow + "),\"Tính từ Số liệu nền\",\"\"))"
+                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
                 );
                 rateCell.setCellStyle(rateStyle);
 
                 Cell noteCell = r.createCell(5);
                 noteCell.setCellStyle(noteInputStyle);
             }
-
-            // Footnote
-            int noteRowIdx = 4 + TEMPLATE_SCHOOL_YEARS.length + 1;
-            Row fnRow = sheet.createRow(noteRowIdx);
-            fnRow.setHeightInPoints(28);
-            Cell fnCell = fnRow.createCell(0);
-            fnCell.setCellValue("Lưu ý: Cột D (Tổng số GV) tự động điền từ Số liệu nền TOTAL_LECTURERS đã được TT KT&ĐBCLGD phê duyệt (hoặc để trống để hệ thống tự áp dụng khi tải lên).");
-            XSSFCellStyle fnStyle = wb.createCellStyle();
-            XSSFFont fnFont = wb.createFont();
-            fnFont.setFontName("Calibri");
-            fnFont.setItalic(true);
-            fnFont.setFontHeightInPoints((short) 9);
-            fnFont.setColor(new XSSFColor(new byte[]{(byte) 4, (byte) 120, (byte) 87}, null));
-            fnStyle.setFont(fnFont);
-            fnStyle.setWrapText(true);
-            fnCell.setCellStyle(fnStyle);
-            sheet.addMergedRegion(new CellRangeAddress(noteRowIdx, noteRowIdx, 0, 5));
 
             // Sheet 2: Instructions
             XSSFSheet info = wb.createSheet("Hướng dẫn");
@@ -351,9 +312,8 @@ public class KpiN306Controller {
                 "",
                 "1. Tên chỉ số: N3.06 — Tỷ lệ giảng viên có công trình được trích dẫn (%).",
                 "2. Công thức tính: (Số GV có bài trích dẫn ÷ Tổng số GV) × 100%.",
-                "3. Nhập Số GV có công trình được trích dẫn theo từng năm học vào Cột C (ô màu vàng).",
-                "4. Cột D (Tổng số GV) tự động điền sẵn từ Số liệu nền TOTAL_LECTURERS đã được TTKT phê duyệt; có thể để trống để hệ thống tự lấy khi tải lên.",
-                "5. Tải lên tệp Excel đã điền để hệ thống tự động tính tỷ lệ %, đồng bộ KPI N3.06 và khóa ghi đè từ đồng bộ tự động OpenAlex cho năm học tương ứng."
+                "3. Nhập đầy đủ cả 2 cột màu vàng theo từng năm học: Cột C (Số GV có công trình được trích dẫn) và Cột D (Tổng số GV > 0).",
+                "4. Tải lên tệp Excel đã điền để hệ thống tự động tính tỷ lệ %, đồng bộ KPI N3.06 và khóa ghi đè từ đồng bộ tự động OpenAlex cho năm học tương ứng."
             };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -504,23 +464,19 @@ public class KpiN306Controller {
             Integer excelTotalLecturers = parseNonNegativeInt(row.getCell(colTotal), evaluator);
             String note = getCellString(row.getCell(colNotes), evaluator);
 
-            // Skip rows where the numerator wasn't entered at all (even if col D was pre-filled with base metric)
-            if (citedLecturers == null) {
+            if (citedLecturers == null && excelTotalLecturers == null) {
                 continue;
             }
 
             String periodCode = "SCHOOLYEAR_" + sy;
             Integer resolvedTotal = excelTotalLecturers;
-            if (kpiBaseMetricService != null) {
-                resolvedTotal = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, excelTotalLecturers);
-            }
 
             String label = "Năm học " + sy;
             if (resolvedTotal == null || resolvedTotal <= 0) {
-                errors.add(label + ": Chưa có Tổng số GV hợp lệ (vui lòng nhập vào cột Tổng số GV hoặc đợi TTKT phê duyệt Số liệu nền TOTAL_LECTURERS).");
+                errors.add(label + ": Vui lòng nhập Tổng số GV hợp lệ (> 0) vào cột Tổng số GV.");
                 continue;
             }
-            if (citedLecturers < 0 || citedLecturers > resolvedTotal) {
+            if (citedLecturers == null || citedLecturers < 0 || citedLecturers > resolvedTotal) {
                 errors.add(label + ": Số GV có công trình được trích dẫn không hợp lệ (0 ≤ Số GV trích dẫn ≤ Tổng số GV [" + resolvedTotal + "]).");
                 continue;
             }
@@ -554,9 +510,6 @@ public class KpiN306Controller {
 
             Integer totalLecturers = payload.has("total_lecturers") && !payload.isNull("total_lecturers") && !payload.optString("total_lecturers").isBlank()
                     ? payload.optInt("total_lecturers", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalLecturers = kpiBaseMetricService.resolveDenominator("TOTAL_LECTURERS", periodCode, totalLecturers);
-            }
             Integer citedLecturers = payload.has("cited_lecturers") && !payload.isNull("cited_lecturers") && !payload.optString("cited_lecturers").isBlank()
                     ? payload.optInt("cited_lecturers", -1) : null;
 

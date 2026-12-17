@@ -33,8 +33,6 @@ import java.util.regex.Pattern;
 /**
  * KpiG201Controller - Dedicated REST endpoints for KPI G2.01
  * - G2.01: "Tỷ lệ GV có trình độ tiến sĩ" = Số GV tiến sĩ / tổng GV cơ hữu × 100%
- * - Denominator ("tổng GV cơ hữu") integrates with institutional Base Metric FULLTIME_LECTURERS
- *   (both on Excel upload when left blank or locked, and on quick manual entry).
  * Period cycle: Năm học (School Year, cycle_id = 7, e.g. SCHOOLYEAR_2025-2026).
  */
 @RestController
@@ -49,9 +47,6 @@ public class KpiG201Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
-
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
 
     @PostConstruct
     public void initTable() {
@@ -131,7 +126,7 @@ public class KpiG201Controller {
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So GV co trinh do tien si (*)",
-                "Tong GV co huu (Tuy chon - lay tu So lieu nen)", "Ty le G2.01 (%)", "Ghi chu"
+                "Tong GV co huu (*)", "Ty le G2.01 (%)", "Ghi chu"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -151,9 +146,8 @@ public class KpiG201Controller {
             info.setColumnWidth(0, 24000);
             String[] lines = {
                 "HUONG DAN SU DUNG BIEU MAU KPI G2.01 (CHU KY NAM HOC)",
-                "1. Nhap So GV co trinh do tien si theo tung nam hoc.",
-                "2. Cot Tong GV co huu co the de trong de he thong tu dong lay tu So lieu nen FULLTIME_LECTURERS da duoc TTKT duyet.",
-                "3. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI G2.01."
+                "1. Nhap day du So GV co trinh do tien si va Tong GV co huu (> 0) theo tung nam hoc.",
+                "2. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI G2.01."
             };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -310,13 +304,10 @@ public class KpiG201Controller {
 
             String periodCode = "SCHOOLYEAR_" + sy;
             Integer resolvedTotal = excelTotalFulltime;
-            if (kpiBaseMetricService != null) {
-                resolvedTotal = kpiBaseMetricService.resolveDenominator("FULLTIME_LECTURERS", periodCode, excelTotalFulltime);
-            }
 
             String label = "Năm học " + sy;
             if (resolvedTotal == null || resolvedTotal <= 0) {
-                errors.add(label + ": Chưa có Tổng GV cơ hữu hợp lệ (vui lòng nhập vào cột Tổng GV cơ hữu hoặc đợi TTKT phê duyệt Số liệu nền FULLTIME_LECTURERS).");
+                errors.add(label + ": Vui lòng nhập Tổng GV cơ hữu hợp lệ (> 0) vào cột Tổng GV cơ hữu.");
                 continue;
             }
             if (phdLecturers == null || phdLecturers < 0 || phdLecturers > resolvedTotal) {
@@ -353,9 +344,6 @@ public class KpiG201Controller {
 
             Integer totalFulltimeLecturers = payload.has("total_fulltime_lecturers") && !payload.isNull("total_fulltime_lecturers") && !payload.optString("total_fulltime_lecturers").isBlank()
                     ? payload.optInt("total_fulltime_lecturers", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalFulltimeLecturers = kpiBaseMetricService.resolveDenominator("FULLTIME_LECTURERS", periodCode, totalFulltimeLecturers);
-            }
             Integer phdLecturers = payload.has("phd_lecturers") && !payload.isNull("phd_lecturers") && !payload.optString("phd_lecturers").isBlank()
                     ? payload.optInt("phd_lecturers", -1) : null;
 

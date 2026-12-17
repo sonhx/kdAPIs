@@ -28,9 +28,6 @@ public class KpiG201CalculationService {
     @Autowired
     private PersonnelSyncScheduler personnelSyncScheduler;
 
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
-
 	/*@jakarta.annotation.PostConstruct
 	public void initTableSchema() {
 	    java.util.concurrent.CompletableFuture.runAsync(() -> {
@@ -144,16 +141,7 @@ public class KpiG201CalculationService {
             int periodId = kpiExtendService.getOrCreatePeriodInstance(cycleId, cycleType, refDate);
 
             // 2. Count total active lecturers and PhD lecturers from personnel table
-            // Prefer TTKT-approved FULLTIME_LECTURERS base metric when available
-            int totalLecturers = 0;
-            if (kpiBaseMetricService != null) {
-                totalLecturers = kpiBaseMetricService.getApprovedMetricForDate("FULLTIME_LECTURERS", refDate)
-                    .map(KpiBaseMetricService.ApprovedBaseMetric::intValue)
-                    .orElse(0);
-            }
-            if (totalLecturers <= 0) {
-                totalLecturers = personnelSyncScheduler != null ? personnelSyncScheduler.getLecturerCount(false) : 0;
-            }
+            int totalLecturers = personnelSyncScheduler != null ? personnelSyncScheduler.getLecturerCount(false) : 0;
             int phdLecturers = personnelSyncScheduler != null ? personnelSyncScheduler.getPhdLecturerCount(false) : 0;
 
             if (totalLecturers == 0) {

@@ -33,9 +33,6 @@ import java.util.regex.Pattern;
 /**
  * KpiG205Controller - Dedicated REST endpoints for manual/Excel input of KPI G2.05 (P. QLKHCN & HTQT)
  * - G2.05: "Số bài báo bình quân mỗi GV" = Tổng bài báo / tổng GV cơ hữu (làm tròn 1 chữ số thập phân)
- * - Denominator ("tổng GV cơ hữu") integrates with institutional Base Metric FULLTIME_LECTURERS
- *   (pre-filled on template download when approved, resolved on Excel upload when left blank or locked,
- *   and on quick manual entry).
  * - Manual/Excel entries lock the period (is_auto_locked = 1) so automated OpenAlex sync will not overwrite them.
  * Period cycle: Năm học (School Year, cycle_id = 7, e.g. SCHOOLYEAR_2025-2026).
  */
@@ -54,9 +51,6 @@ public class KpiG205Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
-
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
 
     @PostConstruct
     public void initTable() {
@@ -99,7 +93,7 @@ public class KpiG205Controller {
 
     // -------------------------------------------------------------------------
     // 1. GET /kpi/g205/template
-    //    Dynamically builds styled template with approved FULLTIME_LECTURERS pre-filled
+    //    Dynamically builds styled Excel template for KPI G2.05
     // -------------------------------------------------------------------------
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate() {
@@ -153,7 +147,7 @@ public class KpiG205Controller {
             XSSFSheet sheet = wb.createSheet("G2.05 - Tong so bai bao");
             sheet.createFreezePane(0, 4);
 
-            int[] widths = {8 * 256, 20 * 256, 32 * 256, 40 * 256};
+            int[] widths = {8 * 256, 18 * 256, 28 * 256, 28 * 256, 26 * 256, 36 * 256};
             for (int i = 0; i < widths.length; i++) {
                 sheet.setColumnWidth(i, widths[i]);
             }
@@ -226,6 +220,20 @@ public class KpiG205Controller {
             inputNumStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0"));
             applyThinBorders(inputNumStyle);
 
+            XSSFCellStyle ratioStyle = wb.createCellStyle();
+            XSSFFont ratioFont = wb.createFont();
+            ratioFont.setFontName("Calibri");
+            ratioFont.setBold(true);
+            ratioFont.setFontHeightInPoints((short) 10);
+            ratioFont.setColor(new XSSFColor(new byte[]{(byte) 29, (byte) 78, (byte) 216}, null));
+            ratioStyle.setFont(ratioFont);
+            ratioStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 239, (byte) 246, (byte) 255}, null));
+            ratioStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            ratioStyle.setAlignment(HorizontalAlignment.RIGHT);
+            ratioStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            ratioStyle.setDataFormat(wb.createDataFormat().getFormat("0.0"));
+            applyThinBorders(ratioStyle);
+
             XSSFCellStyle noteInputStyle = wb.createCellStyle();
             noteInputStyle.setFont(baseFont);
             noteInputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 249, (byte) 195}, null));
@@ -238,27 +246,29 @@ public class KpiG205Controller {
             Row r0 = sheet.createRow(0);
             r0.setHeightInPoints(28);
             Cell c0 = r0.createCell(0);
-            c0.setCellValue("KÊ KHAI TỔNG SỐ BÀI BÁO KHOA HỌC (KPI G2.05)");
+            c0.setCellValue("KÊ KHAI KPI G2.05 — SỐ BÀI BÁO BÌNH QUÂN MỖI GIẢNG VIÊN");
             c0.setCellStyle(titleStyle);
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
 
             // Row 2: Subtitle
             Row r1 = sheet.createRow(1);
             r1.setHeightInPoints(22);
             Cell c1 = r1.createCell(0);
-            c1.setCellValue("Chỉ số G2.05: Số bài báo bình quân mỗi GV | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
+            c1.setCellValue("Công thức: Tổng số bài báo ÷ Tổng GV cơ hữu (làm tròn 1 chữ số thập phân) | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
             c1.setCellStyle(subStyle);
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
 
             sheet.createRow(2).setHeightInPoints(8);
 
             // Row 4: Headers
             Row hdr = sheet.createRow(3);
-            hdr.setHeightInPoints(30);
+            hdr.setHeightInPoints(32);
             String[] headers = {
                 "STT",
                 "Năm học (*)",
                 "Tổng số bài báo (*)",
+                "Tổng GV cơ hữu (*)",
+                "Bình quân G2.05 (bài/GV)",
                 "Ghi chú"
             };
             for (int i = 0; i < headers.length; i++) {
@@ -271,6 +281,7 @@ public class KpiG205Controller {
             for (int i = 0; i < TEMPLATE_SCHOOL_YEARS.length; i++) {
                 String sy = TEMPLATE_SCHOOL_YEARS[i];
                 int rIdx = 4 + i;
+                int excelRow = rIdx + 1;
                 Row r = sheet.createRow(rIdx);
                 r.setHeightInPoints(22);
 
@@ -285,7 +296,16 @@ public class KpiG205Controller {
                 Cell papersCell = r.createCell(2);
                 papersCell.setCellStyle(inputNumStyle);
 
-                Cell noteCell = r.createCell(3);
+                Cell totalCell = r.createCell(3);
+                totalCell.setCellStyle(inputNumStyle);
+
+                Cell ratioCell = r.createCell(4);
+                ratioCell.setCellFormula(
+                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + ",1),\"\")"
+                );
+                ratioCell.setCellStyle(ratioStyle);
+
+                Cell noteCell = r.createCell(5);
                 noteCell.setCellStyle(noteInputStyle);
             }
 
@@ -297,8 +317,8 @@ public class KpiG205Controller {
                 "",
                 "1. Tên chỉ số: G2.05 — Số bài báo bình quân mỗi GV (Bài / bài/GV).",
                 "2. Công thức tính: Tổng số bài báo ÷ Tổng GV cơ hữu (làm tròn 1 chữ số thập phân).",
-                "3. Nhập Tổng số bài báo theo từng năm học vào Cột C (ô màu vàng, số nguyên >= 0).",
-                "4. Khi tải lên, hệ thống tự động lấy Tổng GV cơ hữu từ Số liệu nền FULLTIME_LECTURERS đã được TTKT phê duyệt để tính bình quân bài/GV và đồng bộ KPI G2.05."
+                "3. Nhập đầy đủ cả 2 cột màu vàng theo từng năm học: Cột C (Tổng số bài báo, >= 0) và Cột D (Tổng GV cơ hữu, > 0).",
+                "4. Tải lên tệp Excel để hệ thống tự động tính bình quân bài/GV, đồng bộ KPI G2.05 và khóa ghi đè từ đồng bộ tự động OpenAlex."
             };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -404,7 +424,7 @@ public class KpiG205Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colPapers = 2, colTotal = -1, colNotes = 3;
+        int colStt = 0, colYear = 1, colPapers = 2, colTotal = 3, colNotes = 5;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -450,23 +470,19 @@ public class KpiG205Controller {
             Integer excelTotalLecturers = colTotal >= 0 ? parseNonNegativeInt(row.getCell(colTotal), evaluator) : null;
             String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
-            // Skip rows where the numerator wasn't entered at all (even if col D was pre-filled with base metric)
-            if (totalPapers == null) {
+            if (totalPapers == null && excelTotalLecturers == null) {
                 continue;
             }
 
             String periodCode = "SCHOOLYEAR_" + sy;
             Integer resolvedTotal = excelTotalLecturers;
-            if (kpiBaseMetricService != null) {
-                resolvedTotal = kpiBaseMetricService.resolveDenominator("FULLTIME_LECTURERS", periodCode, excelTotalLecturers);
-            }
 
             String label = "Năm học " + sy;
             if (resolvedTotal == null || resolvedTotal <= 0) {
-                errors.add(label + ": Chưa có Tổng GV cơ hữu hợp lệ (vui lòng nhập vào cột Tổng GV cơ hữu hoặc đợi TTKT phê duyệt Số liệu nền FULLTIME_LECTURERS).");
+                errors.add(label + ": Vui lòng nhập Tổng GV cơ hữu hợp lệ (> 0) vào cột Tổng GV cơ hữu.");
                 continue;
             }
-            if (totalPapers < 0) {
+            if (totalPapers == null || totalPapers < 0) {
                 errors.add(label + ": Tổng số bài báo không hợp lệ (phải ≥ 0).");
                 continue;
             }
@@ -500,9 +516,6 @@ public class KpiG205Controller {
 
             Integer totalLecturers = payload.has("total_fulltime_lecturers") && !payload.isNull("total_fulltime_lecturers") && !payload.optString("total_fulltime_lecturers").isBlank()
                     ? payload.optInt("total_fulltime_lecturers", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalLecturers = kpiBaseMetricService.resolveDenominator("FULLTIME_LECTURERS", periodCode, totalLecturers);
-            }
             Integer totalPapers = payload.has("total_papers") && !payload.isNull("total_papers") && !payload.optString("total_papers").isBlank()
                     ? payload.optInt("total_papers", -1) : null;
 

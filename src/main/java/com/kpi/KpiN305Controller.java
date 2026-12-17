@@ -48,9 +48,6 @@ public class KpiN305Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
-    @Autowired(required = false)
-    private KpiBaseMetricService kpiBaseMetricService;
-
     @PostConstruct
     public void initTable() {
         // Table dbo.kpi_n305_student_research_summary is managed via migration V59.
@@ -347,9 +344,6 @@ public class KpiN305Controller {
 
             Integer totalStudents = payload.has("total_students") && !payload.isNull("total_students") && !payload.optString("total_students").isBlank()
                     ? payload.optInt("total_students", -1) : null;
-            if (kpiBaseMetricService != null) {
-                totalStudents = kpiBaseMetricService.resolveDenominator("TOTAL_STUDENTS", periodCode, totalStudents);
-            }
             Integer researchStudents = payload.has("research_students") && !payload.isNull("research_students") && !payload.optString("research_students").isBlank()
                     ? payload.optInt("research_students", -1) : null;
             Integer researchProjects = payload.has("research_projects") && !payload.isNull("research_projects") && !payload.optString("research_projects").isBlank()
