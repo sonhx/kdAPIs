@@ -130,8 +130,7 @@ public class KpiT106Controller {
                     "4. Cot G & H (Tong so CLO & So CLO da danh gia): Dien so nguyen (vi du: 4 va 4 neu day du 100%).",
                     "5. Cot I (Hinh thuc danh gia): Dien hinh thuc (vi du: Do an, Trac nghiem LMS, Van dap, Tu luan, ...).",
                     "6. Cot J (Giang vien / Bo mon): Ten giang vien hoac bo mon phu trach danh gia.",
-                    "7. Cot K (Ghi chu / Minh chung): Ghi chu them hoac dan link bien ban / bao cao nghiem thu CLO.",
-                    "8. Luu file va tai len he thong qua nut 'Nhap tu Excel' tren man hinh KPI T1.06.",
+                    "7. Luu file va tai len he thong qua nut 'Nhap tu Excel' tren man hinh KPI T1.06.",
                     "",
                     "CONG THUC KPI T1.06 = (So hoc phan danh gia CLO day du) / (Tong so hoc phan) x 100%"
                 };
@@ -153,7 +152,6 @@ public class KpiT106Controller {
                 dataSheet.setColumnWidth(7, 5000);  // So CLO da danh gia
                 dataSheet.setColumnWidth(8, 7000);  // Hinh thuc
                 dataSheet.setColumnWidth(9, 8000);  // Giang vien / Bo mon
-                dataSheet.setColumnWidth(10, 10000); // Ghi chu / Minh chung
 
                 // Header styles
                 XSSFCellStyle headerStyle = workbook.createCellStyle();
@@ -196,7 +194,7 @@ public class KpiT106Controller {
                 String[] headers = {
                     "ID HP", "Ma hoc phan", "Ten hoc phan", "So TC", "Chuong trinh dao tao",
                     "Danh gia CLO day du?", "Tong so CLO", "So CLO da danh gia", "Hinh thuc danh gia",
-                    "Giang vien / Bo mon", "Ghi chu / Minh chung"
+                    "Giang vien / Bo mon"
                 };
                 for (int col = 0; col < headers.length; col++) {
                     Cell cell = headerRow.createCell(col);
@@ -261,11 +259,6 @@ public class KpiT106Controller {
                     Cell evalCell = row.createCell(9);
                     evalCell.setCellValue("");
                     evalCell.setCellStyle(editStyle);
-
-                    // Notes
-                    Cell noteCell = row.createCell(10);
-                    noteCell.setCellValue("");
-                    noteCell.setCellStyle(editStyle);
                 }
 
                 // Dropdown validation on column F (Danh gia CLO day du?)
@@ -400,6 +393,17 @@ public class KpiT106Controller {
             int unassessedCount = 0;
             JSONArray previewRows = new JSONArray();
 
+            int colNotes = -1;
+            Row headerRow = sheet.getRow(0);
+            if (headerRow != null) {
+                for (int ci = 0; ci < headerRow.getLastCellNum(); ci++) {
+                    String hVal = formatter.formatCellValue(headerRow.getCell(ci)).toLowerCase().trim();
+                    if (hVal.contains("ghi chu") || hVal.contains("ghi chú") || hVal.contains("minh chung") || hVal.contains("minh chứng")) {
+                        colNotes = ci;
+                    }
+                }
+            }
+
             for (int rowIdx = 1; rowIdx <= sheet.getLastRowNum(); rowIdx++) {
                 Row row = sheet.getRow(rowIdx);
                 if (row == null) continue;
@@ -412,7 +416,7 @@ public class KpiT106Controller {
                 String rawAssessedClos= formatter.formatCellValue(row.getCell(7)).trim();
                 String method         = formatter.formatCellValue(row.getCell(8)).trim();
                 String evaluatedBy    = formatter.formatCellValue(row.getCell(9)).trim();
-                String notes          = formatter.formatCellValue(row.getCell(10)).trim();
+                String notes          = colNotes >= 0 ? formatter.formatCellValue(row.getCell(colNotes)).trim() : "";
 
                 if (rawId.isEmpty() && courseCode.isEmpty() && courseName.isEmpty()) continue;
 

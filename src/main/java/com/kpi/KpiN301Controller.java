@@ -175,10 +175,10 @@ public class KpiN301Controller {
 
             // Sheet 2: Tong hop
             XSSFSheet wsSummary = wb.createSheet("Tong hop");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP SỐ ĐỀ TÀI NCKH CẤP BỘ / HỌC VIỆN ĐƯỢC PHÊ DUYỆT (KPI N3.01)");
             Row sHeader = wsSummary.createRow(3);
-            String[] sHeaders = {"STT", "Năm / Kỳ (*)", "Số đề tài cấp Bộ", "Số đề tài cấp Học viện", "Tổng số đề tài phê duyệt (N3.01)", "Ghi chú"};
+            String[] sHeaders = {"STT", "Năm / Kỳ (*)", "Số đề tài cấp Bộ", "Số đề tài cấp Học viện", "Tổng số đề tài phê duyệt (N3.01)"};
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
             }
@@ -689,7 +689,7 @@ public class KpiN301Controller {
         int colMinistry = 2;
         int colAcademy = 3;
         int colTotal = 4;
-        int colNote = 5;
+        int colNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -726,7 +726,7 @@ public class KpiN301Controller {
             Integer ministryCount = parseNonNegativeInt(row.getCell(colMinistry), evaluator);
             Integer academyCount = parseNonNegativeInt(row.getCell(colAcademy), evaluator);
             Integer totalCount = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String notes = getCellString(row.getCell(colNote), evaluator);
+            String notes = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
 
             int mCnt = ministryCount != null ? ministryCount : 0;
             int aCnt = academyCount != null ? academyCount : 0;

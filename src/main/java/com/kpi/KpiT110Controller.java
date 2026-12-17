@@ -153,7 +153,7 @@ public class KpiT110Controller {
             int colIntl = 5;
             int colNatl = 6;
             int colUniv = 7;
-            int colNotes = 9;
+            int colNotes = -1;
 
             for (int r = 0; r <= Math.min(15, summarySheet.getLastRowNum()); r++) {
                 Row row = summarySheet.getRow(r);
@@ -272,7 +272,7 @@ public class KpiT110Controller {
 
                 double rate = Math.round(((double) awardSvVal / totalSvVal) * 10000.0) / 100.0;
                 Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
-                String notes = getCellString(row.getCell(colNotes), evaluator);
+                String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
                 AwardSummaryRow sr = new AwardSummaryRow();
                 sr.rowOrder = sttVal != null ? sttVal : (parsedSummaries.size() + 1);
@@ -570,7 +570,7 @@ public class KpiT110Controller {
         int colLevel = 8;
         int colRank = 9;
         int colDate = 10;
-        int colNote = 11;
+        int colNote = -1;
 
         for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -629,7 +629,7 @@ public class KpiT110Controller {
             dr.awardLevel = getCellString(row.getCell(colLevel), evaluator);
             dr.awardRank = getCellString(row.getCell(colRank), evaluator);
             dr.awardDate = getCellString(row.getCell(colDate), evaluator);
-            dr.evidenceNote = getCellString(row.getCell(colNote), evaluator);
+            dr.evidenceNote = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
             dr.batchId = batchId;
 
             detailsByYear.computeIfAbsent(schoolYear, k -> new ArrayList<>()).add(dr);

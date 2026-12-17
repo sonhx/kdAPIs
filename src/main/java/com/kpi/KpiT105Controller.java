@@ -126,13 +126,13 @@ public class KpiT105Controller {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
 
             XSSFSheet sheet = wb.createSheet("T1.05 - Thoi hoc bao luu");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI T1.05 - TY LE SV THOI HOC, BAO LUU");
 
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So SV thoi hoc, bao luu (*)",
-                "Tong SV dau nam (*)", "Ty le T1.05 (%)", "Ghi chu"
+                "Tong SV dau nam (*)", "Ty le T1.05 (%)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -259,7 +259,7 @@ public class KpiT105Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colDropout = 2, colInitial = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colDropout = 2, colInitial = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -302,7 +302,7 @@ public class KpiT105Controller {
 
             Integer dropoutStudents = parseNonNegativeInt(row.getCell(colDropout), evaluator);
             Integer initialStudents = parseNonNegativeInt(row.getCell(colInitial), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (dropoutStudents == null && initialStudents == null) {
                 continue;

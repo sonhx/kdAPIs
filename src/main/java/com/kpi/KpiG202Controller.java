@@ -42,7 +42,7 @@ import java.util.regex.Pattern;
 public class KpiG202Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiG202Controller.class);
-    private static final String TEMPLATE_FILENAME = "mau_g202_g207_chung_chi_giang_vien.xlsx";
+    private static final String TEMPLATE_FILENAME = "mau_g202_g207_chung_chi_gv.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -237,25 +237,25 @@ public class KpiG202Controller {
             Cell c0 = r0.createCell(0);
             c0.setCellValue("BIỂU MẪU DÙNG CHUNG KPI G2.02 & G2.07 - CHỨNG CHỈ GIẢNG VIÊN (P. TCCB-LĐ)");
             c0.setCellStyle(titleStyle);
-            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 7));
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 6));
 
             Row r1 = ws1.createRow(1);
             r1.setHeightInPoints(20);
             Cell c1 = r1.createCell(0);
             c1.setCellValue("G2.02: Tỷ lệ GV có CC NVSP = GV có CC NVSP / Tổng GV × 100%   |   G2.07: Tỷ lệ GV có CC Ngoại ngữ = GV đạt chuẩn NN / Tổng GV × 100%");
             c1.setCellStyle(subStyle);
-            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 7));
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 6));
 
             Row r2 = ws1.createRow(2);
             r2.setHeightInPoints(20);
             Cell c2 = r2.createCell(0);
             c2.setCellValue("Hướng dẫn: Điền số liệu vào ô màu vàng. Nếu đánh dấu chi tiết ở Sheet 'Danh sach giang vien' (" + lecturers.size() + " GV đang làm việc), có thể để trống cột C, D, E ở năm học tương ứng để hệ thống tự tổng hợp.");
-            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(2, 2, 0, 7));
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(2, 2, 0, 6));
 
             String[] h1 = {
                 "STT", "Năm học", "Tổng số GV\n(Mẫu số chung)", "Số GV có CC NVSP\n(Tử số G2.02)",
                 "Số GV đạt chuẩn NN\n(Tử số G2.07)",
-                "Tỷ lệ G2.02\nNVSP (%)", "Tỷ lệ G2.07\nNgoại ngữ (%)", "Ghi chú"
+                "Tỷ lệ G2.02\nNVSP (%)", "Tỷ lệ G2.07\nNgoại ngữ (%)"
             };
             Row hr1 = ws1.createRow(4);
             hr1.setHeightInPoints(32);
@@ -292,12 +292,9 @@ public class KpiG202Controller {
                 Cell g207Cell = row.createCell(6);
                 g207Cell.setCellFormula(String.format("IF(AND(ISNUMBER(C%d),C%d>0,ISNUMBER(E%d)),ROUND(E%d/C%d*100,2),\"\")", excelRow, excelRow, excelRow, excelRow, excelRow));
                 g207Cell.setCellStyle(formulaStyle);
-
-                Cell noteCell = row.createCell(7);
-                noteCell.setCellStyle(inputLeftStyle);
             }
 
-            int[] w1 = {1800, 3800, 5200, 5200, 5200, 4200, 4500, 8000};
+            int[] w1 = {1800, 3800, 5200, 5200, 5200, 4200, 4500};
             for (int i = 0; i < w1.length; i++) ws1.setColumnWidth(i, w1[i]);
 
             // =================================================================
@@ -311,20 +308,20 @@ public class KpiG202Controller {
             Cell s2c0 = s2r0.createCell(0);
             s2c0.setCellValue("DANH SÁCH GIẢNG VIÊN - ĐÁNH DẤU CHỨNG CHỈ NVSP (G2.02) & NGOẠI NGỮ (G2.07)");
             s2c0.setCellStyle(titleStyle);
-            ws2.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 13));
+            ws2.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 12));
 
             Row s2r1 = ws2.createRow(1);
             s2r1.setHeightInPoints(20);
             Cell s2c1 = s2r1.createCell(0);
-            s2c1.setCellValue("Danh sách " + lecturers.size() + " giảng viên đang làm việc được đồng bộ từ hệ thống nhân sự. Đánh dấu vào các cột màu vàng (G..M).");
+            s2c1.setCellValue("Danh sách " + lecturers.size() + " giảng viên đang làm việc được đồng bộ từ hệ thống nhân sự. Đánh dấu vào các cột màu vàng (G..L).");
             s2c1.setCellStyle(subStyle);
-            ws2.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 13));
+            ws2.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 12));
 
             String[] h2 = {
                 "STT", "Mã cán bộ", "Họ và tên GV", "Đơn vị / Khoa", "Chức danh", "Email",
                 "Có CC NVSP?\n(G2.02)", "Thông tin CC NVSP\n(Số hiệu / Ngày cấp)",
                 "Đạt chuẩn NN?\n(G2.07)", "Loại CC Ngoại ngữ", "Trình độ / Điểm số",
-                "Số hiệu / Ngày cấp CC NN", "Ghi chú", "ID hệ thống"
+                "Số hiệu / Ngày cấp CC NN", "ID hệ thống"
             };
             Row hr2 = ws2.createRow(3);
             hr2.setHeightInPoints(30);
@@ -381,10 +378,7 @@ public class KpiG202Controller {
                 Cell cFlInfo = row.createCell(11);
                 cFlInfo.setCellStyle(inputLeftStyle);
 
-                Cell cNote = row.createCell(12);
-                cNote.setCellStyle(inputLeftStyle);
-
-                Cell cPid = row.createCell(13);
+                Cell cPid = row.createCell(12);
                 cPid.setCellValue(Objects.toString(lec.get("personnel_id"), ""));
                 cPid.setCellStyle(lockedCenterStyle);
             }
@@ -409,7 +403,7 @@ public class KpiG202Controller {
             );
             ws2.addValidationData(dvFlType);
 
-            int[] w2 = {1600, 3600, 6800, 7500, 5200, 6200, 3800, 6000, 3800, 4800, 4000, 6000, 5500, 6500};
+            int[] w2 = {1600, 3600, 6800, 7500, 5200, 6200, 3800, 6000, 3800, 4800, 4000, 6000, 6500};
             for (int i = 0; i < w2.length; i++) ws2.setColumnWidth(i, w2[i]);
 
             // =================================================================
@@ -504,7 +498,7 @@ public class KpiG202Controller {
             int colTotal = 2;
             int colNvsp = 3;
             int colFl = 4;
-            int colNotes = 7;
+            int colNotes = -1;
 
             for (int r = 0; r <= Math.min(15, summarySheet.getLastRowNum()); r++) {
                 Row row = summarySheet.getRow(r);
@@ -609,7 +603,7 @@ public class KpiG202Controller {
                 sr.flRate = flRate;
                 sr.sourceMode = (isTargetYear && detailSheetHasCertifications) ? "EXCEL_ROSTER" : "EXCEL_UPLOAD";
                 sr.validationStatus = "OK";
-                sr.notes = getCellString(row.getCell(colNotes), evaluator);
+                sr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
                 sr.fileName = originalFilename;
                 sr.batchId = batchId;
 
@@ -998,8 +992,8 @@ public class KpiG202Controller {
         int colFlType = 9;
         int colFlLevel = 10;
         int colFlInfo = 11;
-        int colNotes = 12;
-        int colPersonnelId = 13;
+        int colNotes = -1;
+        int colPersonnelId = 12;
 
         for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -1074,7 +1068,7 @@ public class KpiG202Controller {
             lr.flCertType = flType;
             lr.flCertLevel = flLevel;
             lr.flCertInfo = flInfo;
-            lr.notes = getCellString(row.getCell(colNotes), evaluator);
+            lr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             lr.batchId = batchId;
             outRows.add(lr);
         }

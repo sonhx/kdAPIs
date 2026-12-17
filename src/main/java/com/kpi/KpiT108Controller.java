@@ -171,7 +171,7 @@ public class KpiT108Controller {
             int colViolating = 3;
             int colWarned = 4;
             int colDeadline = 7;
-            int colNotes = 8;
+            int colNotes = -1;
 
             for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
                 Row row = sheet.getRow(r);
@@ -238,7 +238,7 @@ public class KpiT108Controller {
                 Integer warnedVal = parseNonNegativeInt(row.getCell(colWarned), evaluator);
                 Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
                 String deadlineNote = getCellString(row.getCell(colDeadline), evaluator);
-                String notes = getCellString(row.getCell(colNotes), evaluator);
+                String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
                 if (violatingVal == null || warnedVal == null) {
                     validationErrors.add(semester + " (" + schoolYear + "): Số liệu SV vi phạm ngưỡng hoặc SV được cảnh báo không hợp lệ.");

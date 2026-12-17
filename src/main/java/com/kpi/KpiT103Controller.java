@@ -2,6 +2,9 @@ package com.kpi;
 
 import jakarta.annotation.PostConstruct;
 import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
+import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -15,13 +18,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.File;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Paths;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,9 +31,17 @@ import java.util.regex.Pattern;
 /**
  * KpiT103Controller - REST endpoints for KPI T1.03
  * "Tỷ lệ sinh viên tốt nghiệp đúng hạn"
- * Chu kỳ: Năm học (School Year, e.g. SCHOOLYEAR_2025-2026, 2025-2026)
- * Khối ngành: Khối Kỹ thuật & Khối Kinh tế - Truyền thông (Cơ sở HN & Cơ sở HCM)
- * Công thức KPI: Tổng SV tốt nghiệp đúng hạn Toàn học viện / Tổng SV cuối khóa Toàn học viện x 100%
+ * Chu kỳ: Năm học (School Year, e.g. SCHOOLYEAR_2025-2026)
+ *
+ * Biểu mẫu Excel động (từ dbo.training_programs hệ Đại học, mã 7xxxxxx):
+ *   - 2 sheet: HN (Cơ sở Hà Nội) và HCM (Cơ sở TP.HCM) + sheet Huongdan
+ *   - Hàng = Ngành / Chương trình đào tạo; Cột = 4 chỉ tiêu số nguyên (Đầu khóa, Cuối khóa, Đủ ĐK, Tốt nghiệp)
+ *   - Không yêu cầu cột tỷ lệ (%) hay công thức Excel — backend tự động tính toàn bộ tỷ lệ và tổng hợp.
+ *   - Vẫn hỗ trợ fallback đọc biểu mẫu ngang cũ (legacy) để tương thích ngược.
+ *
+ * Hỗ trợ nhập 2 đợt xét tốt nghiệp trong cùng 1 năm học:
+ *   - DOT_1: Đợt 1 (Tháng 5 – Khối Kỹ thuật)
+ *   - DOT_2: Đợt 2 (Tháng 10 – Khối Kinh tế & Truyền thông + bổ sung Kỹ thuật)
  */
 @RestController
 @RequestMapping({"/api/kpi/t103", "/kpi/t103"})
@@ -39,25 +49,32 @@ public class KpiT103Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiT103Controller.class);
 
+    public static final String BATCH_DOT_1 = "DOT_1";
+    public static final String BATCH_DOT_2 = "DOT_2";
+    public static final String LABEL_DOT_1 = "Đợt 1 (Tháng 5 – Khối Kỹ thuật)";
+    public static final String LABEL_DOT_2 = "Đợt 2 (Tháng 10 – Khối Kinh tế & TT + bổ sung Kỹ thuật)";
+    public static final String GROUP_LABEL_TECH = "Khối Kỹ thuật";
+    public static final String GROUP_LABEL_ECON = "Khối Kinh tế & TT";
+    public static final String TEMPLATE_FILENAME = "mau_t103_tot_nghiep_dung_han.xlsx";
+
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
     @PostConstruct
     public void initTable() {
-        // Tables dbo.kpi_t103_graduation_data and dbo.kpi_t103_major_breakdown are managed via migrations.
-        // Startup DDL execution bypassed to prevent database lock contention.
+        // Tables dbo.kpi_t103_graduation_data and dbo.kpi_t103_major_breakdown are managed via migrations V28 & V91.
     }
 
     /**
-     * Standardize period string to SCHOOLYEAR_YYYY-YYYY or similar
+     * Standardize period string to SCHOOLYEAR_YYYY-YYYY
      */
-    private String normalizePeriod(String period) {
+    static String normalizePeriod(String period) {
         if (period == null || period.trim().isEmpty()) {
             return "SCHOOLYEAR_2025-2026";
         }
         String clean = period.trim();
         if (clean.matches("(?i)SCHOOLYEAR_\\d{4}-\\d{4}")) {
-            return clean.toUpperCase();
+            return clean.toUpperCase(Locale.ROOT);
         }
         Matcher m = Pattern.compile("(\\d{4})[-_](\\d{4})").matcher(clean);
         if (m.find()) {
@@ -66,45 +83,356 @@ public class KpiT103Controller {
         return clean;
     }
 
+    /**
+     * Normalize batch_code to DOT_1 or DOT_2
+     */
+    static String normalizeBatchCode(String batchCode) {
+        if (batchCode == null || batchCode.trim().isEmpty()) {
+            return BATCH_DOT_1;
+        }
+        String clean = batchCode.trim().toUpperCase(Locale.ROOT).replace('-', '_').replace(' ', '_');
+        if (clean.equals("DOT_2") || clean.equals("DOT2") || clean.equals("2")
+                || clean.equals("BATCH_2") || clean.equals("BATCH2")
+                || clean.equals("FALL") || clean.equals("OCT") || clean.equals("OCTOBER") || clean.equals("T10")) {
+            return BATCH_DOT_2;
+        }
+        return BATCH_DOT_1;
+    }
+
+    static String defaultBatchLabel(String batchCode) {
+        return BATCH_DOT_2.equals(batchCode) ? LABEL_DOT_2 : LABEL_DOT_1;
+    }
+
+    static double round2(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+
+    static String normalizeText(String s) {
+        if (s == null) return "";
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD);
+        return n.replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('đ', 'd')
+                .replace('Đ', 'D')
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
+    /**
+     * Classify an undergraduate training program into KY_THUAT or KINH_TE based on MOET 7-digit code & name.
+     * - KY_THUAT: 748xxxx (IT/CS/AI/Security), 751xxxx (Electrical/Semiconductor), 752xxxx (Telecom/IoT/Control),
+     *             7329xxx (Multimedia Technology / Game)
+     * - KINH_TE:  73201xx (Journalism / Multimedia Comm / PR), 734xxxx (Business / Marketing / E-com / Finance / Accounting)
+     */
+    static String classifyFacultyGroup(String code, String name) {
+        String c = code != null ? code.trim() : "";
+        if (c.startsWith("748") || c.startsWith("751") || c.startsWith("752") || c.startsWith("7329")) {
+            return "KY_THUAT";
+        }
+        if (c.startsWith("732") || c.startsWith("734")) {
+            return "KINH_TE";
+        }
+        String norm = normalizeText(name);
+        if (norm.contains("kinh te") || norm.contains("quan tri") || norm.contains("marketing")
+                || norm.contains("ke toan") || norm.contains("tai chinh") || norm.contains("fintech")
+                || norm.contains("thuong mai") || norm.contains("bao chi") || norm.contains("quan he cong chung")
+                || norm.contains("truyen thong da phuong tien") || norm.contains("logistics")) {
+            return "KINH_TE";
+        }
+        return "KY_THUAT";
+    }
+
+    static String parseFacultyGroupLabel(String rawLabel, String fallbackCode, String fallbackName) {
+        String norm = normalizeText(rawLabel);
+        if (!norm.isEmpty()) {
+            if (norm.contains("kinh te") || norm.contains("kinh_te") || norm.contains("truyen thong") || norm.equals("kt&tt")) {
+                return "KINH_TE";
+            }
+            if (norm.contains("ky thuat") || norm.contains("ky_thuat") || norm.equals("kt")) {
+                return "KY_THUAT";
+            }
+        }
+        return classifyFacultyGroup(fallbackCode, fallbackName);
+    }
+
+    static String facultyGroupDisplayLabel(String facultyGroup) {
+        return "KINH_TE".equalsIgnoreCase(facultyGroup) ? GROUP_LABEL_ECON : GROUP_LABEL_TECH;
+    }
+
+    /**
+     * Load undergraduate training programs (code LIKE '7%', excluding postgraduate 8xxxxxx) from DB.
+     */
+    List<ProgramItem> loadUndergraduatePrograms() {
+        List<ProgramItem> list = new ArrayList<>();
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT code, name FROM dbo.training_programs " +
+                "WHERE code IS NOT NULL AND LTRIM(RTRIM(code)) LIKE '7%' " +
+                "ORDER BY code, name"
+            );
+            for (Map<String, Object> r : rows) {
+                String code = r.get("code") != null ? String.valueOf(r.get("code")).trim() : "";
+                String name = r.get("name") != null ? String.valueOf(r.get("name")).trim() : "";
+                if (code.isEmpty() && name.isEmpty()) continue;
+                String group = classifyFacultyGroup(code, name);
+                list.add(new ProgramItem(code, name, group));
+            }
+        } catch (Exception e) {
+            log.warn("Could not load undergraduate programs from dbo.training_programs, using fallback list: {}", e.getMessage());
+        }
+
+        if (list.isEmpty()) {
+            list = defaultUndergraduatePrograms();
+        }
+
+        // Order: Khối Kỹ thuật first (for Đợt 1 in May), then Khối Kinh tế & TT (for Đợt 2 in Oct), sorted by code & name
+        list.sort((a, b) -> {
+            int ga = "KY_THUAT".equals(a.facultyGroup) ? 0 : 1;
+            int gb = "KY_THUAT".equals(b.facultyGroup) ? 0 : 1;
+            if (ga != gb) return Integer.compare(ga, gb);
+            int cmp = a.code.compareToIgnoreCase(b.code);
+            return cmp != 0 ? cmp : a.name.compareToIgnoreCase(b.name);
+        });
+        return list;
+    }
+
+    static List<ProgramItem> defaultUndergraduatePrograms() {
+        List<ProgramItem> list = new ArrayList<>();
+        list.add(new ProgramItem("7329001", "Ngành Công nghệ đa phương tiện", "KY_THUAT"));
+        list.add(new ProgramItem("7480107", "Ngành Trí tuệ nhân tạo", "KY_THUAT"));
+        list.add(new ProgramItem("7480201", "Ngành Công nghệ thông tin", "KY_THUAT"));
+        list.add(new ProgramItem("7480201", "Chương trình Công nghệ thông tin hệ CLC", "KY_THUAT"));
+        list.add(new ProgramItem("7480202", "Ngành An toàn thông tin", "KY_THUAT"));
+        list.add(new ProgramItem("7510301", "Ngành Công nghệ kỹ thuật Điện, Điện tử", "KY_THUAT"));
+        list.add(new ProgramItem("7520207", "Ngành Kỹ thuật Điện tử viễn thông", "KY_THUAT"));
+        list.add(new ProgramItem("7520208", "Ngành Công nghệ Internet vạn vật (IoT)", "KY_THUAT"));
+        list.add(new ProgramItem("7520216", "Ngành Kỹ thuật Điều khiển và Tự động hóa", "KY_THUAT"));
+        list.add(new ProgramItem("7320101", "Ngành Báo chí", "KINH_TE"));
+        list.add(new ProgramItem("7320104", "Ngành Truyền thông đa phương tiện", "KINH_TE"));
+        list.add(new ProgramItem("7340101", "Ngành Quản trị kinh doanh", "KINH_TE"));
+        list.add(new ProgramItem("7340115", "Ngành Marketing", "KINH_TE"));
+        list.add(new ProgramItem("7340122", "Ngành Thương mại điện tử", "KINH_TE"));
+        list.add(new ProgramItem("7340205", "Ngành Công nghệ tài chính – Fintech", "KINH_TE"));
+        list.add(new ProgramItem("7340301", "Ngành Kế toán", "KINH_TE"));
+        return list;
+    }
+
     // -------------------------------------------------------------------------
-    // 1. GET /kpi/t103/template - Download pre-configured Excel template
+    // 1. GET /kpi/t103/template - Dynamically generate vertical Excel template
+    //    pre-populated with undergraduate training programs (HN & HCM sheets)
     // -------------------------------------------------------------------------
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate() {
         try {
-            String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/mau_t103_tot_nghiep_dung_han.xlsx",
-                "E:/OneDrive/OneDrive - ptit.edu.vn/0001. E-IQA/Data/file from anh Sỹ/template_Totnghiep.xlsx",
-                "C:/Users/sonhx/.gemini/antigravity-ide/brain/5b11dcff-3abd-41a7-b741-8a6878d3c2ff/scratch/template_Totnghiep.xlsx"
-            };
+            List<ProgramItem> programs = loadUndergraduatePrograms();
+            byte[] data = buildDynamicTemplateWorkbook(programs);
 
-            for (String p : possiblePaths) {
-                File f = new File(p);
-                if (f.exists() && f.canRead()) {
-                    byte[] data = Files.readAllBytes(Paths.get(p));
-                    HttpHeaders headers = new HttpHeaders();
-                    headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-                    headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"mau_t103_tot_nghiep_dung_han.xlsx\"");
-                    headers.setContentLength(data.length);
-                    return ResponseEntity.ok().headers(headers).body(data);
-                }
-            }
-
-            return ResponseEntity.notFound().build();
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.setContentLength(data.length);
+            return ResponseEntity.ok().headers(headers).body(data);
         } catch (Exception e) {
-            log.error("Error downloading T1.03 template", e);
+            log.error("Error generating dynamic T1.03 template", e);
             return ResponseEntity.internalServerError().build();
         }
     }
 
+    /**
+     * Build the transposed vertical workbook with 2 data sheets (HN, HCM) + Huongdan.
+     * Numbers only — no percentage columns and no required Excel formulas.
+     */
+    static byte[] buildDynamicTemplateWorkbook(List<ProgramItem> programs) throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            TemplateStyles styles = new TemplateStyles(wb);
+
+            buildCampusSheet(wb, "HN", "CƠ SỞ HÀ NỘI (BVH)", programs, styles);
+            buildCampusSheet(wb, "HCM", "CƠ SỞ TP. HỒ CHÍ MINH (BVS)", programs, styles);
+            buildGuideSheet(wb, styles);
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private static void buildCampusSheet(
+            XSSFWorkbook wb, String sheetName, String campusTitle, List<ProgramItem> programs, TemplateStyles styles) {
+
+        XSSFSheet sheet = wb.createSheet(sheetName);
+        sheet.setDisplayGridlines(true);
+
+        // Row 1: Institution banner
+        Row r0 = sheet.createRow(0);
+        r0.setHeightInPoints(24);
+        Cell c0 = r0.createCell(0);
+        c0.setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+        c0.setCellStyle(styles.orgTitle);
+        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+
+        // Row 2: Sheet title
+        Row r1 = sheet.createRow(1);
+        r1.setHeightInPoints(26);
+        Cell c1 = r1.createCell(0);
+        c1.setCellValue("BIỂU MẪU NHẬP LIỆU KPI T1.03 — TỶ LỆ SINH VIÊN TỐT NGHIỆP ĐÚNG HẠN (" + campusTitle + ")");
+        c1.setCellStyle(styles.sheetTitle);
+        sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 7));
+
+        // Row 3: Spacer
+        Row r2 = sheet.createRow(2);
+        r2.setHeightInPoints(8);
+
+        // Row 4 (index 3): Table Header
+        Row headerRow = sheet.createRow(3);
+        headerRow.setHeightInPoints(32);
+        String[] headers = {
+            "TT",
+            "Mã ngành /\nCTĐT",
+            "Tên ngành / Chương trình đào tạo (Hệ Đại học)",
+            "Khối ngành",
+            "Số SV đầu khóa",
+            "Số SV cuối khóa",
+            "Số SV đủ ĐK\nxét tốt nghiệp",
+            "Số SV tốt nghiệp\nđúng hạn"
+        };
+        for (int col = 0; col < headers.length; col++) {
+            Cell cell = headerRow.createCell(col);
+            cell.setCellValue(headers[col]);
+            cell.setCellStyle(col >= 4 && col <= 7 ? styles.headerNumeric : styles.headerMain);
+        }
+
+        // Data rows starting at Row 5 (index 4)
+        int startRow = 4;
+        for (int i = 0; i < programs.size(); i++) {
+            ProgramItem p = programs.get(i);
+            Row row = sheet.createRow(startRow + i);
+            row.setHeightInPoints(21);
+            boolean isEcon = "KINH_TE".equalsIgnoreCase(p.facultyGroup);
+
+            Cell cTt = row.createCell(0);
+            cTt.setCellValue(i + 1);
+            cTt.setCellStyle(styles.lockedCenter);
+
+            Cell cCode = row.createCell(1);
+            cCode.setCellValue(p.code);
+            cCode.setCellStyle(styles.lockedCenterBold);
+
+            Cell cName = row.createCell(2);
+            cName.setCellValue(p.name);
+            cName.setCellStyle(styles.lockedLeft);
+
+            Cell cGroup = row.createCell(3);
+            cGroup.setCellValue(facultyGroupDisplayLabel(p.facultyGroup));
+            cGroup.setCellStyle(isEcon ? styles.groupEcon : styles.groupTech);
+
+            for (int col = 4; col <= 7; col++) {
+                Cell numCell = row.createCell(col);
+                numCell.setBlank();
+                numCell.setCellStyle(styles.editableInt);
+            }
+        }
+
+        // Add 3 blank styled rows at bottom so users can easily append new majors if needed
+        int extraStart = startRow + programs.size();
+        for (int k = 0; k < 3; k++) {
+            Row row = sheet.createRow(extraStart + k);
+            row.setHeightInPoints(21);
+            Cell cTt = row.createCell(0);
+            cTt.setBlank();
+            cTt.setCellStyle(styles.editableCenter);
+            Cell cCode = row.createCell(1);
+            cCode.setBlank();
+            cCode.setCellStyle(styles.editableCenter);
+            Cell cName = row.createCell(2);
+            cName.setBlank();
+            cName.setCellStyle(styles.editableText);
+            Cell cGroup = row.createCell(3);
+            cGroup.setBlank();
+            cGroup.setCellStyle(styles.editableCenter);
+            for (int col = 4; col <= 7; col++) {
+                Cell numCell = row.createCell(col);
+                numCell.setBlank();
+                numCell.setCellStyle(styles.editableInt);
+            }
+        }
+
+        // Dropdown validation for Khối ngành column (rows 5 to 150)
+        DataValidationHelper dvHelper = sheet.getDataValidationHelper();
+        DataValidationConstraint dvConstraint = dvHelper.createExplicitListConstraint(
+            new String[]{GROUP_LABEL_TECH, GROUP_LABEL_ECON}
+        );
+        CellRangeAddressList groupRange = new CellRangeAddressList(startRow, Math.max(extraStart + 30, 150), 3, 3);
+        DataValidation validation = dvHelper.createValidation(dvConstraint, groupRange);
+        validation.setShowErrorBox(false);
+        sheet.addValidationData(validation);
+
+        // Freeze header rows (Rows 1-4)
+        sheet.createFreezePane(0, 4);
+
+        // Column widths
+        sheet.setColumnWidth(0, 1600);  // TT
+        sheet.setColumnWidth(1, 3600);  // Mã ngành
+        sheet.setColumnWidth(2, 14500); // Tên ngành / CTĐT
+        sheet.setColumnWidth(3, 5200);  // Khối ngành
+        sheet.setColumnWidth(4, 4400);  // SV đầu khóa
+        sheet.setColumnWidth(5, 4400);  // SV cuối khóa
+        sheet.setColumnWidth(6, 4400);  // SV đủ ĐK
+        sheet.setColumnWidth(7, 4600);  // SV tốt nghiệp
+    }
+
+    private static void buildGuideSheet(XSSFWorkbook wb, TemplateStyles styles) {
+        XSSFSheet ws = wb.createSheet("Huongdan");
+        ws.setColumnWidth(0, 32000);
+
+        String[][] lines = {
+            {"HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.03 — TỶ LỆ SINH VIÊN TỐT NGHIỆP ĐÚNG HẠN", "TITLE"},
+            {"", "NORMAL"},
+            {"1. CẤU TRÚC BIỂU MẪU (ĐÃ CHUẨN HÓA THEO TỪNG NGÀNH / CHƯƠNG TRÌNH ĐÀO TẠO ĐẠI HỌC)", "SECTION"},
+            {"   • Sheet \"HN\": Dành cho Cơ sở Hà Nội (BVH).", "NORMAL"},
+            {"   • Sheet \"HCM\": Dành cho Cơ sở TP. Hồ Chí Minh (BVS).", "NORMAL"},
+            {"   • Danh sách ngành/CTĐT được lấy tự động từ danh mục CTĐT trình độ Đại học (mã 7xxxxxx), không bao gồm Sau đại học (8xxxxxx) và các đơn vị không đào tạo.", "NORMAL"},
+            {"   • Nếu có ngành/CTĐT mới chưa có trong danh sách, có thể điền trực tiếp vào các dòng trống cuối bảng (chọn Khối ngành tương ứng).", "NORMAL"},
+            {"", "NORMAL"},
+            {"2. QUY TẮC NHẬP SỐ LIỆU (CHỈ NHẬP SỐ NGUYÊN — KHÔNG NHẬP TỶ LỆ %)", "SECTION"},
+            {"   • Chỉ điền số lượng (số nguyên) vào 4 cột: SV đầu khóa, SV cuối khóa, SV đủ ĐK xét tốt nghiệp, SV tốt nghiệp đúng hạn.", "NORMAL"},
+            {"   • KHÔNG cần nhập cột tỷ lệ (%) hay công thức cộng tổng — hệ thống tự động tính toàn bộ tỷ lệ (%) theo từng ngành, từng khối ngành, từng cơ sở và Toàn Học viện.", "NORMAL"},
+            {"   • Các ngành/CTĐT chưa có khóa tốt nghiệp hoặc không phát sinh trong đợt hiện tại: để trống (hoặc 0), hệ thống sẽ tự động bỏ qua.", "NORMAL"},
+            {"", "NORMAL"},
+            {"3. QUY TRÌNH NHẬP THEO 2 ĐỢT TRONG CÙNG NĂM HỌC", "SECTION"},
+            {"   • Đợt 1 (Tháng 5 – Khối Kỹ thuật): Điền số liệu các ngành Khối Kỹ thuật; các ngành Khối Kinh tế & TT có thể để trống.", "NORMAL"},
+            {"   • Đợt 2 (Tháng 10 – Khối Kinh tế & TT + bổ sung Kỹ thuật): Điền đầy đủ số liệu Khối Kinh tế & TT.", "NORMAL"},
+            {"   • Trường hợp có SV Khối Kỹ thuật lỡ Đợt 1 và xét tốt nghiệp bổ sung ở Đợt 2: Tại dòng ngành Kỹ thuật tương ứng ở file Đợt 2, CHỈ điền số SV xét & tốt nghiệp BỔ SUNG của Đợt 2 (không nhập cộng dồn Đợt 1). Hệ thống sẽ tự cộng dồn SV tốt nghiệp giữa 2 đợt và giữ nguyên mẫu số SV đầu/cuối khóa (không tính trùng).", "IMPORTANT"},
+            {"", "NORMAL"},
+            {"4. CÔNG THỨC TÍNH KPI T1.03", "SECTION"},
+            {"   • KPI T1.03 = (Tổng SV tốt nghiệp đúng hạn Toàn Học viện) / (Tổng SV cuối khóa Toàn Học viện) × 100%", "IMPORTANT"},
+            {"   • Hệ thống cũng tự động tính và hiển thị tỷ lệ so với SV đầu khóa để đối chiếu.", "NORMAL"}
+        };
+
+        for (int i = 0; i < lines.length; i++) {
+            Row r = ws.createRow(i);
+            r.setHeightInPoints("TITLE".equals(lines[i][1]) ? 26 : 20);
+            Cell c = r.createCell(0);
+            c.setCellValue(lines[i][0]);
+            if ("TITLE".equals(lines[i][1])) c.setCellStyle(styles.sheetTitle);
+            else if ("SECTION".equals(lines[i][1])) c.setCellStyle(styles.guideSection);
+            else if ("IMPORTANT".equals(lines[i][1])) c.setCellStyle(styles.guideImportant);
+            else c.setCellStyle(styles.guideNormal);
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // 2. POST /kpi/t103/upload - Upload filled Excel file, parse, persist & calculate
+    // 2. POST /kpi/t103/upload - Upload filled Excel (new vertical OR legacy horizontal)
+    //    for DOT_1 or DOT_2, persist only that batch, return combined aggregation
     // -------------------------------------------------------------------------
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<String> uploadGraduationData(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "cohort", required = false) String cohort,
+            @RequestParam(value = "batch_code", required = false) String batchCodeParam,
+            @RequestParam(value = "batch_label", required = false) String batchLabelParam,
+            @RequestParam(value = "milestone", required = false) String milestoneParam,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
 
         JSONObject result = new JSONObject();
@@ -129,85 +457,76 @@ public class KpiT103Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            // Extract cohort & milestone from Sheet title if not supplied
-            String detectedCohort = cohort;
-            String detectedMilestone = "T3.2026";
-            if (hnSheet != null) {
-                String t1 = getCellString(hnSheet.getRow(0), 0);
-                Matcher cM = Pattern.compile("KHÓA\\s*(\\d{4})", Pattern.CASE_INSENSITIVE).matcher(t1);
-                if (cM.find() && (detectedCohort == null || detectedCohort.isEmpty())) {
-                    detectedCohort = "Khóa " + cM.group(1);
-                }
-                String r9Title = getCellString(hnSheet.getRow(8), 1);
-                Matcher mM = Pattern.compile("\\((T\\d{1,2}\\.\\d{4})\\)", Pattern.CASE_INSENSITIVE).matcher(r9Title);
-                if (mM.find()) {
-                    detectedMilestone = mM.group(1);
-                }
-            }
-            if (detectedCohort == null || detectedCohort.isEmpty()) {
-                detectedCohort = "Khóa 2021";
-            }
-
             String normalizedPeriod = normalizePeriod(period);
+            String batchCode = normalizeBatchCode(batchCodeParam);
+            String batchLabel = (batchLabelParam != null && !batchLabelParam.trim().isEmpty())
+                    ? batchLabelParam.trim()
+                    : defaultBatchLabel(batchCode);
+            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : "upload.xlsx";
+
+            // Parse HN & HCM sheets (auto-detect vertical vs legacy horizontal layout)
+            SheetData hnData = (hnSheet != null) ? parseSheet(hnSheet, evaluator, "HN") : new SheetData("HN");
+            SheetData hcmData = (hcmSheet != null) ? parseSheet(hcmSheet, evaluator, "HCM") : new SheetData("HCM");
+
+            // Resolve cohort & milestone from explicit params -> parsed sheet metadata -> defaults
+            String detectedCohort = firstNonEmpty(cohort, hnData.detectedCohort, hcmData.detectedCohort, "Khóa 2021");
+            String detectedMilestone = firstNonEmpty(
+                milestoneParam,
+                hnData.detectedMilestone,
+                hcmData.detectedMilestone,
+                BATCH_DOT_2.equals(batchCode) ? "Đợt 2 (T10)" : "Đợt 1 (T5)"
+            );
+
             String batchId = UUID.randomUUID().toString();
 
-            // Parse HN Sheet
-            SheetData hnData = (hnSheet != null) ? parseSheet(hnSheet, evaluator, "HN", detectedCohort) : new SheetData("HN");
-
-            // Parse HCM Sheet
-            SheetData hcmData = (hcmSheet != null) ? parseSheet(hcmSheet, evaluator, "HCM", detectedCohort) : new SheetData("HCM");
-
-            // Compute Aggregation (Toàn Học Viện = HN + HCM)
+            // Compute single-batch aggregations
             FacultyGroupStats aggTechnical = aggregateFaculty(hnData.technical, hcmData.technical);
             FacultyGroupStats aggEconomics = aggregateFaculty(hnData.economics, hcmData.economics);
             FacultyGroupStats aggTotal = aggregateFaculty(aggTechnical, aggEconomics);
-
-            // Compute Campus Totals
             FacultyGroupStats hnTotal = aggregateFaculty(hnData.technical, hnData.economics);
             FacultyGroupStats hcmTotal = aggregateFaculty(hcmData.technical, hcmData.economics);
 
-            // Denominator for KPI T1.03: Final students of Academy
-            double primaryRatio = aggTotal.finalStudents > 0
-                ? Math.round((aggTotal.graduatedStudents * 100.0 / aggTotal.finalStudents) * 100.0) / 100.0
-                : 0.0;
-            double ratioByInitial = aggTotal.initialStudents > 0
-                ? Math.round((aggTotal.graduatedStudents * 100.0 / aggTotal.initialStudents) * 100.0) / 100.0
-                : 0.0;
-
-            // Prepare database records for dbo.kpi_t103_graduation_data
+            // Prepare database records for this specific batch
             List<SummaryRowToInsert> summaryRows = new ArrayList<>();
-            // HN
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "HN", "KY_THUAT", hnData.technical));
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "HN", "KINH_TE", hnData.economics));
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "HN", "TONG_HOP", hnTotal));
-            // HCM
+
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "HCM", "KY_THUAT", hcmData.technical));
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "HCM", "KINH_TE", hcmData.economics));
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "HCM", "TONG_HOP", hcmTotal));
-            // ALL (Aggregated)
+
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "ALL", "KY_THUAT", aggTechnical));
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "ALL", "KINH_TE", aggEconomics));
             summaryRows.add(new SummaryRowToInsert(normalizedPeriod, detectedCohort, detectedMilestone, "ALL", "TONG_HOP", aggTotal));
 
-            // Clean previous records for this period
-            jdbcTemplate.update("DELETE FROM dbo.kpi_t103_graduation_data WHERE period_code = ?", normalizedPeriod);
-            jdbcTemplate.update("DELETE FROM dbo.kpi_t103_major_breakdown WHERE period_code = ?", normalizedPeriod);
+            // Replace ONLY this batch for this period (preserve the other batch!)
+            jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_t103_graduation_data WHERE period_code = ? AND batch_code = ?",
+                normalizedPeriod, batchCode
+            );
+            jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_t103_major_breakdown WHERE period_code = ? AND batch_code = ?",
+                normalizedPeriod, batchCode
+            );
 
             // Batch insert summary rows
             String insertSummarySql =
                 "INSERT INTO dbo.kpi_t103_graduation_data " +
-                "(period_code, cohort, graduation_milestone, campus, faculty_group, initial_students, final_students, eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial, uploaded_by, batch_id) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                "(period_code, cohort, graduation_milestone, campus, faculty_group, initial_students, final_students, " +
+                " eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial, " +
+                " uploaded_by, batch_id, batch_code, batch_label, file_name) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
             jdbcTemplate.batchUpdate(insertSummarySql, new BatchPreparedStatementSetter() {
                 @Override
                 public void setValues(PreparedStatement ps, int i) throws SQLException {
                     SummaryRowToInsert r = summaryRows.get(i);
-                    ps.setString(1, r.periodCode);
-                    ps.setString(2, r.cohort);
-                    ps.setString(3, r.milestone);
-                    ps.setString(4, r.campus);
-                    ps.setString(5, r.facultyGroup);
+                    ps.setNString(1, r.periodCode);
+                    ps.setNString(2, r.cohort);
+                    ps.setNString(3, r.milestone);
+                    ps.setNString(4, r.campus);
+                    ps.setNString(5, r.facultyGroup);
                     ps.setInt(6, r.stats.initialStudents);
                     ps.setInt(7, r.stats.finalStudents);
                     ps.setInt(8, r.stats.eligibleStudents);
@@ -216,7 +535,10 @@ public class KpiT103Controller {
                     ps.setBigDecimal(11, java.math.BigDecimal.valueOf(r.stats.rateByInitial));
                     if (uploadedBy != null) ps.setInt(12, uploadedBy);
                     else ps.setNull(12, Types.INTEGER);
-                    ps.setString(13, batchId);
+                    ps.setNString(13, batchId);
+                    ps.setNString(14, batchCode);
+                    ps.setNString(15, batchLabel);
+                    ps.setNString(16, originalFilename);
                 }
 
                 @Override
@@ -225,35 +547,41 @@ public class KpiT103Controller {
                 }
             });
 
-            // Combine and insert Major breakdowns
+            // Combine and insert non-empty Major breakdowns for this batch
             List<MajorRow> allMajors = new ArrayList<>();
-            allMajors.addAll(hnData.majors);
-            allMajors.addAll(hcmData.majors);
+            for (MajorRow m : hnData.majors) {
+                if (!m.isAllZero()) allMajors.add(m);
+            }
+            for (MajorRow m : hcmData.majors) {
+                if (!m.isAllZero()) allMajors.add(m);
+            }
 
             final String finalCohort = detectedCohort;
             if (!allMajors.isEmpty()) {
                 String insertMajorSql =
                     "INSERT INTO dbo.kpi_t103_major_breakdown " +
-                    "(period_code, cohort, campus, faculty_group, major_code, major_name, initial_students, final_students, eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial, batch_id) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    "(period_code, cohort, campus, faculty_group, major_code, major_name, initial_students, final_students, " +
+                    " eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial, batch_id, batch_code) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
                 jdbcTemplate.batchUpdate(insertMajorSql, new BatchPreparedStatementSetter() {
                     @Override
                     public void setValues(PreparedStatement ps, int i) throws SQLException {
                         MajorRow m = allMajors.get(i);
-                        ps.setString(1, normalizedPeriod);
-                        ps.setString(2, finalCohort);
-                        ps.setString(3, m.campus);
-                        ps.setString(4, m.facultyGroup);
-                        ps.setString(5, m.majorCode);
-                        ps.setString(6, m.majorName);
+                        ps.setNString(1, normalizedPeriod);
+                        ps.setNString(2, finalCohort);
+                        ps.setNString(3, m.campus);
+                        ps.setNString(4, m.facultyGroup);
+                        ps.setNString(5, truncate(m.majorCode, 50));
+                        ps.setNString(6, truncate(m.majorName, 255));
                         ps.setInt(7, m.initialStudents);
                         ps.setInt(8, m.finalStudents);
                         ps.setInt(9, m.eligibleStudents);
                         ps.setInt(10, m.graduatedStudents);
                         ps.setBigDecimal(11, java.math.BigDecimal.valueOf(m.rateByFinal));
                         ps.setBigDecimal(12, java.math.BigDecimal.valueOf(m.rateByInitial));
-                        ps.setString(13, batchId);
+                        ps.setNString(13, batchId);
+                        ps.setNString(14, batchCode);
                     }
 
                     @Override
@@ -263,70 +591,16 @@ public class KpiT103Controller {
                 });
             }
 
-            // Build detailed explanation note
-            String calcNote = String.format(
-                "[Tự động từ tệp kết quả tốt nghiệp \"%s\"]: Toàn học viện tốt nghiệp: %,d / %,d SV cuối khóa (Khối Kỹ thuật: %,d/%,d = %.2f%%, Khối Kinh tế: %,d/%,d = %.2f%%) → Tỷ lệ tốt nghiệp đúng hạn T1.03: %.2f%%.",
-                file.getOriginalFilename(),
-                aggTotal.graduatedStudents, aggTotal.finalStudents,
-                aggTechnical.graduatedStudents, aggTechnical.finalStudents, aggTechnical.rateByFinal,
-                aggEconomics.graduatedStudents, aggEconomics.finalStudents, aggEconomics.rateByFinal,
-                primaryRatio
-            );
+            // Reload all stored batches for this period and build combined school-year response
+            JSONObject responseJson = buildPeriodResponse(normalizedPeriod, null, true);
+            responseJson.put("uploaded_batch_code", batchCode);
+            responseJson.put("uploaded_batch_label", batchLabel);
+            responseJson.put("batch_id", batchId);
+            responseJson.put("message",
+                "Đã lưu " + batchLabel + " (" + originalFilename + ") thành công. " +
+                "Tỷ lệ KPI T1.03 tổng hợp năm học: " + responseJson.optDouble("ratio", 0.0) + "%.");
 
-            // Build JSON response
-            result.put("status", "SUCCESS");
-            result.put("period_code", normalizedPeriod);
-            result.put("cohort", detectedCohort);
-            result.put("milestone", detectedMilestone);
-            result.put("batch_id", batchId);
-            result.put("kpi_code", "T1.03");
-            result.put("ratio", primaryRatio);
-            result.put("ratio_by_initial", ratioByInitial);
-            result.put("calc_note", calcNote);
-
-            // Summary stats object
-            JSONObject summaryJson = new JSONObject();
-            summaryJson.put("all", facultyToJson(aggTotal));
-            summaryJson.put("technical", facultyToJson(aggTechnical));
-            summaryJson.put("economics", facultyToJson(aggEconomics));
-            result.put("summary", summaryJson);
-
-            // Campus breakdown
-            JSONObject campusJson = new JSONObject();
-            JSONObject hnJson = new JSONObject();
-            hnJson.put("technical", facultyToJson(hnData.technical));
-            hnJson.put("economics", facultyToJson(hnData.economics));
-            hnJson.put("total", facultyToJson(hnTotal));
-            campusJson.put("hn", hnJson);
-
-            JSONObject hcmJson = new JSONObject();
-            hcmJson.put("technical", facultyToJson(hcmData.technical));
-            hcmJson.put("economics", facultyToJson(hcmData.economics));
-            hcmJson.put("total", facultyToJson(hcmTotal));
-            campusJson.put("hcm", hcmJson);
-            result.put("campus_breakdown", campusJson);
-
-            // Majors preview array
-            JSONArray majorsArr = new JSONArray();
-            for (MajorRow m : allMajors) {
-                JSONObject mo = new JSONObject();
-                mo.put("campus", m.campus);
-                mo.put("facultyGroup", m.facultyGroup);
-                mo.put("majorCode", m.majorCode);
-                mo.put("majorName", m.majorName);
-                mo.put("initialStudents", m.initialStudents);
-                mo.put("finalStudents", m.finalStudents);
-                mo.put("eligibleStudents", m.eligibleStudents);
-                mo.put("graduatedStudents", m.graduatedStudents);
-                mo.put("rateByFinal", m.rateByFinal);
-                mo.put("rateByInitial", m.rateByInitial);
-                majorsArr.put(mo);
-            }
-            result.put("majors", majorsArr);
-
-            result.put("message", "Đã xử lý và lưu kết quả tốt nghiệp " + detectedCohort + " thành công. Tỷ lệ KPI T1.03: " + primaryRatio + "%.");
-
-            return ResponseEntity.ok(result.toString());
+            return ResponseEntity.ok(responseJson.toString());
 
         } catch (Exception e) {
             log.error("Error processing T1.03 Excel upload", e);
@@ -337,138 +611,36 @@ public class KpiT103Controller {
     }
 
     // -------------------------------------------------------------------------
-    // 3. GET /kpi/t103/data?period=SCHOOLYEAR_2025-2026 - Retrieve stored records
+    // 3. GET /kpi/t103/data?period=SCHOOLYEAR_2025-2026[&batch_code=ALL|DOT_1|DOT_2][&exact_period=false]
     // -------------------------------------------------------------------------
     @GetMapping("/data")
     public ResponseEntity<String> getGraduationData(
-            @RequestParam(value = "period", defaultValue = "SCHOOLYEAR_2025-2026") String period) {
+            @RequestParam(value = "period", defaultValue = "SCHOOLYEAR_2025-2026") String period,
+            @RequestParam(value = "batch_code", required = false) String batchCodeParam,
+            @RequestParam(value = "exact_period", defaultValue = "false") boolean exactPeriod) {
 
         JSONObject result = new JSONObject();
         try {
             String normalizedPeriod = normalizePeriod(period);
+            String resolvedPeriod = resolveStoredPeriod(normalizedPeriod, period, exactPeriod);
 
-            String summarySql =
-                "SELECT campus, faculty_group, cohort, graduation_milestone, initial_students, final_students, " +
-                "       eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial " +
-                "FROM dbo.kpi_t103_graduation_data " +
-                "WHERE period_code = ? OR period_code = ? " +
-                "ORDER BY campus, faculty_group";
-
-            List<Map<String, Object>> summaryRows = jdbcTemplate.queryForList(summarySql, normalizedPeriod, period);
-
-            // Fallback: match by year
-            String resolvedPeriod = normalizedPeriod;
-            if (summaryRows.isEmpty()) {
-                Matcher syM = Pattern.compile("(20\\d\\d)[-_](20\\d\\d)").matcher(period);
-                if (syM.find()) {
-                    String pattern = "%" + syM.group(1) + "-" + syM.group(2) + "%";
-                    List<String> matchedPeriods = jdbcTemplate.queryForList(
-                        "SELECT TOP 1 period_code FROM dbo.kpi_t103_graduation_data WHERE period_code LIKE ? ORDER BY id DESC",
-                        String.class, pattern
-                    );
-                    if (!matchedPeriods.isEmpty()) {
-                        resolvedPeriod = matchedPeriods.get(0);
-                        summaryRows = jdbcTemplate.queryForList(summarySql, resolvedPeriod, resolvedPeriod);
-                    }
-                }
-            }
-
-            // Fallback 2: latest record
-            if (summaryRows.isEmpty()) {
-                String latestSql = "SELECT TOP 1 period_code FROM dbo.kpi_t103_graduation_data ORDER BY id DESC";
-                List<String> latestPeriods = jdbcTemplate.queryForList(latestSql, String.class);
-                if (!latestPeriods.isEmpty()) {
-                    resolvedPeriod = latestPeriods.get(0);
-                    summaryRows = jdbcTemplate.queryForList(summarySql, resolvedPeriod, resolvedPeriod);
-                }
-            }
-
-            if (summaryRows.isEmpty()) {
+            if (resolvedPeriod == null) {
                 result.put("status", "EMPTY");
+                result.put("period_code", normalizedPeriod);
+                result.put("batch_count", 0);
+                result.put("batches", new JSONArray());
                 result.put("message", "Chưa có dữ liệu tốt nghiệp cho chu kỳ " + period);
                 return ResponseEntity.ok(result.toString());
             }
 
-            // Fetch major breakdown for the exact resolved period
-            String majorSql =
-                "SELECT campus, faculty_group, major_code, major_name, initial_students, final_students, " +
-                "       eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial " +
-                "FROM dbo.kpi_t103_major_breakdown " +
-                "WHERE period_code = ? OR period_code = ? " +
-                "ORDER BY campus, major_code";
-            List<Map<String, Object>> majorRows = jdbcTemplate.queryForList(majorSql, resolvedPeriod, period);
-
-            // Populate JSON
-            JSONObject campusJson = new JSONObject();
-            JSONObject hnJson = new JSONObject();
-            JSONObject hcmJson = new JSONObject();
-            JSONObject summaryJson = new JSONObject();
-
-            double ratio = 0.0;
-            double ratioByInitial = 0.0;
-            String cohort = "Khóa 2021";
-            String milestone = "T3.2026";
-
-            for (Map<String, Object> r : summaryRows) {
-                String c = (String) r.get("campus");
-                String f = (String) r.get("faculty_group");
-                cohort = (String) r.get("cohort");
-                milestone = (String) r.get("graduation_milestone");
-
-                JSONObject rowObj = mapToFacultyJson(r);
-
-                if ("ALL".equalsIgnoreCase(c)) {
-                    if ("KY_THUAT".equalsIgnoreCase(f)) summaryJson.put("technical", rowObj);
-                    else if ("KINH_TE".equalsIgnoreCase(f)) summaryJson.put("economics", rowObj);
-                    else if ("TONG_HOP".equalsIgnoreCase(f)) {
-                        summaryJson.put("all", rowObj);
-                        Number rateNum = (Number) r.get("graduation_rate_by_final");
-                        if (rateNum != null) ratio = rateNum.doubleValue();
-                        Number initRateNum = (Number) r.get("graduation_rate_by_initial");
-                        if (initRateNum != null) ratioByInitial = initRateNum.doubleValue();
-                    }
-                } else if ("HN".equalsIgnoreCase(c)) {
-                    if ("KY_THUAT".equalsIgnoreCase(f)) hnJson.put("technical", rowObj);
-                    else if ("KINH_TE".equalsIgnoreCase(f)) hnJson.put("economics", rowObj);
-                    else if ("TONG_HOP".equalsIgnoreCase(f)) hnJson.put("total", rowObj);
-                } else if ("HCM".equalsIgnoreCase(c)) {
-                    if ("KY_THUAT".equalsIgnoreCase(f)) hcmJson.put("technical", rowObj);
-                    else if ("KINH_TE".equalsIgnoreCase(f)) hcmJson.put("economics", rowObj);
-                    else if ("TONG_HOP".equalsIgnoreCase(f)) hcmJson.put("total", rowObj);
-                }
+            String filterBatch = null;
+            if (batchCodeParam != null && !batchCodeParam.trim().isEmpty()
+                    && !"ALL".equalsIgnoreCase(batchCodeParam.trim())) {
+                filterBatch = normalizeBatchCode(batchCodeParam);
             }
 
-            campusJson.put("hn", hnJson);
-            campusJson.put("hcm", hcmJson);
-
-            JSONArray majorsArr = new JSONArray();
-            for (Map<String, Object> m : majorRows) {
-                JSONObject mo = new JSONObject();
-                mo.put("campus", m.get("campus"));
-                mo.put("facultyGroup", m.get("faculty_group"));
-                mo.put("majorCode", m.get("major_code"));
-                mo.put("majorName", m.get("major_name"));
-                mo.put("initialStudents", m.get("initial_students"));
-                mo.put("finalStudents", m.get("final_students"));
-                mo.put("eligibleStudents", m.get("eligible_students"));
-                mo.put("graduatedStudents", m.get("graduated_students"));
-                mo.put("rateByFinal", m.get("graduation_rate_by_final"));
-                mo.put("rateByInitial", m.get("graduation_rate_by_initial"));
-                majorsArr.put(mo);
-            }
-
-            result.put("status", "SUCCESS");
-            result.put("period_code", normalizedPeriod);
-            result.put("cohort", cohort);
-            result.put("milestone", milestone);
-            result.put("kpi_code", "T1.03");
-            result.put("ratio", ratio);
-            result.put("ratio_by_initial", ratioByInitial);
-            result.put("summary", summaryJson);
-            result.put("campus_breakdown", campusJson);
-            result.put("majors", majorsArr);
-
-            return ResponseEntity.ok(result.toString());
+            JSONObject responseJson = buildPeriodResponse(resolvedPeriod, filterBatch, exactPeriod);
+            return ResponseEntity.ok(responseJson.toString());
 
         } catch (Exception e) {
             log.error("Error retrieving T1.03 graduation data", e);
@@ -479,29 +651,708 @@ public class KpiT103Controller {
     }
 
     // -------------------------------------------------------------------------
-    // Helper Classes and Parsing Methods
+    // 4. DELETE /kpi/t103/data?period=SCHOOLYEAR_2025-2026[&batch_code=DOT_1|DOT_2|ALL]
     // -------------------------------------------------------------------------
-    private static class FacultyGroupStats {
+    @DeleteMapping("/data")
+    public ResponseEntity<String> deleteGraduationData(
+            @RequestParam(value = "period", defaultValue = "SCHOOLYEAR_2025-2026") String period,
+            @RequestParam(value = "batch_code", required = false) String batchCodeParam) {
+
+        JSONObject result = new JSONObject();
+        try {
+            String normalizedPeriod = normalizePeriod(period);
+            boolean deleteAll = (batchCodeParam == null || batchCodeParam.trim().isEmpty()
+                    || "ALL".equalsIgnoreCase(batchCodeParam.trim()));
+
+            if (deleteAll) {
+                jdbcTemplate.update(
+                    "DELETE FROM dbo.kpi_t103_graduation_data WHERE period_code = ? OR period_code = ?",
+                    normalizedPeriod, period
+                );
+                jdbcTemplate.update(
+                    "DELETE FROM dbo.kpi_t103_major_breakdown WHERE period_code = ? OR period_code = ?",
+                    normalizedPeriod, period
+                );
+                result.put("status", "EMPTY");
+                result.put("period_code", normalizedPeriod);
+                result.put("batch_count", 0);
+                result.put("batches", new JSONArray());
+                result.put("message", "Đã xóa toàn bộ dữ liệu tốt nghiệp T1.03 cho chu kỳ " + normalizedPeriod + ".");
+                return ResponseEntity.ok(result.toString());
+            }
+
+            String batchCode = normalizeBatchCode(batchCodeParam);
+            jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_t103_graduation_data WHERE (period_code = ? OR period_code = ?) AND batch_code = ?",
+                normalizedPeriod, period, batchCode
+            );
+            jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_t103_major_breakdown WHERE (period_code = ? OR period_code = ?) AND batch_code = ?",
+                normalizedPeriod, period, batchCode
+            );
+
+            String remainingPeriod = resolveStoredPeriod(normalizedPeriod, period, true);
+            if (remainingPeriod == null) {
+                result.put("status", "EMPTY");
+                result.put("period_code", normalizedPeriod);
+                result.put("deleted_batch_code", batchCode);
+                result.put("batch_count", 0);
+                result.put("batches", new JSONArray());
+                result.put("message", "Đã xóa " + defaultBatchLabel(batchCode) + ". Hiện chưa còn đợt dữ liệu nào.");
+                return ResponseEntity.ok(result.toString());
+            }
+
+            JSONObject updated = buildPeriodResponse(remainingPeriod, null, true);
+            updated.put("deleted_batch_code", batchCode);
+            updated.put("message", "Đã xóa " + defaultBatchLabel(batchCode) + " và cập nhật lại số liệu tổng hợp năm học.");
+            return ResponseEntity.ok(updated.toString());
+
+        } catch (Exception e) {
+            log.error("Error deleting T1.03 graduation data", e);
+            result.put("status", "ERROR");
+            result.put("message", "Lỗi xóa dữ liệu T1.03: " + e.getMessage());
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Period resolution & Response builder
+    // -------------------------------------------------------------------------
+    private String resolveStoredPeriod(String normalizedPeriod, String rawPeriod, boolean exactPeriod) {
+        List<String> exact = jdbcTemplate.queryForList(
+            "SELECT TOP 1 period_code FROM dbo.kpi_t103_graduation_data WHERE period_code = ? OR period_code = ? ORDER BY id DESC",
+            String.class, normalizedPeriod, rawPeriod
+        );
+        if (!exact.isEmpty()) {
+            return exact.get(0);
+        }
+
+        Matcher syM = Pattern.compile("(20\\d\\d)[-_](20\\d\\d)").matcher(rawPeriod != null ? rawPeriod : normalizedPeriod);
+        if (syM.find()) {
+            String pattern = "%" + syM.group(1) + "-" + syM.group(2) + "%";
+            List<String> matched = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code FROM dbo.kpi_t103_graduation_data WHERE period_code LIKE ? ORDER BY id DESC",
+                String.class, pattern
+            );
+            if (!matched.isEmpty()) {
+                return matched.get(0);
+            }
+        }
+
+        if (!exactPeriod) {
+            List<String> latest = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code FROM dbo.kpi_t103_graduation_data ORDER BY id DESC",
+                String.class
+            );
+            if (!latest.isEmpty()) {
+                return latest.get(0);
+            }
+        }
+        return null;
+    }
+
+    private JSONObject buildPeriodResponse(String resolvedPeriod, String filterBatchCode, boolean exactPeriod) {
+        String summarySql =
+            "SELECT batch_code, batch_label, file_name, uploaded_at, uploaded_by, cohort, graduation_milestone, " +
+            "       campus, faculty_group, initial_students, final_students, eligible_students, graduated_students, " +
+            "       graduation_rate_by_final, graduation_rate_by_initial " +
+            "FROM dbo.kpi_t103_graduation_data " +
+            "WHERE period_code = ? " +
+            "ORDER BY batch_code, campus, faculty_group";
+
+        List<Map<String, Object>> summaryRows = jdbcTemplate.queryForList(summarySql, resolvedPeriod);
+
+        if (summaryRows.isEmpty()) {
+            JSONObject empty = new JSONObject();
+            empty.put("status", "EMPTY");
+            empty.put("period_code", resolvedPeriod);
+            empty.put("batch_count", 0);
+            empty.put("batches", new JSONArray());
+            empty.put("message", "Chưa có dữ liệu tốt nghiệp cho chu kỳ " + resolvedPeriod);
+            return empty;
+        }
+
+        String majorSql =
+            "SELECT batch_code, campus, faculty_group, major_code, major_name, initial_students, final_students, " +
+            "       eligible_students, graduated_students, graduation_rate_by_final, graduation_rate_by_initial " +
+            "FROM dbo.kpi_t103_major_breakdown " +
+            "WHERE period_code = ? " +
+            "ORDER BY batch_code, campus, faculty_group, major_code, major_name";
+
+        List<Map<String, Object>> majorRows = jdbcTemplate.queryForList(majorSql, resolvedPeriod);
+
+        Map<String, BatchSnapshot> batchMap = new LinkedHashMap<>();
+        for (Map<String, Object> r : summaryRows) {
+            String bCode = normalizeBatchCode(r.get("batch_code") != null ? String.valueOf(r.get("batch_code")) : BATCH_DOT_1);
+            BatchSnapshot snap = batchMap.computeIfAbsent(bCode, k -> {
+                BatchSnapshot s = new BatchSnapshot(k);
+                s.batchLabel = r.get("batch_label") != null && !String.valueOf(r.get("batch_label")).trim().isEmpty()
+                        ? String.valueOf(r.get("batch_label"))
+                        : defaultBatchLabel(k);
+                s.fileName = r.get("file_name") != null ? String.valueOf(r.get("file_name")) : null;
+                s.uploadedAt = r.get("uploaded_at") != null ? String.valueOf(r.get("uploaded_at")) : null;
+                s.uploadedBy = r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null;
+                s.cohort = r.get("cohort") != null ? String.valueOf(r.get("cohort")) : "Khóa 2021";
+                s.milestone = r.get("graduation_milestone") != null ? String.valueOf(r.get("graduation_milestone")) : "";
+                return s;
+            });
+
+            String campus = r.get("campus") != null ? String.valueOf(r.get("campus")).toUpperCase(Locale.ROOT) : "";
+            String fg = r.get("faculty_group") != null ? String.valueOf(r.get("faculty_group")).toUpperCase(Locale.ROOT) : "";
+            FacultyGroupStats stats = rowToStats(r);
+
+            if ("HN".equals(campus)) {
+                if ("KY_THUAT".equals(fg)) snap.hnTechnical = stats;
+                else if ("KINH_TE".equals(fg)) snap.hnEconomics = stats;
+                else if ("TONG_HOP".equals(fg)) snap.hnTotal = stats;
+            } else if ("HCM".equals(campus)) {
+                if ("KY_THUAT".equals(fg)) snap.hcmTechnical = stats;
+                else if ("KINH_TE".equals(fg)) snap.hcmEconomics = stats;
+                else if ("TONG_HOP".equals(fg)) snap.hcmTotal = stats;
+            } else if ("ALL".equals(campus)) {
+                if ("KY_THUAT".equals(fg)) snap.allTechnical = stats;
+                else if ("KINH_TE".equals(fg)) snap.allEconomics = stats;
+                else if ("TONG_HOP".equals(fg)) snap.allTotal = stats;
+            }
+        }
+
+        for (Map<String, Object> m : majorRows) {
+            String bCode = normalizeBatchCode(m.get("batch_code") != null ? String.valueOf(m.get("batch_code")) : BATCH_DOT_1);
+            BatchSnapshot snap = batchMap.get(bCode);
+            if (snap == null) continue;
+            MajorRow mr = new MajorRow();
+            mr.campus = m.get("campus") != null ? String.valueOf(m.get("campus")) : "";
+            mr.facultyGroup = m.get("faculty_group") != null ? String.valueOf(m.get("faculty_group")) : "KY_THUAT";
+            mr.majorCode = m.get("major_code") != null ? String.valueOf(m.get("major_code")) : "";
+            mr.majorName = m.get("major_name") != null ? String.valueOf(m.get("major_name")) : "";
+            mr.initialStudents = toInt(m.get("initial_students"));
+            mr.finalStudents = toInt(m.get("final_students"));
+            mr.eligibleStudents = toInt(m.get("eligible_students"));
+            mr.graduatedStudents = toInt(m.get("graduated_students"));
+            mr.rateByFinal = toDouble(m.get("graduation_rate_by_final"));
+            mr.rateByInitial = toDouble(m.get("graduation_rate_by_initial"));
+            snap.majors.add(mr);
+        }
+
+        List<BatchSnapshot> orderedBatches = new ArrayList<>();
+        if (batchMap.containsKey(BATCH_DOT_1)) orderedBatches.add(batchMap.get(BATCH_DOT_1));
+        if (batchMap.containsKey(BATCH_DOT_2)) orderedBatches.add(batchMap.get(BATCH_DOT_2));
+        for (Map.Entry<String, BatchSnapshot> entry : batchMap.entrySet()) {
+            if (!BATCH_DOT_1.equals(entry.getKey()) && !BATCH_DOT_2.equals(entry.getKey())) {
+                orderedBatches.add(entry.getValue());
+            }
+        }
+
+        List<BatchSnapshot> targetBatches = orderedBatches;
+        if (filterBatchCode != null && batchMap.containsKey(filterBatchCode)) {
+            targetBatches = Collections.singletonList(batchMap.get(filterBatchCode));
+        }
+
+        CombinedResult combined = combineBatches(targetBatches);
+
+        JSONArray batchesArr = new JSONArray();
+        for (BatchSnapshot snap : orderedBatches) {
+            batchesArr.put(batchSnapshotToJson(snap));
+        }
+
+        JSONArray warningsArr = new JSONArray();
+        for (String w : combined.warnings) {
+            warningsArr.put(w);
+        }
+
+        JSONObject result = new JSONObject();
+        result.put("status", "SUCCESS");
+        result.put("period_code", resolvedPeriod);
+        result.put("cohort", combined.cohort);
+        result.put("milestone", combined.milestone);
+        result.put("kpi_code", "T1.03");
+        result.put("batch_count", orderedBatches.size());
+        result.put("is_complete", orderedBatches.size() >= 2);
+        result.put("selected_batch", filterBatchCode != null ? filterBatchCode : "ALL");
+        result.put("ratio", combined.allTotal.rateByFinal);
+        result.put("ratio_by_initial", combined.allTotal.rateByInitial);
+        result.put("calc_note", combined.calcNote);
+        result.put("warnings", warningsArr);
+        result.put("summary", buildSummaryJson(combined.allTotal, combined.allTechnical, combined.allEconomics));
+        result.put("campus_breakdown", buildCampusJson(
+            combined.hnTechnical, combined.hnEconomics, combined.hnTotal,
+            combined.hcmTechnical, combined.hcmEconomics, combined.hcmTotal
+        ));
+        result.put("majors", majorsToJsonArray(combined.majors));
+        result.put("batches", batchesArr);
+
+        return result;
+    }
+
+    // -------------------------------------------------------------------------
+    // Pure Aggregation Engine (package-private for unit testing)
+    // -------------------------------------------------------------------------
+    static CombinedResult combineBatches(List<BatchSnapshot> batches) {
+        CombinedResult res = new CombinedResult();
+        if (batches == null || batches.isEmpty()) {
+            return res;
+        }
+
+        if (batches.size() == 1) {
+            BatchSnapshot b = batches.get(0);
+            res.cohort = b.cohort != null ? b.cohort : "Khóa 2021";
+            res.milestone = b.milestone != null ? b.milestone : "";
+            res.hnTechnical = copyStats(b.hnTechnical);
+            res.hnEconomics = copyStats(b.hnEconomics);
+            res.hnTotal = b.hnTotal != null ? copyStats(b.hnTotal) : aggregateFaculty(res.hnTechnical, res.hnEconomics);
+            res.hcmTechnical = copyStats(b.hcmTechnical);
+            res.hcmEconomics = copyStats(b.hcmEconomics);
+            res.hcmTotal = b.hcmTotal != null ? copyStats(b.hcmTotal) : aggregateFaculty(res.hcmTechnical, res.hcmEconomics);
+            res.allTechnical = b.allTechnical != null ? copyStats(b.allTechnical) : aggregateFaculty(res.hnTechnical, res.hcmTechnical);
+            res.allEconomics = b.allEconomics != null ? copyStats(b.allEconomics) : aggregateFaculty(res.hnEconomics, res.hcmEconomics);
+            res.allTotal = b.allTotal != null ? copyStats(b.allTotal) : aggregateFaculty(res.allTechnical, res.allEconomics);
+            res.majors = new ArrayList<>(b.majors);
+
+            checkSanityWarnings(res);
+
+            String fileRef = (b.fileName != null && !b.fileName.isEmpty()) ? (" - \"" + b.fileName + "\"") : "";
+            res.calcNote = String.format(
+                "[Tự động từ %s%s]: Toàn học viện tốt nghiệp: %,d / %,d SV cuối khóa (Khối Kỹ thuật: %,d/%,d = %.2f%%, Khối Kinh tế: %,d/%,d = %.2f%%) → Tỷ lệ tốt nghiệp đúng hạn T1.03: %.2f%%.",
+                b.batchLabel != null ? b.batchLabel : defaultBatchLabel(b.batchCode),
+                fileRef,
+                res.allTotal.graduatedStudents, res.allTotal.finalStudents,
+                res.allTechnical.graduatedStudents, res.allTechnical.finalStudents, res.allTechnical.rateByFinal,
+                res.allEconomics.graduatedStudents, res.allEconomics.finalStudents, res.allEconomics.rateByFinal,
+                res.allTotal.rateByFinal
+            );
+            return res;
+        }
+
+        LinkedHashSet<String> cohorts = new LinkedHashSet<>();
+        LinkedHashSet<String> milestones = new LinkedHashSet<>();
+        for (BatchSnapshot b : batches) {
+            if (b.cohort != null && !b.cohort.trim().isEmpty()) cohorts.add(b.cohort.trim());
+            if (b.milestone != null && !b.milestone.trim().isEmpty()) milestones.add(b.milestone.trim());
+        }
+        res.cohort = cohorts.isEmpty() ? "Khóa 2021" : String.join(" / ", cohorts);
+        res.milestone = milestones.isEmpty() ? "Đợt 1 + Đợt 2" : String.join(" + ", milestones);
+
+        // Combine majors per (campus, facultyGroup, majorCode, normalizedMajorName) so distinct tracks
+        // sharing the same 7-digit MOET code (e.g., 7480201 Đại trà vs 7480201 hệ CLC) stay separate
+        Map<String, MajorRow> majorAggMap = new LinkedHashMap<>();
+        for (BatchSnapshot b : batches) {
+            for (MajorRow m : b.majors) {
+                String campusKey = m.campus != null ? m.campus.trim().toUpperCase(Locale.ROOT) : "";
+                String groupKey = m.facultyGroup != null ? m.facultyGroup.trim().toUpperCase(Locale.ROOT) : "KY_THUAT";
+                String codeKey = m.majorCode != null ? m.majorCode.trim().toUpperCase(Locale.ROOT) : "";
+                String nameKey = normalizeText(m.majorName);
+                String key = campusKey + "|" + groupKey + "|" + codeKey + "|" + nameKey;
+
+                MajorRow agg = majorAggMap.get(key);
+                if (agg == null) {
+                    agg = new MajorRow();
+                    agg.campus = m.campus;
+                    agg.facultyGroup = groupKey;
+                    agg.majorCode = m.majorCode;
+                    agg.majorName = m.majorName;
+                    majorAggMap.put(key, agg);
+                }
+                if ((agg.majorName == null || agg.majorName.isEmpty()) && m.majorName != null) {
+                    agg.majorName = m.majorName;
+                }
+                agg.initialStudents = Math.max(agg.initialStudents, m.initialStudents);
+                agg.finalStudents = Math.max(agg.finalStudents, m.finalStudents);
+                agg.eligibleStudents += m.eligibleStudents;
+                agg.graduatedStudents += m.graduatedStudents;
+            }
+        }
+        for (MajorRow agg : majorAggMap.values()) {
+            recomputeMajorRates(agg);
+            res.majors.add(agg);
+        }
+
+        res.hnTechnical = combineCampusFaculty(batches, "HN", "KY_THUAT", res.majors);
+        res.hnEconomics = combineCampusFaculty(batches, "HN", "KINH_TE", res.majors);
+        res.hcmTechnical = combineCampusFaculty(batches, "HCM", "KY_THUAT", res.majors);
+        res.hcmEconomics = combineCampusFaculty(batches, "HCM", "KINH_TE", res.majors);
+
+        res.hnTotal = aggregateFaculty(res.hnTechnical, res.hnEconomics);
+        res.hcmTotal = aggregateFaculty(res.hcmTechnical, res.hcmEconomics);
+        res.allTechnical = aggregateFaculty(res.hnTechnical, res.hcmTechnical);
+        res.allEconomics = aggregateFaculty(res.hnEconomics, res.hcmEconomics);
+        res.allTotal = aggregateFaculty(res.allTechnical, res.allEconomics);
+
+        checkSanityWarnings(res);
+
+        res.calcNote = String.format(
+            "[Tự động tổng hợp %d đợt (Đợt 1 + Đợt 2)]: Toàn học viện tốt nghiệp: %,d / %,d SV cuối khóa (Khối Kỹ thuật: %,d/%,d = %.2f%%, Khối Kinh tế: %,d/%,d = %.2f%%) → Tỷ lệ tốt nghiệp đúng hạn T1.03: %.2f%%.",
+            batches.size(),
+            res.allTotal.graduatedStudents, res.allTotal.finalStudents,
+            res.allTechnical.graduatedStudents, res.allTechnical.finalStudents, res.allTechnical.rateByFinal,
+            res.allEconomics.graduatedStudents, res.allEconomics.finalStudents, res.allEconomics.rateByFinal,
+            res.allTotal.rateByFinal
+        );
+
+        return res;
+    }
+
+    private static FacultyGroupStats combineCampusFaculty(
+            List<BatchSnapshot> batches, String campus, String facultyGroup, List<MajorRow> combinedMajors) {
+
+        int directInitial = 0;
+        int directFinal = 0;
+        int directEligible = 0;
+        int directGraduated = 0;
+
+        for (BatchSnapshot b : batches) {
+            FacultyGroupStats s = getCell(b, campus, facultyGroup);
+            if (s == null) continue;
+            directInitial = Math.max(directInitial, s.initialStudents);
+            directFinal = Math.max(directFinal, s.finalStudents);
+            directEligible += s.eligibleStudents;
+            directGraduated += s.graduatedStudents;
+        }
+
+        int majorsInitial = 0;
+        int majorsFinal = 0;
+        int majorsEligible = 0;
+        int majorsGraduated = 0;
+        boolean hasMajors = false;
+        for (MajorRow m : combinedMajors) {
+            if (campus.equalsIgnoreCase(m.campus) && facultyGroup.equalsIgnoreCase(m.facultyGroup)) {
+                hasMajors = true;
+                majorsInitial += m.initialStudents;
+                majorsFinal += m.finalStudents;
+                majorsEligible += m.eligibleStudents;
+                majorsGraduated += m.graduatedStudents;
+            }
+        }
+
+        FacultyGroupStats combined = new FacultyGroupStats();
+        combined.initialStudents = hasMajors ? Math.max(directInitial, majorsInitial) : directInitial;
+        combined.finalStudents = hasMajors ? Math.max(directFinal, majorsFinal) : directFinal;
+        combined.eligibleStudents = (directEligible == 0 && hasMajors) ? majorsEligible : directEligible;
+        combined.graduatedStudents = (directGraduated == 0 && hasMajors) ? majorsGraduated : directGraduated;
+
+        recomputeFacultyRates(combined);
+        return combined;
+    }
+
+    private static FacultyGroupStats getCell(BatchSnapshot b, String campus, String facultyGroup) {
+        if ("HN".equalsIgnoreCase(campus)) {
+            return "KY_THUAT".equalsIgnoreCase(facultyGroup) ? b.hnTechnical : b.hnEconomics;
+        }
+        if ("HCM".equalsIgnoreCase(campus)) {
+            return "KY_THUAT".equalsIgnoreCase(facultyGroup) ? b.hcmTechnical : b.hcmEconomics;
+        }
+        return null;
+    }
+
+    private static void checkSanityWarnings(CombinedResult res) {
+        checkCellWarning(res.warnings, "HN – Khối Kỹ thuật", res.hnTechnical);
+        checkCellWarning(res.warnings, "HN – Khối Kinh tế & TT", res.hnEconomics);
+        checkCellWarning(res.warnings, "HCM – Khối Kỹ thuật", res.hcmTechnical);
+        checkCellWarning(res.warnings, "HCM – Khối Kinh tế & TT", res.hcmEconomics);
+        for (MajorRow m : res.majors) {
+            if (m.finalStudents > 0 && m.graduatedStudents > m.finalStudents) {
+                String label = (m.majorName != null && !m.majorName.isEmpty() && !m.majorName.equalsIgnoreCase(m.majorCode))
+                        ? (m.majorCode + " – " + m.majorName)
+                        : m.majorCode;
+                res.warnings.add(String.format(
+                    "Ngành %s (%s): Tổng SV tốt nghiệp cộng dồn (%,d) vượt quá SV cuối khóa (%,d) — vui lòng kiểm tra Đợt 2 chỉ nhập số SV bổ sung, không nhập cộng dồn Đợt 1.",
+                    label, m.campus, m.graduatedStudents, m.finalStudents
+                ));
+            }
+        }
+    }
+
+    private static void checkCellWarning(List<String> warnings, String label, FacultyGroupStats stats) {
+        if (stats == null) return;
+        if (stats.finalStudents > 0 && stats.graduatedStudents > stats.finalStudents) {
+            warnings.add(String.format(
+                "%s: Tổng SV tốt nghiệp cộng dồn (%,d) vượt quá SV cuối khóa (%,d) — vui lòng kiểm tra Đợt 2 chỉ nhập số SV bổ sung, không nhập cộng dồn Đợt 1.",
+                label, stats.graduatedStudents, stats.finalStudents
+            ));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sheet Parsing (Auto-detect New Vertical Format vs Legacy Horizontal Format)
+    // -------------------------------------------------------------------------
+    static SheetData parseSheet(Sheet sheet, FormulaEvaluator evaluator, String campus) {
+        VerticalHeaderSpec verticalSpec = detectVerticalHeader(sheet);
+        if (verticalSpec != null) {
+            return parseVerticalSheet(sheet, evaluator, campus, verticalSpec);
+        }
+        return parseLegacyHorizontalSheet(sheet, evaluator, campus);
+    }
+
+    private static VerticalHeaderSpec detectVerticalHeader(Sheet sheet) {
+        int maxScan = Math.min(sheet.getLastRowNum(), 12);
+        for (int r = 0; r <= maxScan; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            VerticalHeaderSpec spec = new VerticalHeaderSpec();
+            spec.headerRowIdx = r;
+            int lastCol = Math.min(row.getLastCellNum(), 25);
+            for (int c = 0; c < lastCol; c++) {
+                String val = normalizeText(getCellString(row, c));
+                if (val.isEmpty()) continue;
+
+                if (spec.codeCol == -1 && (val.contains("ma nganh") || val.contains("ma ct") || val.contains("ma don vi") || val.equals("ma"))) {
+                    spec.codeCol = c;
+                } else if (spec.nameCol == -1 && (val.contains("ten nganh") || val.contains("nganh dao tao") || val.contains("chuong trinh") || val.contains("ten khoa") || val.contains("don vi"))) {
+                    spec.nameCol = c;
+                } else if (spec.groupCol == -1 && (val.contains("khoi nganh") || val.equals("khoi"))) {
+                    spec.groupCol = c;
+                } else if (spec.initialCol == -1 && val.contains("dau khoa")) {
+                    spec.initialCol = c;
+                } else if (spec.finalCol == -1 && val.contains("cuoi khoa")) {
+                    spec.finalCol = c;
+                } else if (spec.eligibleCol == -1 && (val.contains("du dk") || val.contains("du dieu kien"))) {
+                    spec.eligibleCol = c;
+                } else if (spec.graduatedCol == -1 && val.contains("tot nghiep") && !val.contains("du dk") && !val.contains("du dieu kien") && !val.contains("moc")) {
+                    spec.graduatedCol = c;
+                }
+            }
+            // A valid vertical header has at least 2 distinct student-count metric columns on the same row
+            int metricCols = (spec.initialCol >= 0 ? 1 : 0)
+                    + (spec.finalCol >= 0 ? 1 : 0)
+                    + (spec.eligibleCol >= 0 ? 1 : 0)
+                    + (spec.graduatedCol >= 0 ? 1 : 0);
+            if (metricCols >= 2 && spec.finalCol >= 0 && spec.graduatedCol >= 0) {
+                return spec;
+            }
+        }
+        return null;
+    }
+
+    private static SheetData parseVerticalSheet(
+            Sheet sheet, FormulaEvaluator evaluator, String campus, VerticalHeaderSpec spec) {
+
+        SheetData sd = new SheetData(campus);
+
+        // Scan metadata rows above header for Khóa & Mốc xét TN
+        for (int r = 0; r < spec.headerRowIdx; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            int lastCol = Math.min(row.getLastCellNum(), 12);
+            for (int c = 0; c < lastCol; c++) {
+                String raw = getCellString(row, c).trim();
+                String norm = normalizeText(raw);
+                if (norm.isEmpty()) continue;
+
+                if (sd.detectedCohort == null && norm.startsWith("khoa dao tao")) {
+                    // Check next non-empty cell(s) on the right (handles merged label A3:B3 -> value in C3)
+                    String nextVal = findNextCellString(row, c + 1, Math.min(c + 3, lastCol));
+                    if (!nextVal.isEmpty()) sd.detectedCohort = nextVal;
+                } else if (sd.detectedCohort == null) {
+                    Matcher cM = Pattern.compile("KHÓA\\s*(\\d{4})", Pattern.CASE_INSENSITIVE).matcher(raw);
+                    if (cM.find()) sd.detectedCohort = "Khóa " + cM.group(1);
+                }
+
+                if (sd.detectedMilestone == null && norm.startsWith("moc xet")) {
+                    String nextVal = findNextCellString(row, c + 1, Math.min(c + 2, lastCol));
+                    if (!nextVal.isEmpty()) sd.detectedMilestone = nextVal;
+                }
+            }
+        }
+
+        // Parse each data row below the header
+        int lastRow = sheet.getLastRowNum();
+        for (int r = spec.headerRowIdx + 1; r <= lastRow; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+
+            String rawCode = spec.codeCol >= 0 ? getCellString(row, spec.codeCol).trim() : "";
+            String rawName = spec.nameCol >= 0 ? getCellString(row, spec.nameCol).trim() : "";
+            String rawGroup = spec.groupCol >= 0 ? getCellString(row, spec.groupCol).trim() : "";
+
+            // Skip summary/total footer rows if user manually added one
+            String normCode = normalizeText(rawCode);
+            String normName = normalizeText(rawName);
+            if (normCode.startsWith("tong") || normCode.startsWith("cong") || normCode.equals("total")
+                    || normName.startsWith("tong cong") || normName.startsWith("tong so") || normName.equals("tong") || normName.equals("total")) {
+                continue;
+            }
+
+            int initVal = spec.initialCol >= 0 ? getCellInt(row, spec.initialCol, evaluator) : 0;
+            int finVal = spec.finalCol >= 0 ? getCellInt(row, spec.finalCol, evaluator) : 0;
+            int eligVal = spec.eligibleCol >= 0 ? getCellInt(row, spec.eligibleCol, evaluator) : 0;
+            int gradVal = spec.graduatedCol >= 0 ? getCellInt(row, spec.graduatedCol, evaluator) : 0;
+
+            if (initVal == 0 && finVal == 0 && eligVal == 0 && gradVal == 0) {
+                continue;
+            }
+            if (rawCode.isEmpty() && rawName.isEmpty()) {
+                continue;
+            }
+
+            String majorCode = !rawCode.isEmpty() ? rawCode : truncate(rawName, 50);
+            String majorName = !rawName.isEmpty() ? rawName : resolveMajorName(majorCode);
+            String facultyGroup = parseFacultyGroupLabel(rawGroup, majorCode, majorName);
+
+            MajorRow mr = new MajorRow();
+            mr.campus = campus;
+            mr.facultyGroup = facultyGroup;
+            mr.majorCode = majorCode;
+            mr.majorName = majorName;
+            mr.initialStudents = initVal;
+            mr.finalStudents = finVal;
+            mr.eligibleStudents = eligVal;
+            mr.graduatedStudents = gradVal;
+            recomputeMajorRates(mr);
+            sd.majors.add(mr);
+
+            FacultyGroupStats bucket = "KINH_TE".equals(facultyGroup) ? sd.economics : sd.technical;
+            bucket.initialStudents += initVal;
+            bucket.finalStudents += finVal;
+            bucket.eligibleStudents += eligVal;
+            bucket.graduatedStudents += gradVal;
+        }
+
+        recomputeFacultyRates(sd.technical);
+        recomputeFacultyRates(sd.economics);
+        return sd;
+    }
+
+    private static SheetData parseLegacyHorizontalSheet(Sheet sheet, FormulaEvaluator evaluator, String campus) {
+        SheetData sd = new SheetData(campus);
+
+        String t1 = getCellString(sheet.getRow(0), 0) + " " + getCellString(sheet.getRow(1), 0);
+        Matcher cM = Pattern.compile("KHÓA\\s*(\\d{4})", Pattern.CASE_INSENSITIVE).matcher(t1);
+        if (cM.find()) sd.detectedCohort = "Khóa " + cM.group(1);
+
+        String r9Title = getCellString(sheet.getRow(8), 1);
+        if (sd.detectedCohort == null) {
+            Matcher r9Cohort = Pattern.compile("(?:tốt nghiệp|khóa)\\s*(20\\d{2})", Pattern.CASE_INSENSITIVE).matcher(r9Title);
+            if (r9Cohort.find()) sd.detectedCohort = "Khóa " + r9Cohort.group(1);
+        }
+        Matcher mM = Pattern.compile("\\((T\\d{1,2}\\.\\d{4})\\)", Pattern.CASE_INSENSITIVE).matcher(r9Title);
+        if (mM.find()) sd.detectedMilestone = mM.group(1);
+
+        int techCol = -1;
+        int econCol = -1;
+
+        for (int r = 1; r <= 4; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            for (int c = 0; c < row.getLastCellNum(); c++) {
+                String val = getCellString(row, c).trim().toLowerCase(Locale.ROOT);
+                if (techCol == -1 && (val.contains("khối kỹ thuật") || (val.contains("kỹ thuật") && val.contains("tổng")))) {
+                    techCol = c;
+                }
+                if (econCol == -1 && (val.contains("kinh tế") || val.contains("kinh tế và truyền thông"))) {
+                    econCol = c;
+                }
+            }
+        }
+
+        if (techCol == -1) techCol = "HN".equalsIgnoreCase(campus) ? 14 : 16;
+        if (econCol == -1) econCol = "HN".equalsIgnoreCase(campus) ? 16 : 18;
+
+        Row r6 = sheet.getRow(5);
+        Row r7 = sheet.getRow(6);
+        Row r8 = sheet.getRow(7);
+        Row r9 = sheet.getRow(8);
+
+        sd.technical.initialStudents = getCellInt(r6, techCol, evaluator);
+        sd.technical.finalStudents = getCellInt(r7, techCol, evaluator);
+        sd.technical.eligibleStudents = getCellInt(r8, techCol, evaluator);
+        sd.technical.graduatedStudents = getCellInt(r9, techCol, evaluator);
+        recomputeFacultyRates(sd.technical);
+
+        sd.economics.initialStudents = getCellInt(r6, econCol, evaluator);
+        sd.economics.finalStudents = getCellInt(r7, econCol, evaluator);
+        sd.economics.eligibleStudents = getCellInt(r8, econCol, evaluator);
+        sd.economics.graduatedStudents = getCellInt(r9, econCol, evaluator);
+        recomputeFacultyRates(sd.economics);
+
+        Row majorHeaderRow = sheet.getRow(3);
+        if (majorHeaderRow != null) {
+            for (int c = 2; c < techCol; c += 2) {
+                String majorCode = getCellString(majorHeaderRow, c).trim();
+                if (majorCode.isEmpty() || majorCode.equalsIgnoreCase("sl") || majorCode.equalsIgnoreCase("tt")) {
+                    continue;
+                }
+                MajorRow mr = new MajorRow();
+                mr.campus = campus;
+                mr.facultyGroup = "KY_THUAT";
+                mr.majorCode = majorCode;
+                mr.majorName = resolveMajorName(majorCode);
+                mr.initialStudents = getCellInt(r6, c, evaluator);
+                mr.finalStudents = getCellInt(r7, c, evaluator);
+                mr.eligibleStudents = getCellInt(r8, c, evaluator);
+                mr.graduatedStudents = getCellInt(r9, c, evaluator);
+                recomputeMajorRates(mr);
+                sd.majors.add(mr);
+            }
+        }
+
+        return sd;
+    }
+
+    private static String findNextCellString(Row row, int startCol, int endColInclusive) {
+        for (int c = startCol; c <= endColInclusive; c++) {
+            String s = getCellString(row, c).trim();
+            if (!s.isEmpty()) return s;
+        }
+        return "";
+    }
+
+    private static String firstNonEmpty(String... vals) {
+        for (String v : vals) {
+            if (v != null && !v.trim().isEmpty()) return v.trim();
+        }
+        return "";
+    }
+
+    private static String truncate(String s, int maxLen) {
+        if (s == null) return "";
+        return s.length() <= maxLen ? s : s.substring(0, maxLen);
+    }
+
+    // -------------------------------------------------------------------------
+    // Helper Classes & Styles
+    // -------------------------------------------------------------------------
+    static class ProgramItem {
+        final String code;
+        final String name;
+        final String facultyGroup;
+
+        ProgramItem(String code, String name, String facultyGroup) {
+            this.code = code;
+            this.name = name;
+            this.facultyGroup = facultyGroup;
+        }
+    }
+
+    private static class VerticalHeaderSpec {
+        int headerRowIdx = -1;
+        int codeCol = -1;
+        int nameCol = -1;
+        int groupCol = -1;
+        int initialCol = -1;
+        int finalCol = -1;
+        int eligibleCol = -1;
+        int graduatedCol = -1;
+    }
+
+    static class FacultyGroupStats {
         int initialStudents = 0;
         int finalStudents = 0;
         int eligibleStudents = 0;
         int graduatedStudents = 0;
         double rateByFinal = 0.0;
         double rateByInitial = 0.0;
-    }
 
-    private static class SheetData {
-        String campus;
-        FacultyGroupStats technical = new FacultyGroupStats();
-        FacultyGroupStats economics = new FacultyGroupStats();
-        List<MajorRow> majors = new ArrayList<>();
+        FacultyGroupStats() {}
 
-        SheetData(String campus) {
-            this.campus = campus;
+        FacultyGroupStats(int initialStudents, int finalStudents, int eligibleStudents, int graduatedStudents) {
+            this.initialStudents = initialStudents;
+            this.finalStudents = finalStudents;
+            this.eligibleStudents = eligibleStudents;
+            this.graduatedStudents = graduatedStudents;
+            recomputeFacultyRates(this);
         }
     }
 
-    private static class MajorRow {
+    static class MajorRow {
         String campus;
         String facultyGroup;
         String majorCode;
@@ -512,6 +1363,64 @@ public class KpiT103Controller {
         int graduatedStudents = 0;
         double rateByFinal = 0.0;
         double rateByInitial = 0.0;
+
+        boolean isAllZero() {
+            return initialStudents == 0 && finalStudents == 0 && eligibleStudents == 0 && graduatedStudents == 0;
+        }
+    }
+
+    static class BatchSnapshot {
+        String batchCode;
+        String batchLabel;
+        String fileName;
+        String uploadedAt;
+        Integer uploadedBy;
+        String cohort;
+        String milestone;
+        FacultyGroupStats hnTechnical = new FacultyGroupStats();
+        FacultyGroupStats hnEconomics = new FacultyGroupStats();
+        FacultyGroupStats hnTotal;
+        FacultyGroupStats hcmTechnical = new FacultyGroupStats();
+        FacultyGroupStats hcmEconomics = new FacultyGroupStats();
+        FacultyGroupStats hcmTotal;
+        FacultyGroupStats allTechnical;
+        FacultyGroupStats allEconomics;
+        FacultyGroupStats allTotal;
+        List<MajorRow> majors = new ArrayList<>();
+
+        BatchSnapshot(String batchCode) {
+            this.batchCode = batchCode;
+        }
+    }
+
+    static class CombinedResult {
+        String cohort = "Khóa 2021";
+        String milestone = "";
+        String calcNote = "";
+        FacultyGroupStats hnTechnical = new FacultyGroupStats();
+        FacultyGroupStats hnEconomics = new FacultyGroupStats();
+        FacultyGroupStats hnTotal = new FacultyGroupStats();
+        FacultyGroupStats hcmTechnical = new FacultyGroupStats();
+        FacultyGroupStats hcmEconomics = new FacultyGroupStats();
+        FacultyGroupStats hcmTotal = new FacultyGroupStats();
+        FacultyGroupStats allTechnical = new FacultyGroupStats();
+        FacultyGroupStats allEconomics = new FacultyGroupStats();
+        FacultyGroupStats allTotal = new FacultyGroupStats();
+        List<MajorRow> majors = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+    }
+
+    static class SheetData {
+        String campus;
+        String detectedCohort;
+        String detectedMilestone;
+        FacultyGroupStats technical = new FacultyGroupStats();
+        FacultyGroupStats economics = new FacultyGroupStats();
+        List<MajorRow> majors = new ArrayList<>();
+
+        SheetData(String campus) {
+            this.campus = campus;
+        }
     }
 
     private static class SummaryRowToInsert {
@@ -532,6 +1441,270 @@ public class KpiT103Controller {
         }
     }
 
+    private static class TemplateStyles {
+        final XSSFCellStyle orgTitle;
+        final XSSFCellStyle sheetTitle;
+        final XSSFCellStyle metaLabel;
+        final XSSFCellStyle metaInput;
+        final XSSFCellStyle metaHint;
+        final XSSFCellStyle headerMain;
+        final XSSFCellStyle headerNumeric;
+        final XSSFCellStyle lockedCenter;
+        final XSSFCellStyle lockedCenterBold;
+        final XSSFCellStyle lockedLeft;
+        final XSSFCellStyle groupTech;
+        final XSSFCellStyle groupEcon;
+        final XSSFCellStyle editableInt;
+        final XSSFCellStyle editableText;
+        final XSSFCellStyle editableCenter;
+        final XSSFCellStyle guideSection;
+        final XSSFCellStyle guideImportant;
+        final XSSFCellStyle guideNormal;
+
+        TemplateStyles(XSSFWorkbook wb) {
+            DataFormat fmt = wb.createDataFormat();
+            short intFmt = fmt.getFormat("#,##0");
+
+            XSSFFont fOrg = wb.createFont();
+            fOrg.setFontName("Calibri");
+            fOrg.setFontHeightInPoints((short) 11);
+            fOrg.setBold(true);
+            fOrg.setColor(new XSSFColor(new byte[]{(byte) 51, (byte) 65, (byte) 85}, null));
+            orgTitle = wb.createCellStyle();
+            orgTitle.setFont(fOrg);
+            orgTitle.setAlignment(HorizontalAlignment.CENTER);
+            orgTitle.setVerticalAlignment(VerticalAlignment.CENTER);
+
+            XSSFFont fTitle = wb.createFont();
+            fTitle.setFontName("Calibri");
+            fTitle.setFontHeightInPoints((short) 13);
+            fTitle.setBold(true);
+            fTitle.setColor(new XSSFColor(new byte[]{(byte) 30, (byte) 58, (byte) 138}, null));
+            sheetTitle = wb.createCellStyle();
+            sheetTitle.setFont(fTitle);
+            sheetTitle.setAlignment(HorizontalAlignment.CENTER);
+            sheetTitle.setVerticalAlignment(VerticalAlignment.CENTER);
+
+            XSSFFont fMetaLbl = wb.createFont();
+            fMetaLbl.setFontName("Calibri");
+            fMetaLbl.setFontHeightInPoints((short) 10);
+            fMetaLbl.setBold(true);
+            fMetaLbl.setColor(new XSSFColor(new byte[]{(byte) 30, (byte) 41, (byte) 59}, null));
+            metaLabel = wb.createCellStyle();
+            metaLabel.setFont(fMetaLbl);
+            metaLabel.setAlignment(HorizontalAlignment.RIGHT);
+            metaLabel.setVerticalAlignment(VerticalAlignment.CENTER);
+
+            metaInput = wb.createCellStyle();
+            metaInput.setFont(fMetaLbl);
+            metaInput.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 252, (byte) 232}, null));
+            metaInput.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            applyThinBorders(metaInput);
+            metaInput.setAlignment(HorizontalAlignment.CENTER);
+            metaInput.setVerticalAlignment(VerticalAlignment.CENTER);
+
+            XSSFFont fHint = wb.createFont();
+            fHint.setFontName("Calibri");
+            fHint.setFontHeightInPoints((short) 10);
+            fHint.setItalic(true);
+            fHint.setColor(new XSSFColor(new byte[]{(byte) 21, (byte) 128, (byte) 61}, null));
+            metaHint = wb.createCellStyle();
+            metaHint.setFont(fHint);
+            metaHint.setAlignment(HorizontalAlignment.LEFT);
+            metaHint.setVerticalAlignment(VerticalAlignment.CENTER);
+
+            XSSFFont fHeader = wb.createFont();
+            fHeader.setFontName("Calibri");
+            fHeader.setFontHeightInPoints((short) 10);
+            fHeader.setBold(true);
+            fHeader.setColor(IndexedColors.WHITE.getIndex());
+
+            headerMain = wb.createCellStyle();
+            headerMain.setFont(fHeader);
+            headerMain.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 30, (byte) 58, (byte) 138}, null));
+            headerMain.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            headerMain.setAlignment(HorizontalAlignment.CENTER);
+            headerMain.setVerticalAlignment(VerticalAlignment.CENTER);
+            headerMain.setWrapText(true);
+            applyThinBorders(headerMain);
+
+            headerNumeric = wb.createCellStyle();
+            headerNumeric.setFont(fHeader);
+            headerNumeric.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 21, (byte) 128, (byte) 61}, null));
+            headerNumeric.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            headerNumeric.setAlignment(HorizontalAlignment.CENTER);
+            headerNumeric.setVerticalAlignment(VerticalAlignment.CENTER);
+            headerNumeric.setWrapText(true);
+            applyThinBorders(headerNumeric);
+
+            XSSFFont fBody = wb.createFont();
+            fBody.setFontName("Calibri");
+            fBody.setFontHeightInPoints((short) 10);
+
+            XSSFFont fBodyBold = wb.createFont();
+            fBodyBold.setFontName("Calibri");
+            fBodyBold.setFontHeightInPoints((short) 10);
+            fBodyBold.setBold(true);
+
+            XSSFColor lightSlate = new XSSFColor(new byte[]{(byte) 248, (byte) 250, (byte) 252}, null);
+
+            lockedCenter = wb.createCellStyle();
+            lockedCenter.setFont(fBody);
+            lockedCenter.setFillForegroundColor(lightSlate);
+            lockedCenter.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            lockedCenter.setAlignment(HorizontalAlignment.CENTER);
+            lockedCenter.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(lockedCenter);
+
+            lockedCenterBold = wb.createCellStyle();
+            lockedCenterBold.setFont(fBodyBold);
+            lockedCenterBold.setFillForegroundColor(lightSlate);
+            lockedCenterBold.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            lockedCenterBold.setAlignment(HorizontalAlignment.CENTER);
+            lockedCenterBold.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(lockedCenterBold);
+
+            lockedLeft = wb.createCellStyle();
+            lockedLeft.setFont(fBody);
+            lockedLeft.setFillForegroundColor(lightSlate);
+            lockedLeft.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            lockedLeft.setAlignment(HorizontalAlignment.LEFT);
+            lockedLeft.setVerticalAlignment(VerticalAlignment.CENTER);
+            lockedLeft.setWrapText(true);
+            applyThinBorders(lockedLeft);
+
+            XSSFFont fTech = wb.createFont();
+            fTech.setFontName("Calibri");
+            fTech.setFontHeightInPoints((short) 10);
+            fTech.setBold(true);
+            fTech.setColor(new XSSFColor(new byte[]{(byte) 29, (byte) 78, (byte) 216}, null));
+            groupTech = wb.createCellStyle();
+            groupTech.setFont(fTech);
+            groupTech.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 239, (byte) 246, (byte) 255}, null));
+            groupTech.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            groupTech.setAlignment(HorizontalAlignment.CENTER);
+            groupTech.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(groupTech);
+
+            XSSFFont fEcon = wb.createFont();
+            fEcon.setFontName("Calibri");
+            fEcon.setFontHeightInPoints((short) 10);
+            fEcon.setBold(true);
+            fEcon.setColor(new XSSFColor(new byte[]{(byte) 67, (byte) 56, (byte) 202}, null));
+            groupEcon = wb.createCellStyle();
+            groupEcon.setFont(fEcon);
+            groupEcon.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 238, (byte) 242, (byte) 255}, null));
+            groupEcon.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            groupEcon.setAlignment(HorizontalAlignment.CENTER);
+            groupEcon.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(groupEcon);
+
+            editableInt = wb.createCellStyle();
+            editableInt.setFont(fBody);
+            editableInt.setDataFormat(intFmt);
+            editableInt.setAlignment(HorizontalAlignment.RIGHT);
+            editableInt.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(editableInt);
+
+            editableText = wb.createCellStyle();
+            editableText.setFont(fBody);
+            editableText.setAlignment(HorizontalAlignment.LEFT);
+            editableText.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(editableText);
+
+            editableCenter = wb.createCellStyle();
+            editableCenter.setFont(fBody);
+            editableCenter.setAlignment(HorizontalAlignment.CENTER);
+            editableCenter.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(editableCenter);
+
+            XSSFFont fSec = wb.createFont();
+            fSec.setFontName("Calibri");
+            fSec.setFontHeightInPoints((short) 11);
+            fSec.setBold(true);
+            fSec.setColor(new XSSFColor(new byte[]{(byte) 15, (byte) 23, (byte) 42}, null));
+            guideSection = wb.createCellStyle();
+            guideSection.setFont(fSec);
+
+            XSSFFont fImp = wb.createFont();
+            fImp.setFontName("Calibri");
+            fImp.setFontHeightInPoints((short) 10);
+            fImp.setBold(true);
+            fImp.setColor(new XSSFColor(new byte[]{(byte) 21, (byte) 128, (byte) 61}, null));
+            guideImportant = wb.createCellStyle();
+            guideImportant.setFont(fImp);
+            guideImportant.setWrapText(true);
+
+            guideNormal = wb.createCellStyle();
+            guideNormal.setFont(fBody);
+            guideNormal.setWrapText(true);
+        }
+
+        private static void applyThinBorders(XSSFCellStyle style) {
+            style.setBorderTop(BorderStyle.THIN);
+            style.setBorderBottom(BorderStyle.THIN);
+            style.setBorderLeft(BorderStyle.THIN);
+            style.setBorderRight(BorderStyle.THIN);
+        }
+    }
+
+    private static void recomputeFacultyRates(FacultyGroupStats f) {
+        if (f == null) return;
+        f.rateByFinal = f.finalStudents > 0 ? round2(f.graduatedStudents * 100.0 / f.finalStudents) : 0.0;
+        f.rateByInitial = f.initialStudents > 0 ? round2(f.graduatedStudents * 100.0 / f.initialStudents) : 0.0;
+    }
+
+    private static void recomputeMajorRates(MajorRow m) {
+        if (m == null) return;
+        m.rateByFinal = m.finalStudents > 0 ? round2(m.graduatedStudents * 100.0 / m.finalStudents) : 0.0;
+        m.rateByInitial = m.initialStudents > 0 ? round2(m.graduatedStudents * 100.0 / m.initialStudents) : 0.0;
+    }
+
+    private static FacultyGroupStats copyStats(FacultyGroupStats src) {
+        if (src == null) return new FacultyGroupStats();
+        FacultyGroupStats c = new FacultyGroupStats();
+        c.initialStudents = src.initialStudents;
+        c.finalStudents = src.finalStudents;
+        c.eligibleStudents = src.eligibleStudents;
+        c.graduatedStudents = src.graduatedStudents;
+        c.rateByFinal = src.rateByFinal;
+        c.rateByInitial = src.rateByInitial;
+        return c;
+    }
+
+    private static FacultyGroupStats aggregateFaculty(FacultyGroupStats a, FacultyGroupStats b) {
+        FacultyGroupStats agg = new FacultyGroupStats();
+        agg.initialStudents = (a != null ? a.initialStudents : 0) + (b != null ? b.initialStudents : 0);
+        agg.finalStudents = (a != null ? a.finalStudents : 0) + (b != null ? b.finalStudents : 0);
+        agg.eligibleStudents = (a != null ? a.eligibleStudents : 0) + (b != null ? b.eligibleStudents : 0);
+        agg.graduatedStudents = (a != null ? a.graduatedStudents : 0) + (b != null ? b.graduatedStudents : 0);
+        recomputeFacultyRates(agg);
+        return agg;
+    }
+
+    private static FacultyGroupStats rowToStats(Map<String, Object> r) {
+        FacultyGroupStats f = new FacultyGroupStats();
+        f.initialStudents = toInt(r.get("initial_students"));
+        f.finalStudents = toInt(r.get("final_students"));
+        f.eligibleStudents = toInt(r.get("eligible_students"));
+        f.graduatedStudents = toInt(r.get("graduated_students"));
+        f.rateByFinal = toDouble(r.get("graduation_rate_by_final"));
+        f.rateByInitial = toDouble(r.get("graduation_rate_by_initial"));
+        return f;
+    }
+
+    private static int toInt(Object val) {
+        if (val instanceof Number) return ((Number) val).intValue();
+        if (val == null) return 0;
+        try { return Integer.parseInt(String.valueOf(val).trim()); } catch (Exception e) { return 0; }
+    }
+
+    private static double toDouble(Object val) {
+        if (val instanceof Number) return ((Number) val).doubleValue();
+        if (val == null) return 0.0;
+        try { return Double.parseDouble(String.valueOf(val).trim()); } catch (Exception e) { return 0.0; }
+    }
+
     private Sheet findSheet(Workbook wb, String... names) {
         for (String n : names) {
             Sheet s = wb.getSheet(n);
@@ -548,114 +1721,8 @@ public class KpiT103Controller {
         return null;
     }
 
-    private SheetData parseSheet(Sheet sheet, FormulaEvaluator evaluator, String campus, String cohort) {
-        SheetData sd = new SheetData(campus);
-
-        // Find columns for Khối Kỹ thuật & Khối Kinh tế
-        int techCol = -1;
-        int econCol = -1;
-
-        // Search row 2, 3, 4 for headers
-        for (int r = 1; r <= 4; r++) {
-            Row row = sheet.getRow(r);
-            if (row == null) continue;
-            for (int c = 0; c < row.getLastCellNum(); c++) {
-                String val = getCellString(row, c).trim().toLowerCase();
-                if (techCol == -1 && (val.contains("khối kỹ thuật") || (val.contains("kỹ thuật") && val.contains("tổng")))) {
-                    techCol = c;
-                }
-                if (econCol == -1 && (val.contains("kinh tế") || val.contains("kinh tế và truyền thông"))) {
-                    econCol = c;
-                }
-            }
-        }
-
-        // Fallbacks if not detected by header text
-        if (techCol == -1) {
-            techCol = "HN".equalsIgnoreCase(campus) ? 14 : 16; // O=14 (HN), Q=16 (HCM)
-        }
-        if (econCol == -1) {
-            econCol = "HN".equalsIgnoreCase(campus) ? 16 : 18; // Q=16 (HN), S=18 (HCM)
-        }
-
-        // Extract numbers for row 6 (đầu khóa), 7 (cuối khóa), 8 (đủ ĐK), 9 (tốt nghiệp)
-        // 0-indexed: row 5 is Row 6; row 6 is Row 7; row 7 is Row 8; row 8 is Row 9
-        Row r6 = sheet.getRow(5);
-        Row r7 = sheet.getRow(6);
-        Row r8 = sheet.getRow(7);
-        Row r9 = sheet.getRow(8);
-
-        // Technical Faculty
-        sd.technical.initialStudents = getCellInt(r6, techCol, evaluator);
-        sd.technical.finalStudents = getCellInt(r7, techCol, evaluator);
-        sd.technical.eligibleStudents = getCellInt(r8, techCol, evaluator);
-        sd.technical.graduatedStudents = getCellInt(r9, techCol, evaluator);
-        if (sd.technical.finalStudents > 0) {
-            sd.technical.rateByFinal = Math.round((sd.technical.graduatedStudents * 100.0 / sd.technical.finalStudents) * 100.0) / 100.0;
-        }
-        if (sd.technical.initialStudents > 0) {
-            sd.technical.rateByInitial = Math.round((sd.technical.graduatedStudents * 100.0 / sd.technical.initialStudents) * 100.0) / 100.0;
-        }
-
-        // Economics Faculty
-        sd.economics.initialStudents = getCellInt(r6, econCol, evaluator);
-        sd.economics.finalStudents = getCellInt(r7, econCol, evaluator);
-        sd.economics.eligibleStudents = getCellInt(r8, econCol, evaluator);
-        sd.economics.graduatedStudents = getCellInt(r9, econCol, evaluator);
-        if (sd.economics.finalStudents > 0) {
-            sd.economics.rateByFinal = Math.round((sd.economics.graduatedStudents * 100.0 / sd.economics.finalStudents) * 100.0) / 100.0;
-        }
-        if (sd.economics.initialStudents > 0) {
-            sd.economics.rateByInitial = Math.round((sd.economics.graduatedStudents * 100.0 / sd.economics.initialStudents) * 100.0) / 100.0;
-        }
-
-        // Parse individual majors from columns C (col 2) up to techCol
-        Row majorHeaderRow = sheet.getRow(3);
-        if (majorHeaderRow != null) {
-            for (int c = 2; c < techCol; c += 2) {
-                String majorCode = getCellString(majorHeaderRow, c).trim();
-                if (majorCode.isEmpty() || majorCode.equalsIgnoreCase("sl") || majorCode.equalsIgnoreCase("tt")) {
-                    continue;
-                }
-                MajorRow mr = new MajorRow();
-                mr.campus = campus;
-                mr.facultyGroup = "KY_THUAT";
-                mr.majorCode = majorCode;
-                mr.majorName = resolveMajorName(majorCode);
-                mr.initialStudents = getCellInt(r6, c, evaluator);
-                mr.finalStudents = getCellInt(r7, c, evaluator);
-                mr.eligibleStudents = getCellInt(r8, c, evaluator);
-                mr.graduatedStudents = getCellInt(r9, c, evaluator);
-                if (mr.finalStudents > 0) {
-                    mr.rateByFinal = Math.round((mr.graduatedStudents * 100.0 / mr.finalStudents) * 100.0) / 100.0;
-                }
-                if (mr.initialStudents > 0) {
-                    mr.rateByInitial = Math.round((mr.graduatedStudents * 100.0 / mr.initialStudents) * 100.0) / 100.0;
-                }
-                sd.majors.add(mr);
-            }
-        }
-
-        return sd;
-    }
-
-    private FacultyGroupStats aggregateFaculty(FacultyGroupStats a, FacultyGroupStats b) {
-        FacultyGroupStats agg = new FacultyGroupStats();
-        agg.initialStudents = (a != null ? a.initialStudents : 0) + (b != null ? b.initialStudents : 0);
-        agg.finalStudents = (a != null ? a.finalStudents : 0) + (b != null ? b.finalStudents : 0);
-        agg.eligibleStudents = (a != null ? a.eligibleStudents : 0) + (b != null ? b.eligibleStudents : 0);
-        agg.graduatedStudents = (a != null ? a.graduatedStudents : 0) + (b != null ? b.graduatedStudents : 0);
-        if (agg.finalStudents > 0) {
-            agg.rateByFinal = Math.round((agg.graduatedStudents * 100.0 / agg.finalStudents) * 100.0) / 100.0;
-        }
-        if (agg.initialStudents > 0) {
-            agg.rateByInitial = Math.round((agg.graduatedStudents * 100.0 / agg.initialStudents) * 100.0) / 100.0;
-        }
-        return agg;
-    }
-
-    private String getCellString(Row row, int col) {
-        if (row == null) return "";
+    private static String getCellString(Row row, int col) {
+        if (row == null || col < 0) return "";
         Cell cell = row.getCell(col);
         if (cell == null) return "";
         try {
@@ -670,8 +1737,8 @@ public class KpiT103Controller {
         }
     }
 
-    private int getCellInt(Row row, int col, FormulaEvaluator evaluator) {
-        if (row == null) return 0;
+    private static int getCellInt(Row row, int col, FormulaEvaluator evaluator) {
+        if (row == null || col < 0) return 0;
         Cell cell = row.getCell(col);
         if (cell == null) return 0;
         try {
@@ -695,7 +1762,7 @@ public class KpiT103Controller {
         return 0;
     }
 
-    private int parseSafeInt(String s) {
+    private static int parseSafeInt(String s) {
         if (s == null) return 0;
         String clean = s.replaceAll("[^0-9]", "");
         if (clean.isEmpty()) return 0;
@@ -706,9 +1773,9 @@ public class KpiT103Controller {
         }
     }
 
-    private String resolveMajorName(String code) {
+    private static String resolveMajorName(String code) {
         if (code == null) return "";
-        String c = code.trim().toUpperCase();
+        String c = code.trim().toUpperCase(Locale.ROOT);
         if (c.equals("ĐTVT") || c.equals("DTVT")) return "Kỹ thuật Điện tử Viễn thông";
         if (c.equals("Đ-ĐT") || c.equals("D-DT") || c.equals("DDT")) return "Kỹ thuật Điện, Điện tử";
         if (c.equals("CNTT")) return "Công nghệ Thông tin";
@@ -719,6 +1786,77 @@ public class KpiT103Controller {
         return code;
     }
 
+    private JSONObject batchSnapshotToJson(BatchSnapshot b) {
+        FacultyGroupStats hnTot = b.hnTotal != null ? b.hnTotal : aggregateFaculty(b.hnTechnical, b.hnEconomics);
+        FacultyGroupStats hcmTot = b.hcmTotal != null ? b.hcmTotal : aggregateFaculty(b.hcmTechnical, b.hcmEconomics);
+        FacultyGroupStats allTech = b.allTechnical != null ? b.allTechnical : aggregateFaculty(b.hnTechnical, b.hcmTechnical);
+        FacultyGroupStats allEcon = b.allEconomics != null ? b.allEconomics : aggregateFaculty(b.hnEconomics, b.hcmEconomics);
+        FacultyGroupStats allTot = b.allTotal != null ? b.allTotal : aggregateFaculty(allTech, allEcon);
+
+        JSONObject obj = new JSONObject();
+        obj.put("batch_code", b.batchCode);
+        obj.put("batch_label", b.batchLabel != null ? b.batchLabel : defaultBatchLabel(b.batchCode));
+        obj.put("file_name", b.fileName != null ? b.fileName : JSONObject.NULL);
+        obj.put("uploaded_at", b.uploadedAt != null ? b.uploadedAt : JSONObject.NULL);
+        obj.put("uploaded_by", b.uploadedBy != null ? b.uploadedBy : JSONObject.NULL);
+        obj.put("cohort", b.cohort != null ? b.cohort : "");
+        obj.put("milestone", b.milestone != null ? b.milestone : "");
+        obj.put("ratio", allTot.rateByFinal);
+        obj.put("ratio_by_initial", allTot.rateByInitial);
+        obj.put("summary", buildSummaryJson(allTot, allTech, allEcon));
+        obj.put("campus_breakdown", buildCampusJson(
+            b.hnTechnical, b.hnEconomics, hnTot,
+            b.hcmTechnical, b.hcmEconomics, hcmTot
+        ));
+        obj.put("majors", majorsToJsonArray(b.majors));
+        return obj;
+    }
+
+    private JSONObject buildSummaryJson(FacultyGroupStats all, FacultyGroupStats tech, FacultyGroupStats econ) {
+        JSONObject summaryJson = new JSONObject();
+        summaryJson.put("all", facultyToJson(all));
+        summaryJson.put("technical", facultyToJson(tech));
+        summaryJson.put("economics", facultyToJson(econ));
+        return summaryJson;
+    }
+
+    private JSONObject buildCampusJson(
+            FacultyGroupStats hnTech, FacultyGroupStats hnEcon, FacultyGroupStats hnTot,
+            FacultyGroupStats hcmTech, FacultyGroupStats hcmEcon, FacultyGroupStats hcmTot) {
+        JSONObject campusJson = new JSONObject();
+        JSONObject hnJson = new JSONObject();
+        hnJson.put("technical", facultyToJson(hnTech));
+        hnJson.put("economics", facultyToJson(hnEcon));
+        hnJson.put("total", facultyToJson(hnTot));
+        campusJson.put("hn", hnJson);
+
+        JSONObject hcmJson = new JSONObject();
+        hcmJson.put("technical", facultyToJson(hcmTech));
+        hcmJson.put("economics", facultyToJson(hcmEcon));
+        hcmJson.put("total", facultyToJson(hcmTot));
+        campusJson.put("hcm", hcmJson);
+        return campusJson;
+    }
+
+    private JSONArray majorsToJsonArray(List<MajorRow> majors) {
+        JSONArray majorsArr = new JSONArray();
+        for (MajorRow m : majors) {
+            JSONObject mo = new JSONObject();
+            mo.put("campus", m.campus);
+            mo.put("facultyGroup", m.facultyGroup);
+            mo.put("majorCode", m.majorCode);
+            mo.put("majorName", m.majorName);
+            mo.put("initialStudents", m.initialStudents);
+            mo.put("finalStudents", m.finalStudents);
+            mo.put("eligibleStudents", m.eligibleStudents);
+            mo.put("graduatedStudents", m.graduatedStudents);
+            mo.put("rateByFinal", m.rateByFinal);
+            mo.put("rateByInitial", m.rateByInitial);
+            majorsArr.put(mo);
+        }
+        return majorsArr;
+    }
+
     private JSONObject facultyToJson(FacultyGroupStats f) {
         JSONObject obj = new JSONObject();
         obj.put("initialStudents", f != null ? f.initialStudents : 0);
@@ -727,17 +1865,6 @@ public class KpiT103Controller {
         obj.put("graduatedStudents", f != null ? f.graduatedStudents : 0);
         obj.put("rateByFinal", f != null ? f.rateByFinal : 0.0);
         obj.put("rateByInitial", f != null ? f.rateByInitial : 0.0);
-        return obj;
-    }
-
-    private JSONObject mapToFacultyJson(Map<String, Object> r) {
-        JSONObject obj = new JSONObject();
-        obj.put("initialStudents", r.get("initial_students") != null ? r.get("initial_students") : 0);
-        obj.put("finalStudents", r.get("final_students") != null ? r.get("final_students") : 0);
-        obj.put("eligibleStudents", r.get("eligible_students") != null ? r.get("eligible_students") : 0);
-        obj.put("graduatedStudents", r.get("graduated_students") != null ? r.get("graduated_students") : 0);
-        obj.put("rateByFinal", r.get("graduation_rate_by_final") != null ? r.get("graduation_rate_by_final") : 0.0);
-        obj.put("rateByInitial", r.get("graduation_rate_by_initial") != null ? r.get("graduation_rate_by_initial") : 0.0);
         return obj;
     }
 }

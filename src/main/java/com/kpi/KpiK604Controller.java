@@ -203,9 +203,9 @@ public class KpiK604Controller {
 
             // Sheet 1: Danh sach bao cao IQA
             XSSFSheet wsDetail = wb.createSheet("Danh sach bao cao IQA");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
             wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI K6.04: DANH SÁCH BÁO CÁO TỰ ĐÁNH GIÁ CẤP CƠ SỞ (IQA)");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
             wsDetail.createRow(1).createCell(0).setCellValue("Liệt kê danh sách báo cáo tự đánh giá cấp cơ sở (IQA) và trạng thái hoàn thiện trong kỳ báo cáo.");
 
             Row hRow = wsDetail.createRow(3);
@@ -213,7 +213,7 @@ public class KpiK604Controller {
                 "STT", "Năm / Kỳ (*)", "Mã báo cáo IQA", "Tên báo cáo tự đánh giá cấp cơ sở (*)",
                 "Phạm vi / Loại báo cáo", "Đơn vị chủ trì / Thực hiện",
                 "Trạng thái hoàn thiện (*)", "Ngày hoàn thiện / Ban hành",
-                "Số QĐ / Văn bản phê duyệt", "Người phê duyệt / Ký ban hành", "Ghi chú"
+                "Số QĐ / Văn bản phê duyệt", "Người phê duyệt / Ký ban hành"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -225,13 +225,13 @@ public class KpiK604Controller {
 
             // Sheet 2: Tong hop
             XSSFSheet wsSummary = wb.createSheet("Tong hop");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
             wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP SỐ BÁO CÁO TỰ ĐÁNH GIÁ CẤP CƠ SỞ ĐƯỢC HOÀN THIỆN (KPI K6.04)");
             Row sHeader = wsSummary.createRow(3);
             String[] sHeaders = {
                 "STT", "Năm / Kỳ (*)", "Tổng số báo cáo theo kế hoạch",
                 "Số báo cáo IQA đã hoàn thiện (K6.04)", "Số báo cáo đang thực hiện",
-                "Số báo cáo chưa thực hiện", "Tỷ lệ hoàn thiện (%)", "Ghi chú"
+                "Số báo cáo chưa thực hiện", "Tỷ lệ hoàn thiện (%)"
             };
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
@@ -747,7 +747,7 @@ public class KpiK604Controller {
 
         int headerRowIdx = -1;
         int colPeriod = 1, colCode = 2, colTitle = 3, colScope = 4, colUnit = 5;
-        int colStatus = 6, colDate = 7, colDecision = 8, colApprover = 9, colNotes = 10;
+        int colStatus = 6, colDate = 7, colDecision = 8, colApprover = 9, colNotes = -1;
 
         int maxScan = Math.min(12, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -832,7 +832,7 @@ public class KpiK604Controller {
             dr.completedDate = completedDate;
             dr.approvalDecisionNo = decisionNo;
             dr.approvedByName = getCellString(row.getCell(colApprover), evaluator);
-            dr.notes = getCellString(row.getCell(colNotes), evaluator);
+            dr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             dr.batchId = batchId;
 
             detailsByPeriod.computeIfAbsent(pi.periodCode, k -> new ArrayList<>()).add(dr);
@@ -849,7 +849,7 @@ public class KpiK604Controller {
             Map<String, PeriodInfo> periodMeta) {
 
         int headerRowIdx = 3;
-        int colPeriod = 1, colTotal = 2, colCompleted = 3, colInProgress = 4, colNotStarted = 5, colNotes = 7;
+        int colPeriod = 1, colTotal = 2, colCompleted = 3, colInProgress = 4, colNotStarted = 5, colNotes = -1;
 
         int maxScan = Math.min(10, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -912,7 +912,7 @@ public class KpiK604Controller {
             sr.completionRate = computeRate(completed, total);
             sr.sourceMode = "EXCEL_UPLOAD";
             sr.validationStatus = "OK";
-            sr.notes = getCellString(row.getCell(colNotes), evaluator);
+            sr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             sr.fileName = fileName;
             sr.batchId = batchId;
 

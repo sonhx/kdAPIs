@@ -268,5 +268,138 @@ class SurveyT107ServiceTest {
         verify(kpiH404CalculationService).calculateAndSaveH404(null, true);
         verify(kpiH405CalculationService).calculateAndSaveH405(null, true);
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void generateT107TemplateFollowsPtitThemeAndParsesRoundTrip() throws Exception {
+        byte[] bytes = surveyT107Service.generateT107ExcelTemplate();
+        assertTrue(bytes.length > 0);
+
+        try (XSSFWorkbook wb = new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            assertEquals("data", wb.getSheetName(0));
+            assertEquals("Huongdan", wb.getSheetName(1));
+
+            Sheet dataSheet = wb.getSheetAt(0);
+            assertEquals("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG", dataSheet.getRow(0).getCell(0).getStringCellValue());
+            assertEquals("Biểu mẫu nhập liệu KPI T1.07 — MỨC ĐỘ HÀI LÒNG SV VỀ CTĐT", dataSheet.getRow(1).getCell(0).getStringCellValue());
+            Row headerRow = dataSheet.getRow(3);
+            assertEquals(38, headerRow.getLastCellNum());
+            assertEquals("Họ tên sinh viên", headerRow.getCell(0).getStringCellValue());
+            assertEquals("Mã sinh viên", headerRow.getCell(1).getStringCellValue());
+            assertEquals("Ngành", headerRow.getCell(6).getStringCellValue());
+            assertEquals("Họ tên GV", headerRow.getCell(12).getStringCellValue());
+            assertTrue(headerRow.getCell(13).getStringCellValue().startsWith("1.1: Mục tiêu và Chuẩn đầu ra học phần - "));
+            assertTrue(headerRow.getCell(34).getStringCellValue().startsWith("1.6: Đánh giá tổng thể - "));
+            assertEquals("2.3: Đề xuất cụ thể để nâng cao chất lượng học phần:", headerRow.getCell(37).getStringCellValue());
+
+            Sheet guideSheet = wb.getSheetAt(1);
+            assertEquals("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG", guideSheet.getRow(0).getCell(0).getStringCellValue());
+            assertTrue(guideSheet.getRow(1).getCell(0).getStringCellValue().startsWith("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.07"));
+        }
+
+        when(transactionTemplate.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<JSONObject> cb = inv.getArgument(0);
+            return cb.doInTransaction(mock(TransactionStatus.class));
+        });
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_definitions")))
+                .thenReturn(Collections.emptyList());
+
+        JSONObject res = surveyT107Service.processT107Excel(
+                new ByteArrayInputStream(bytes),
+                "mau_t107_hai_long_sv_ctdt.xlsx",
+                "TERM_2025-2026_HK2",
+                "Admin",
+                null
+        );
+
+        assertEquals(200, res.getInt("code"));
+        assertEquals(2, res.getInt("total_responses"));
+        // 2 sample rows: all 22 criteria = "5 = Rất đồng ý" (5.0) and "4 = Đồng ý" (4.0) -> avg 4.5
+        assertEquals(4.5, res.getDouble("average_score"), 0.001);
+        assertEquals(5, res.getInt("structured_questions_count"));
+
+        ArgumentCaptor<Object[]> responseBatchCaptor = ArgumentCaptor.forClass(Object[].class);
+        verify(jdbcTemplate).update(contains("INSERT INTO dbo.survey_responses"), responseBatchCaptor.capture());
+        Object[] respParams = responseBatchCaptor.getValue();
+        // Verify first student metadata was NOT shadowed by Họ tên GV / Lớp
+        String firstRespMeta = String.join("|",
+                java.util.Arrays.stream(respParams)
+                        .map(p -> p instanceof SqlParameterValue ? String.valueOf(((SqlParameterValue) p).getValue()) : String.valueOf(p))
+                        .toArray(String[]::new));
+        assertTrue(firstRespMeta.contains("B25DCCN001"));
+        assertTrue(firstRespMeta.contains("Nguyễn Văn An"));
+        assertTrue(firstRespMeta.contains("Công nghệ thông tin"));
+        assertFalse(firstRespMeta.contains("Trần Văn Minh"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void processT107ExcelParsesRawSlinkExportAndSkipsIncompleteRows() throws Exception {
+        byte[] xlsx;
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            Sheet sheet = wb.createSheet("Khảo sát hài lòng SV về học phầ");
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("Họ tên sinh viên");
+            header.createCell(1).setCellValue("Mã sinh viên");
+            header.createCell(2).setCellValue("Giới tính");
+            header.createCell(3).setCellValue("Lớp");
+            header.createCell(4).setCellValue("Ngành");
+            header.createCell(5).setCellValue("Trạng thái");
+            header.createCell(6).setCellValue("Mã GV");
+            header.createCell(7).setCellValue("Họ tên GV");
+            header.createCell(8).setCellValue("1.1: Mục tiêu và Chuẩn đầu ra học phần - Mục tiêu và chuẩn đầu ra của học phần được giới thiệu rõ ràng ngay từ đầu môn học.");
+            header.createCell(9).setCellValue("1.3: Phương pháp giảng dạy - Giảng viên sử dụng phương pháp giảng dạy rõ ràng, dễ hiểu, giúp sinh viên tiếp thu bài hiệu quả.");
+            header.createCell(10).setCellValue("2.1: Những điểm mạnh nổi bật nhất của học phần:");
+
+            Row completed = sheet.createRow(1);
+            completed.createCell(0).setCellValue("Trần Bảo Ngọc");
+            completed.createCell(1).setCellValue("B23DCAT045");
+            completed.createCell(2).setCellValue("Nữ");
+            completed.createCell(3).setCellValue("D23CQAT01-B");
+            completed.createCell(4).setCellValue("An toàn thông tin");
+            completed.createCell(5).setCellValue("Đã hoàn thành");
+            completed.createCell(6).setCellValue("GV099");
+            completed.createCell(7).setCellValue("TS. Lê Hoàng");
+            completed.createCell(8).setCellValue("5 = Rất đồng ý");
+            completed.createCell(9).setCellValue("3 = Bình thường");
+            completed.createCell(10).setCellValue("5"); // open text must be ignored
+
+            Row incomplete = sheet.createRow(2);
+            incomplete.createCell(0).setCellValue("Phạm Minh Đức");
+            incomplete.createCell(1).setCellValue("B23DCAT046");
+            incomplete.createCell(2).setCellValue("Nam");
+            incomplete.createCell(3).setCellValue("D23CQAT01-B");
+            incomplete.createCell(4).setCellValue("An toàn thông tin");
+            incomplete.createCell(5).setCellValue("Chưa thực hiện");
+            incomplete.createCell(6).setCellValue("GV099");
+            incomplete.createCell(7).setCellValue("TS. Lê Hoàng");
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            wb.write(out);
+            xlsx = out.toByteArray();
+        }
+
+        when(transactionTemplate.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<JSONObject> cb = inv.getArgument(0);
+            return cb.doInTransaction(mock(TransactionStatus.class));
+        });
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_definitions")))
+                .thenReturn(Collections.emptyList());
+
+        JSONObject res = surveyT107Service.processT107Excel(
+                new ByteArrayInputStream(xlsx),
+                "Khảo_sát_hài_lòng_SV_về_học_phần_-_short.xlsx",
+                "TERM_2025-2026_HK2",
+                "Admin",
+                null
+        );
+
+        assertEquals(200, res.getInt("code"));
+        assertEquals(1, res.getInt("total_responses"));
+        // (5 + 3) / 2 = 4.0; incomplete row skipped; "Giảng viên..." rating column preserved
+        assertEquals(4.0, res.getDouble("average_score"), 0.001);
+        assertEquals(2, res.getInt("structured_questions_count"));
+    }
 }
 

@@ -668,14 +668,14 @@ public class KpiG204Controller {
             centerStyle.cloneStyleFrom(dataStyle);
             centerStyle.setAlignment(HorizontalAlignment.CENTER);
 
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 8));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
             Row r0 = sheet.createRow(0);
             r0.setHeightInPoints(28);
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI G2.04 — TỶ LỆ GIẢNG VIÊN HƯỚNG DẪN ĐỒ ÁN TỐT NGHIỆP (THEO KHOA CHUYÊN MÔN)");
             c0.setCellStyle(titleStyle);
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 8));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 7));
             Row r1 = sheet.createRow(1);
             r1.setHeightInPoints(20);
             Cell c1 = r1.createCell(0);
@@ -687,9 +687,9 @@ public class KpiG204Controller {
             String[] headers = {
                 "STT", "Năm học (*)", "Mã Khoa", "Tên Khoa chuyên môn (*)",
                 "Số GV hướng dẫn ĐATN (*)", "Tổng GV cơ hữu của Khoa (*)",
-                "Tỷ lệ G2.04 (%)", "Không áp dụng (N/A)", "Ghi chú"
+                "Tỷ lệ G2.04 (%)", "Không áp dụng (N/A)"
             };
-            int[] widths = {2200, 4200, 3800, 10500, 6200, 6600, 4600, 5200, 8000};
+            int[] widths = {2200, 4200, 3800, 10500, 6200, 6600, 4600, 5200};
             for (int i = 0; i < headers.length; i++) {
                 sheet.setColumnWidth(i, widths[i]);
                 Cell cell = hdr.createCell(i);
@@ -743,7 +743,6 @@ public class KpiG204Controller {
                 rateCell.setCellStyle(centerStyle);
 
                 row.createCell(7).setCellStyle(centerStyle);
-                row.createCell(8).setCellStyle(dataStyle);
             }
 
             int totalIdx = startRow + rowsToWrite.size();
@@ -763,7 +762,7 @@ public class KpiG204Controller {
                 "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU KPI G2.04 — TỶ LỆ GV HƯỚNG DẪN ĐATN (CHU KỲ NĂM HỌC)",
                 "1. Mỗi dòng tương ứng với 01 Khoa chuyên môn trong năm học cần kê khai.",
                 "2. Cột E (Số GV hướng dẫn ĐATN) và Cột F (Tổng GV cơ hữu của Khoa): nhập số nguyên, đảm bảo 0 ≤ Cột E ≤ Cột F và Cột F > 0.",
-                "3. Nếu Khoa không có sinh viên làm ĐATN trong năm học: để trống Cột E, F và nhập 'N/A' vào Cột H (kèm lý do ở Cột I).",
+                "3. Nếu Khoa không có sinh viên làm ĐATN trong năm học: để trống Cột E, F và nhập 'N/A' vào Cột H.",
                 "4. Các dòng Khoa chưa nhập số liệu (để trống Cột E, F, H) sẽ được hệ thống tự động bỏ qua khi tải lên.",
                 "5. Công thức toàn trường tính theo tỷ lệ có trọng số: (Σ GV hướng dẫn ÷ Σ Tổng GV cơ hữu các Khoa) × 100%."
             };
@@ -1318,7 +1317,7 @@ public class KpiG204Controller {
             List<String> errors) {
 
         int headerRowIdx = -1;
-        int colYear = 1, colCode = 2, colName = 3, colSup = 4, colTotal = 5, colNa = 7, colNotes = 8;
+        int colYear = 1, colCode = 2, colName = 3, colSup = 4, colTotal = 5, colNa = 7, colNotes = -1;
 
         for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -1353,7 +1352,7 @@ public class KpiG204Controller {
             String naStr = getCellString(row.getCell(colNa), evaluator);
             Integer sup = parseNonNegativeInt(row.getCell(colSup), evaluator);
             Integer tot = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String notes = getCellString(row.getCell(colNotes), evaluator);
+            String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             boolean isNa = !naStr.isEmpty() && (
                 normalizeText(naStr).contains("n/a") ||

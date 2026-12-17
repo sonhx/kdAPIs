@@ -12,7 +12,6 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.PreparedStatementCreator;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -48,25 +47,39 @@ class KpiD802ControllerTest {
     }
 
     @Test
-    void templateContainsTwoDataTabsAndHuongDanTab() throws Exception {
-        MvcResult res = mockMvc.perform(get("/kpi/d802/template"))
+    void d802AndD803TemplatesAreSeparateWithHuongdanTab() throws Exception {
+        MvcResult res802 = mockMvc.perform(get("/kpi/d802/template"))
                 .andExpect(status().isOk())
                 .andReturn();
-
-        byte[] bytes = res.getResponse().getContentAsByteArray();
-        assertTrue(bytes.length > 0);
-        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
-            assertEquals(3, wb.getNumberOfSheets());
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(res802.getResponse().getContentAsByteArray()))) {
+            assertEquals(2, wb.getNumberOfSheets());
             assertEquals("D8.02 - Giang vien", wb.getSheetName(0));
-            assertEquals("D8.03 - Sinh vien", wb.getSheetName(1));
-            assertEquals("Huong dan", wb.getSheetName(2));
+            assertEquals("Huongdan", wb.getSheetName(1));
+            Row headerRow = wb.getSheetAt(0).getRow(3);
+            assertNotNull(headerRow);
+            assertEquals(6, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(5).getStringCellValue().contains("D8.02"));
+            assertNull(headerRow.getCell(6));
+        }
+
+        MvcResult res803 = mockMvc.perform(get("/kpi/d803/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(res803.getResponse().getContentAsByteArray()))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            assertEquals("D8.03 - Sinh vien", wb.getSheetName(0));
+            assertEquals("Huongdan", wb.getSheetName(1));
+            Row headerRow = wb.getSheetAt(0).getRow(3);
+            assertNotNull(headerRow);
+            assertEquals(6, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(5).getStringCellValue().contains("D8.03"));
+            assertNull(headerRow.getCell(6));
         }
     }
 
     @Test
-    void uploadParsesBothTabsAndReturnsSuccess() throws Exception {
-        // Download generated template, populate HK1 2025-2026 on both tabs
-        byte[] templateBytes = mockMvc.perform(get("/kpi/d803/template"))
+    void uploadD802ParsesLecturerTemplateIndependently() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/d802/template"))
                 .andExpect(status().isOk())
                 .andReturn()
                 .getResponse()
@@ -79,17 +92,10 @@ class KpiD802ControllerTest {
             Row gvRow = gvSheet.getRow(6); // HK1 2025-2026
             gvRow.getCell(3).setCellValue(320); // active lecturers
             gvRow.getCell(4).setCellValue(400); // total lecturers -> 80.00%
-
-            Sheet svSheet = wb.getSheet("D8.03 - Sinh vien");
-            Row svRow = svSheet.getRow(6); // HK1 2025-2026
-            svRow.getCell(3).setCellValue(12750); // active students
-            svRow.getCell(4).setCellValue(15000); // total students -> 85.00%
-
             wb.write(out);
             filledBytes = out.toByteArray();
         }
 
-        // Mock DB lookup & queryForList for buildDataResponse
         Map<String, Object> dbRow = new LinkedHashMap<>();
         dbRow.put("id", 1L);
         dbRow.put("period_code", "TERM_2025-2026_HK1");
@@ -100,16 +106,16 @@ class KpiD802ControllerTest {
         dbRow.put("active_lecturers", 320);
         dbRow.put("lecturer_rate", 80.00);
         dbRow.put("lecturer_notes", "");
-        dbRow.put("total_students", 15000);
-        dbRow.put("active_students", 12750);
-        dbRow.put("student_rate", 85.00);
+        dbRow.put("total_students", null);
+        dbRow.put("active_students", null);
+        dbRow.put("student_rate", null);
         dbRow.put("student_notes", "");
         dbRow.put("source_mode", "EXCEL_UPLOAD");
         dbRow.put("validation_status", "OK");
         dbRow.put("notes", "");
-        dbRow.put("file_name", "mau_d802_d803_truy_cap_lms.xlsx");
+        dbRow.put("file_name", "mau_d802_gv_su_dung_lms.xlsx");
         dbRow.put("batch_id", "batch-1");
-        dbRow.put("uploaded_at", "2026-12-01T10:50:00");
+        dbRow.put("uploaded_at", "2026-12-17T10:50:00");
 
         when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ?"), anyString()))
                 .thenReturn(Collections.emptyList());
@@ -118,24 +124,98 @@ class KpiD802ControllerTest {
 
         MockMultipartFile file = new MockMultipartFile(
                 "file",
-                "mau_d802_d803_truy_cap_lms.xlsx",
+                "mau_d802_gv_su_dung_lms.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filledBytes
         );
 
         mockMvc.perform(multipart("/kpi/d802/upload")
                         .file(file)
-                        .param("period", "TERM_2025-2026_HK1")
-                        .param("kpi_code", "D8.02"))
+                        .param("period", "TERM_2025-2026_HK1"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.kpi_code").value("D8.02"))
                 .andExpect(jsonPath("$.uploaded_count").value(1))
                 .andExpect(jsonPath("$.active_d802_rate").value(80.0))
-                .andExpect(jsonPath("$.active_d803_rate").value(85.0))
                 .andExpect(jsonPath("$.active_rate").value(80.0));
 
         verify(jdbcTemplate, atLeastOnce()).update(anyString(), any(org.springframework.jdbc.core.PreparedStatementSetter.class));
         verify(kpiExtendService).invalidateKpisWithAssignmentsCache();
+    }
+
+    @Test
+    void uploadD803ParsesStudentTemplateIndependentlyAndRejectsWrongTemplate() throws Exception {
+        byte[] d803Template = mockMvc.perform(get("/kpi/d803/template"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        byte[] filledD803;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(d803Template));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet svSheet = wb.getSheet("D8.03 - Sinh vien");
+            Row svRow = svSheet.getRow(6); // HK1 2025-2026
+            svRow.getCell(3).setCellValue(12750);
+            svRow.getCell(4).setCellValue(15000); // 85.00%
+            wb.write(out);
+            filledD803 = out.toByteArray();
+        }
+
+        // Uploading D8.03 template to D8.02 endpoint should be rejected
+        MockMultipartFile wrongFile = new MockMultipartFile(
+                "file",
+                "mau_d803_sv_truy_cap_lms.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledD803
+        );
+        mockMvc.perform(multipart("/kpi/d802/upload")
+                        .file(wrongFile)
+                        .param("period", "TERM_2025-2026_HK1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        Map<String, Object> dbRow = new LinkedHashMap<>();
+        dbRow.put("id", 2L);
+        dbRow.put("period_code", "TERM_2025-2026_HK1");
+        dbRow.put("semester", "HK1");
+        dbRow.put("school_year", "2025-2026");
+        dbRow.put("row_order", 3);
+        dbRow.put("total_lecturers", null);
+        dbRow.put("active_lecturers", null);
+        dbRow.put("lecturer_rate", null);
+        dbRow.put("lecturer_notes", "");
+        dbRow.put("total_students", 15000);
+        dbRow.put("active_students", 12750);
+        dbRow.put("student_rate", 85.00);
+        dbRow.put("student_notes", "");
+        dbRow.put("source_mode", "EXCEL_UPLOAD");
+        dbRow.put("validation_status", "OK");
+        dbRow.put("notes", "");
+        dbRow.put("file_name", "mau_d803_sv_truy_cap_lms.xlsx");
+        dbRow.put("batch_id", "batch-2");
+        dbRow.put("uploaded_at", "2026-12-17T10:50:00");
+
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ?"), anyString()))
+                .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_d802_d803_lms_usage ORDER BY")))
+                .thenReturn(List.of(dbRow));
+
+        MockMultipartFile d803File = new MockMultipartFile(
+                "file",
+                "mau_d803_sv_truy_cap_lms.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledD803
+        );
+
+        mockMvc.perform(multipart("/kpi/d803/upload")
+                        .file(d803File)
+                        .param("period", "TERM_2025-2026_HK1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.kpi_code").value("D8.03"))
+                .andExpect(jsonPath("$.active_d803_rate").value(85.0))
+                .andExpect(jsonPath("$.active_rate").value(85.0));
     }
 
     @Test
@@ -172,16 +252,16 @@ class KpiD802ControllerTest {
     }
 
     @Test
-    void saveManualSummaryValidatesAndReturnsRates() throws Exception {
+    void saveManualSummaryD803SavesOnlyStudentFields() throws Exception {
         Map<String, Object> dbRow = new LinkedHashMap<>();
-        dbRow.put("id", 2L);
+        dbRow.put("id", 3L);
         dbRow.put("period_code", "TERM_2025-2026_HK2");
         dbRow.put("semester", "HK2");
         dbRow.put("school_year", "2025-2026");
         dbRow.put("row_order", 1);
-        dbRow.put("total_lecturers", 200);
-        dbRow.put("active_lecturers", 180);
-        dbRow.put("lecturer_rate", 90.00);
+        dbRow.put("total_lecturers", null);
+        dbRow.put("active_lecturers", null);
+        dbRow.put("lecturer_rate", null);
         dbRow.put("lecturer_notes", "");
         dbRow.put("total_students", 10000);
         dbRow.put("active_students", 8800);
@@ -191,8 +271,8 @@ class KpiD802ControllerTest {
         dbRow.put("validation_status", "OK");
         dbRow.put("notes", "");
         dbRow.put("file_name", "Nhập trực tiếp trên hệ thống");
-        dbRow.put("batch_id", "batch-2");
-        dbRow.put("uploaded_at", "2026-12-01T10:50:00");
+        dbRow.put("batch_id", "batch-3");
+        dbRow.put("uploaded_at", "2026-12-17T10:50:00");
 
         when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ?"), anyString()))
                 .thenReturn(Collections.emptyList());
@@ -202,9 +282,6 @@ class KpiD802ControllerTest {
         String payload = """
                 {
                   "period": "TERM_2025-2026_HK2",
-                  "kpi_code": "D8.03",
-                  "total_lecturers": 200,
-                  "active_lecturers": 180,
                   "total_students": 10000,
                   "active_students": 8800
                 }
@@ -215,7 +292,7 @@ class KpiD802ControllerTest {
                         .content(payload))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("SUCCESS"))
-                .andExpect(jsonPath("$.active_d802_rate").value(90.0))
+                .andExpect(jsonPath("$.kpi_code").value("D8.03"))
                 .andExpect(jsonPath("$.active_d803_rate").value(88.0))
                 .andExpect(jsonPath("$.active_rate").value(88.0));
     }

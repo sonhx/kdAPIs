@@ -223,9 +223,9 @@ public class KpiD805Controller {
 
             // Sheet 1: Danh sach he thong du lieu
             XSSFSheet wsDetail = wb.createSheet("Danh sach he thong du lieu");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 11));
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
             wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI D8.05: DANH SÁCH HỆ THỐNG DỮ LIỆU & PHÂN QUYỀN NGƯỜI CHỊU TRÁCH NHIỆM");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 11));
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 10));
             wsDetail.createRow(1).createCell(0).setCellValue("Liệt kê toàn bộ hệ thống dữ liệu và đánh dấu trạng thái phân quyền người chịu trách nhiệm (D8.05 = Hệ thống có phân quyền / Tổng hệ thống × 100%).");
 
             Row hRow = wsDetail.createRow(3);
@@ -233,7 +233,7 @@ public class KpiD805Controller {
                 "STT", "Năm / Kỳ (*)", "Mã hệ thống", "Tên hệ thống dữ liệu (*)",
                 "Nhóm hệ thống", "Đơn vị quản lý / Vận hành", "Trạng thái phân quyền (*)",
                 "Người chịu trách nhiệm / Quản trị", "Cơ chế / Cấp phân quyền",
-                "Số QĐ / Văn bản phân quyền", "Ngày phân quyền / Rà soát", "Ghi chú"
+                "Số QĐ / Văn bản phân quyền", "Ngày phân quyền / Rà soát"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -256,12 +256,12 @@ public class KpiD805Controller {
 
             // Sheet 2: Tong hop
             XSSFSheet wsSummary = wb.createSheet("Tong hop");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
             wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP TỶ LỆ HỆ THỐNG DỮ LIỆU CÓ NGƯỜI CHỊU TRÁCH NHIỆM (KPI D8.05)");
             Row sHeader = wsSummary.createRow(3);
             String[] sHeaders = {
                 "STT", "Năm / Kỳ (*)", "Tổng số hệ thống dữ liệu", "Số hệ thống có phân quyền",
-                "Số hệ thống chưa phân quyền", "Tỷ lệ D8.05 (%)", "Ghi chú"
+                "Số hệ thống chưa phân quyền", "Tỷ lệ D8.05 (%)"
             };
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
@@ -803,7 +803,7 @@ public class KpiD805Controller {
 
         int headerRowIdx = -1;
         int colPeriod = 1, colCode = 2, colName = 3, colCategory = 4, colUnit = 5;
-        int colStatus = 6, colPerson = 7, colMechanism = 8, colDecision = 9, colDate = 10, colNotes = 11;
+        int colStatus = 6, colPerson = 7, colMechanism = 8, colDecision = 9, colDate = 10, colNotes = -1;
 
         int maxScan = Math.min(12, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -892,7 +892,7 @@ public class KpiD805Controller {
             dr.accessControlMechanism = getCellString(row.getCell(colMechanism), evaluator);
             dr.decisionNo = decisionNo;
             dr.assignedDate = assignedDate;
-            dr.notes = getCellString(row.getCell(colNotes), evaluator);
+            dr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             dr.batchId = batchId;
 
             detailsByPeriod.computeIfAbsent(pi.periodCode, k -> new ArrayList<>()).add(dr);
@@ -909,7 +909,7 @@ public class KpiD805Controller {
             Map<String, PeriodInfo> periodMeta) {
 
         int headerRowIdx = 3;
-        int colPeriod = 1, colTotal = 2, colAssigned = 3, colUnassigned = 4, colNotes = 6;
+        int colPeriod = 1, colTotal = 2, colAssigned = 3, colUnassigned = 4, colNotes = -1;
 
         int maxScan = Math.min(10, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -967,7 +967,7 @@ public class KpiD805Controller {
             sr.assignedRate = computeRate(assignedCount, total);
             sr.sourceMode = "EXCEL_UPLOAD";
             sr.validationStatus = "OK";
-            sr.notes = getCellString(row.getCell(colNotes), evaluator);
+            sr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             sr.fileName = fileName;
             sr.batchId = batchId;
 

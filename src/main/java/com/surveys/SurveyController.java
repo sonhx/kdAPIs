@@ -130,7 +130,7 @@ public class SurveyController {
         byte[] excelBytes = surveyT107Service.generateT107ExcelTemplate();
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-        headers.setContentDispositionFormData("attachment", "Mau_Khao_Sat_CTDT_T107.xlsx");
+        headers.setContentDispositionFormData("attachment", "mau_t107_hai_long_sv_ctdt.xlsx");
         return new ResponseEntity<>(excelBytes, headers, HttpStatus.OK);
     }
 

@@ -9,13 +9,14 @@ import jakarta.annotation.PostConstruct;
 import org.apache.poi.openxml4j.opc.OPCPackage;
 import org.apache.poi.openxml4j.opc.PackageAccess;
 import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.ss.util.CellReference;
 import org.apache.poi.xssf.eventusermodel.ReadOnlySharedStringsTable;
 import org.apache.poi.xssf.eventusermodel.XSSFReader;
 import org.apache.poi.xssf.eventusermodel.XSSFSheetXMLHandler;
 import org.apache.poi.xssf.model.StylesTable;
-import org.apache.poi.xssf.usermodel.XSSFComment;
-import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -803,49 +804,392 @@ public class SurveyT107Service {
         return StudentSurveyKpiSupport.parseLikertScore(strToParse, null, null);
     }
 
+    private static XSSFColor rgbColor(int r, int g, int b) {
+        return new XSSFColor(new byte[]{(byte) r, (byte) g, (byte) b}, null);
+    }
+
+    private static void applyThinBorders(XSSFCellStyle style, XSSFColor borderColor) {
+        style.setBorderTop(BorderStyle.THIN);
+        style.setBorderBottom(BorderStyle.THIN);
+        style.setBorderLeft(BorderStyle.THIN);
+        style.setBorderRight(BorderStyle.THIN);
+        style.setTopBorderColor(borderColor);
+        style.setBottomBorderColor(borderColor);
+        style.setLeftBorderColor(borderColor);
+        style.setRightBorderColor(borderColor);
+    }
+
     public byte[] generateT107ExcelTemplate() {
-        try (Workbook workbook = new XSSFWorkbook()) {
-            Sheet sheet = workbook.createSheet("data");
+        try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+            XSSFColor navy = rgbColor(0x1E, 0x3A, 0x8A);
+            XSSFColor teal = rgbColor(0x0F, 0x76, 0x6E);
+            XSSFColor titleBg = rgbColor(0xEF, 0xF6, 0xFF);
+            XSSFColor sectionBg = rgbColor(0xDB, 0xEA, 0xFE);
+            XSSFColor inputBg = rgbColor(0xFE, 0xF9, 0xC3);
+            XSSFColor zebraBg = rgbColor(0xF8, 0xFA, 0xFC);
+            XSSFColor noteBg = rgbColor(0xFF, 0xFB, 0xEB);
+            XSSFColor noteText = rgbColor(0xB4, 0x53, 0x09);
+            XSSFColor textDark = rgbColor(0x0F, 0x17, 0x2A);
+            XSSFColor borderSlate = rgbColor(0xCB, 0xD5, 0xE1);
+            XSSFColor white = rgbColor(0xFF, 0xFF, 0xFF);
 
-            CellStyle headerStyle = workbook.createCellStyle();
-            Font font = workbook.createFont();
-            font.setBold(true);
-            font.setColor(IndexedColors.WHITE.getIndex());
-            headerStyle.setFont(font);
-            headerStyle.setFillForegroundColor(IndexedColors.ROYAL_BLUE.getIndex());
-            headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            XSSFFont orgFont = workbook.createFont();
+            orgFont.setFontName("Calibri");
+            orgFont.setFontHeightInPoints((short) 11);
+            orgFont.setBold(true);
+            orgFont.setColor(navy);
 
-            Row headerRow = sheet.createRow(0);
-            String[] headers = {"STT", "Mã sinh viên", "Họ và tên", "Chương trình đào tạo", "Mức độ hài lòng (1-5)", "Ghi chú / Ý kiến đóng góp"};
+            XSSFFont titleFont = workbook.createFont();
+            titleFont.setFontName("Calibri");
+            titleFont.setFontHeightInPoints((short) 13);
+            titleFont.setBold(true);
+            titleFont.setColor(navy);
+
+            XSSFFont headerFont = workbook.createFont();
+            headerFont.setFontName("Calibri");
+            headerFont.setFontHeightInPoints((short) 10);
+            headerFont.setBold(true);
+            headerFont.setColor(white);
+
+            XSSFFont bodyFont = workbook.createFont();
+            bodyFont.setFontName("Calibri");
+            bodyFont.setFontHeightInPoints((short) 10);
+            bodyFont.setColor(textDark);
+
+            XSSFFont bodyBoldFont = workbook.createFont();
+            bodyBoldFont.setFontName("Calibri");
+            bodyBoldFont.setFontHeightInPoints((short) 10);
+            bodyBoldFont.setBold(true);
+            bodyBoldFont.setColor(textDark);
+
+            XSSFFont guideTitleFont = workbook.createFont();
+            guideTitleFont.setFontName("Calibri");
+            guideTitleFont.setFontHeightInPoints((short) 12);
+            guideTitleFont.setBold(true);
+            guideTitleFont.setColor(white);
+
+            XSSFFont guideSectionFont = workbook.createFont();
+            guideSectionFont.setFontName("Calibri");
+            guideSectionFont.setFontHeightInPoints((short) 10);
+            guideSectionFont.setBold(true);
+            guideSectionFont.setColor(navy);
+
+            XSSFFont noteLabelFont = workbook.createFont();
+            noteLabelFont.setFontName("Calibri");
+            noteLabelFont.setFontHeightInPoints((short) 10);
+            noteLabelFont.setBold(true);
+            noteLabelFont.setColor(noteText);
+
+            XSSFCellStyle orgStyle = workbook.createCellStyle();
+            orgStyle.setFont(orgFont);
+            orgStyle.setAlignment(HorizontalAlignment.LEFT);
+            orgStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            orgStyle.setIndention((short) 1);
+
+            XSSFCellStyle titleStyle = workbook.createCellStyle();
+            titleStyle.setFont(titleFont);
+            titleStyle.setFillForegroundColor(titleBg);
+            titleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            titleStyle.setAlignment(HorizontalAlignment.LEFT);
+            titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            titleStyle.setIndention((short) 1);
+            titleStyle.setBorderBottom(BorderStyle.MEDIUM);
+            titleStyle.setBottomBorderColor(navy);
+
+            XSSFCellStyle headerRefStyle = workbook.createCellStyle();
+            headerRefStyle.setFont(headerFont);
+            headerRefStyle.setFillForegroundColor(navy);
+            headerRefStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            headerRefStyle.setAlignment(HorizontalAlignment.CENTER);
+            headerRefStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            headerRefStyle.setWrapText(true);
+            applyThinBorders(headerRefStyle, borderSlate);
+
+            XSSFCellStyle headerInputStyle = workbook.createCellStyle();
+            headerInputStyle.setFont(headerFont);
+            headerInputStyle.setFillForegroundColor(teal);
+            headerInputStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            headerInputStyle.setAlignment(HorizontalAlignment.CENTER);
+            headerInputStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            headerInputStyle.setWrapText(true);
+            applyThinBorders(headerInputStyle, borderSlate);
+
+            XSSFCellStyle sttStyle = workbook.createCellStyle();
+            sttStyle.setFont(bodyFont);
+            sttStyle.setFillForegroundColor(zebraBg);
+            sttStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            sttStyle.setAlignment(HorizontalAlignment.CENTER);
+            sttStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(sttStyle, borderSlate);
+
+            XSSFCellStyle inputLeftStyle = workbook.createCellStyle();
+            inputLeftStyle.setFont(bodyFont);
+            inputLeftStyle.setFillForegroundColor(inputBg);
+            inputLeftStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            inputLeftStyle.setAlignment(HorizontalAlignment.LEFT);
+            inputLeftStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(inputLeftStyle, borderSlate);
+            inputLeftStyle.setLeftBorderColor(teal);
+            inputLeftStyle.setRightBorderColor(teal);
+
+            XSSFCellStyle inputCenterBoldStyle = workbook.createCellStyle();
+            inputCenterBoldStyle.setFont(bodyBoldFont);
+            inputCenterBoldStyle.setFillForegroundColor(inputBg);
+            inputCenterBoldStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            inputCenterBoldStyle.setAlignment(HorizontalAlignment.CENTER);
+            inputCenterBoldStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(inputCenterBoldStyle, borderSlate);
+            inputCenterBoldStyle.setLeftBorderColor(teal);
+            inputCenterBoldStyle.setRightBorderColor(teal);
+
+            // Sheet 1: Primary data sheet ("data") — exact 38-column S-Link Course Satisfaction schema
+            XSSFSheet sheet = workbook.createSheet("data");
+            sheet.setDisplayGridlines(true);
+            sheet.createFreezePane(2, 4);
+
+            String[] headers = {
+                "Họ tên sinh viên",
+                "Mã sinh viên",
+                "Giới tính",
+                "Dân tộc",
+                "Lớp",
+                "Khoá",
+                "Ngành",
+                "Trạng thái sinh viên",
+                "Trạng thái",
+                "Thời gian trả lời",
+                "Tên lớp học phần",
+                "Mã GV",
+                "Họ tên GV",
+                "1.1: Mục tiêu và Chuẩn đầu ra học phần - Mục tiêu học phần được công bố rõ ràng ngay từ đầu học kỳ",
+                "1.1: Mục tiêu và Chuẩn đầu ra học phần - Chuẩn đầu ra học phần phù hợp với chuẩn đầu ra chương trình đào tạo",
+                "1.1: Mục tiêu và Chuẩn đầu ra học phần - Chuẩn đầu ra học phần thể hiện đầy đủ kiến thức, kỹ năng và thái độ nghề nghiệp",
+                "1.1: Mục tiêu và Chuẩn đầu ra học phần - Tôi hiểu rõ các năng lực cần đạt sau khi hoàn thành học phần",
+                "1.2: Nội dung và cấu trúc học phần - Nội dung học phần được sắp xếp logic, có tính hệ thống",
+                "1.2: Nội dung và cấu trúc học phần - Khối lượng kiến thức phù hợp với số tín chỉ và thời lượng học",
+                "1.2: Nội dung và cấu trúc học phần - Nội dung học phần có tính cập nhật, gắn với thực tiễn ngành nghề",
+                "1.2: Nội dung và cấu trúc học phần - Sự liên kết giữa lý thuyết và thực hành được thể hiện rõ ràng",
+                "1.3: Phương pháp giảng dạy - Phương pháp giảng dạy khuyến khích sự tham gia chủ động của sinh viên",
+                "1.3: Phương pháp giảng dạy - Giảng viên sử dụng đa dạng phương pháp dạy – học (thảo luận, bài tập, dự án…)",
+                "1.3: Phương pháp giảng dạy - Phương pháp giảng dạy giúp tôi phát triển tư duy phản biện và tự học",
+                "1.3: Phương pháp giảng dạy - Giảng viên truyền đạt rõ ràng, dễ hiểu các nội dung trọng tâm",
+                "1.4: Phương pháp giảng dạy - Phương pháp đánh giá phù hợp với chuẩn đầu ra học phần",
+                "1.4: Phương pháp giảng dạy - Tiêu chí và thang điểm đánh giá được công bố rõ ràng",
+                "1.4: Phương pháp giảng dạy - Các hình thức đánh giá phản ánh đúng kết quả học tập của tôi",
+                "1.4: Phương pháp giảng dạy - Tôi nhận được phản hồi kịp thời và có giá trị cải thiện việc học",
+                "1.5: Điều kiện học tập và hỗ trợ sinh viên - Tài liệu học tập đáp ứng yêu cầu học phần",
+                "1.5: Điều kiện học tập và hỗ trợ sinh viên - Hệ thống LMS / nền tảng số hỗ trợ hiệu quả cho việc học",
+                "1.5: Điều kiện học tập và hỗ trợ sinh viên - Cơ sở vật chất, phòng học, thiết bị phục vụ học tập phù hợp",
+                "1.5: Điều kiện học tập và hỗ trợ sinh viên - Tôi nhận được sự hỗ trợ kịp thời từ giảng viên và nhà trường",
+                "1.6: Đánh giá tổng thể - Học phần này giúp tôi đạt được các năng lực cần thiết",
+                "1.6: Đánh giá tổng thể - Tôi hài lòng với chất lượng tổ chức và giảng dạy học phần",
+                "2.1: Những điểm mạnh nổi bật nhất của học phần:",
+                "2.2: Những nội dung/hoạt động cần cải tiến:",
+                "2.3: Đề xuất cụ thể để nâng cao chất lượng học phần:"
+            };
+            int lastColIdx = headers.length - 1; // 37 (Col AL)
+
+            // Row 1: Institution name
+            Row r0 = sheet.createRow(0);
+            r0.setHeightInPoints(22);
+            Cell orgCell = r0.createCell(0);
+            orgCell.setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            orgCell.setCellStyle(orgStyle);
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, lastColIdx));
+
+            // Row 2: Form title
+            Row r1 = sheet.createRow(1);
+            r1.setHeightInPoints(28);
+            for (int c = 0; c <= lastColIdx; c++) {
+                Cell cell = r1.createCell(c);
+                cell.setCellStyle(titleStyle);
+            }
+            r1.getCell(0).setCellValue("Biểu mẫu nhập liệu KPI T1.07 — MỨC ĐỘ HÀI LÒNG SV VỀ CTĐT");
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, lastColIdx));
+
+            // Row 3: Blank spacer
+            Row r2 = sheet.createRow(2);
+            r2.setHeightInPoints(8);
+
+            // Row 4: Table headers (Cols A-M metadata Navy, Cols N-AI 22 Likert criteria Teal, Cols AJ-AL open text Navy)
+            Row headerRow = sheet.createRow(3);
+            headerRow.setHeightInPoints(54);
             for (int i = 0; i < headers.length; i++) {
                 Cell cell = headerRow.createCell(i);
                 cell.setCellValue(headers[i]);
-                cell.setCellStyle(headerStyle);
+                boolean isLikertCol = (i >= 13 && i <= 34);
+                cell.setCellStyle(isLikertCol ? headerInputStyle : headerRefStyle);
             }
 
-            Object[][] sampleData = {
-                {1, "B21DCCN001", "Nguyễn Văn An", "Công nghệ thông tin", 5, "Chương trình đào tạo tốt, sát với thực tế"},
-                {2, "B21DCCN002", "Trần Thị Bình", "An toàn thông tin", 4, "Giảng viên nhiệt tình, tài liệu bài giảng phong phú"},
-                {3, "B21DCCN003", "Lê Hoàng Cường", "Khoa học dữ liệu", 4, "Môn thực hành chất lượng, đáp ứng chuẩn đầu ra"},
-                {4, "B21DCCN004", "Phạm Minh Đức", "Công nghệ thông tin", 5, "Rất hài lòng với nội dung học phần và dự án thực tế"},
-                {5, "B21DCCN005", "Vũ Thị Mai", "Truyền thông đa phương tiện", 3, "Cần bổ sung thêm thời lượng thực hành phòng lab"}
-            };
+            // Sample rows (Rows 5..6) matching exact S-Link format
+            String[][] sampleData = new String[2][headers.length];
+            String[] metaRow1 = {"Nguyễn Văn An", "B25DCCN001", "Nam", "", "D25CQCN01-B", "D25CQ", "Công nghệ thông tin", "Đang học", "Đã thực hiện", "10:06 25/06/2026", "INT1339-20252-01", "KCN100001", "Trần Văn Minh"};
+            String[] metaRow2 = {"Trần Thị Bình", "B25DCAT002", "Nữ", "", "D25CQAT01-B", "D25CQ", "An toàn thông tin", "Đang học", "Đã thực hiện", "10:15 25/06/2026", "BAS1107-20252-02", "KCB100002", "Lê Thị Lan"};
+            System.arraycopy(metaRow1, 0, sampleData[0], 0, metaRow1.length);
+            System.arraycopy(metaRow2, 0, sampleData[1], 0, metaRow2.length);
+            for (int c = 13; c <= 34; c++) {
+                sampleData[0][c] = "5 = Rất đồng ý";
+                sampleData[1][c] = "4 = Đồng ý";
+            }
+            sampleData[0][35] = "Giảng dạy dễ hiểu, bài tập thực tế";
+            sampleData[0][36] = "Không có";
+            sampleData[0][37] = "Tăng thêm thời lượng thực hành";
+            sampleData[1][35] = "Tài liệu học tập đầy đủ, rõ ràng";
+            sampleData[1][36] = "Bổ sung thêm bài tập mẫu";
+            sampleData[1][37] = "Cập nhật thêm ví dụ thực tế";
 
             for (int r = 0; r < sampleData.length; r++) {
-                Row row = sheet.createRow(r + 1);
-                Object[] rowData = sampleData[r];
-                for (int c = 0; c < rowData.length; c++) {
+                Row row = sheet.createRow(4 + r);
+                row.setHeightInPoints(22);
+                for (int c = 0; c < headers.length; c++) {
                     Cell cell = row.createCell(c);
-                    if (rowData[c] instanceof Number) {
-                        cell.setCellValue(((Number) rowData[c]).doubleValue());
+                    cell.setCellValue(sampleData[r][c]);
+                    if (c >= 13 && c <= 34) {
+                        cell.setCellStyle(inputCenterBoldStyle);
+                    } else if (c >= 35) {
+                        cell.setCellStyle(inputLeftStyle);
                     } else {
-                        cell.setCellValue(String.valueOf(rowData[c]));
+                        cell.setCellStyle(sttStyle);
                     }
                 }
             }
 
+            // Optional Likert dropdown on N5:AI500 (showErrorBox=false so plain 1..5 is also accepted)
+            DataValidationHelper dvHelper = sheet.getDataValidationHelper();
+            DataValidationConstraint dvConstraint = dvHelper.createExplicitListConstraint(new String[]{
+                "1 = Rất không đồng ý",
+                "2 = Không đồng ý",
+                "3 = Bình thường",
+                "4 = Đồng ý",
+                "5 = Rất đồng ý"
+            });
+            DataValidation dv = dvHelper.createValidation(dvConstraint, new CellRangeAddressList(4, 499, 13, 34));
+            dv.setShowErrorBox(false);
+            sheet.addValidationData(dv);
+
+            int[] metaWidths = {22, 16, 10, 10, 16, 12, 32, 18, 16, 18, 22, 14, 22};
             for (int i = 0; i < headers.length; i++) {
-                sheet.autoSizeColumn(i);
+                int w = i < metaWidths.length ? metaWidths[i] : (i <= 34 ? 26 : 34);
+                sheet.setColumnWidth(i, w * 256);
+            }
+
+            // Sheet 2: Standardized Huongdan
+            XSSFSheet guide = workbook.createSheet("Huongdan");
+            guide.setDisplayGridlines(true);
+            guide.setColumnWidth(0, 32 * 256);
+            guide.setColumnWidth(1, 88 * 256);
+
+            XSSFCellStyle guideTitleStyle = workbook.createCellStyle();
+            guideTitleStyle.setFont(guideTitleFont);
+            guideTitleStyle.setFillForegroundColor(navy);
+            guideTitleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            guideTitleStyle.setAlignment(HorizontalAlignment.LEFT);
+            guideTitleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            guideTitleStyle.setIndention((short) 1);
+
+            XSSFCellStyle guideSectionStyle = workbook.createCellStyle();
+            guideSectionStyle.setFont(guideSectionFont);
+            guideSectionStyle.setFillForegroundColor(sectionBg);
+            guideSectionStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            guideSectionStyle.setAlignment(HorizontalAlignment.LEFT);
+            guideSectionStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            guideSectionStyle.setIndention((short) 1);
+            applyThinBorders(guideSectionStyle, borderSlate);
+
+            XSSFCellStyle guideLabelStyle = workbook.createCellStyle();
+            guideLabelStyle.setFont(bodyBoldFont);
+            guideLabelStyle.setAlignment(HorizontalAlignment.LEFT);
+            guideLabelStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            guideLabelStyle.setWrapText(true);
+            guideLabelStyle.setIndention((short) 1);
+            applyThinBorders(guideLabelStyle, borderSlate);
+
+            XSSFCellStyle guideBodyStyle = workbook.createCellStyle();
+            guideBodyStyle.setFont(bodyFont);
+            guideBodyStyle.setAlignment(HorizontalAlignment.LEFT);
+            guideBodyStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            guideBodyStyle.setWrapText(true);
+            applyThinBorders(guideBodyStyle, borderSlate);
+
+            XSSFCellStyle guideNoteLabelStyle = workbook.createCellStyle();
+            guideNoteLabelStyle.setFont(noteLabelFont);
+            guideNoteLabelStyle.setFillForegroundColor(noteBg);
+            guideNoteLabelStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            guideNoteLabelStyle.setAlignment(HorizontalAlignment.LEFT);
+            guideNoteLabelStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            guideNoteLabelStyle.setWrapText(true);
+            guideNoteLabelStyle.setIndention((short) 1);
+            applyThinBorders(guideNoteLabelStyle, borderSlate);
+
+            XSSFCellStyle guideNoteBodyStyle = workbook.createCellStyle();
+            guideNoteBodyStyle.setFont(bodyFont);
+            guideNoteBodyStyle.setFillForegroundColor(noteBg);
+            guideNoteBodyStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            guideNoteBodyStyle.setAlignment(HorizontalAlignment.LEFT);
+            guideNoteBodyStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            guideNoteBodyStyle.setWrapText(true);
+            applyThinBorders(guideNoteBodyStyle, borderSlate);
+
+            Row gr0 = guide.createRow(0);
+            gr0.setHeightInPoints(22);
+            Cell gOrg = gr0.createCell(0);
+            gOrg.setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            gOrg.setCellStyle(orgStyle);
+            guide.addMergedRegion(new CellRangeAddress(0, 0, 0, 1));
+
+            Row gr1 = guide.createRow(1);
+            gr1.setHeightInPoints(28);
+            Cell gTitle0 = gr1.createCell(0);
+            gTitle0.setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.07 — MỨC ĐỘ HÀI LÒNG SV VỀ CTĐT");
+            gTitle0.setCellStyle(guideTitleStyle);
+            gr1.createCell(1).setCellStyle(guideTitleStyle);
+            guide.addMergedRegion(new CellRangeAddress(1, 1, 0, 1));
+
+            guide.createRow(2).setHeightInPoints(8);
+
+            String[][] guideEntries = {
+                {"section", "1. THÔNG TIN CHUNG", ""},
+                {"kv", "Tên chỉ số", "T1.07 — Mức độ hài lòng SV về CTĐT (Điểm, thang đo Likert 1–5)"},
+                {"kv", "Công thức tính", "Trung bình cộng điểm đánh giá (1–5) trên 22 tiêu chí (nhóm 1.1 – 1.6) của các lượt phản hồi hợp lệ"},
+                {"kv", "Đơn vị cung cấp dữ liệu", "Trung tâm KT&ĐBCLGD — Nguồn: Hệ thống khảo sát S-Link / QA"},
+                {"kv", "Sheet dữ liệu", "data (giữ nguyên tên sheet và vị trí sheet đầu tiên; cấu trúc 38 cột khớp 100% file xuất S-Link)"},
+                {"section", "2. CẤU TRÚC 38 CỘT TẠI SHEET \"data\" (CHUẨN S-LINK)", ""},
+                {"kv", "Cột A–M (Thông tin chung)", "Họ tên SV, Mã SV, Giới tính, Dân tộc, Lớp, Khoá, Ngành, Trạng thái SV, Trạng thái, Thời gian trả lời, Tên lớp học phần, Mã GV, Họ tên GV."},
+                {"kv", "Cột N–Q (Nhóm 1.1 — 4 tiêu chí)", "Mục tiêu và Chuẩn đầu ra học phần."},
+                {"kv", "Cột R–U (Nhóm 1.2 — 4 tiêu chí)", "Nội dung và cấu trúc học phần."},
+                {"kv", "Cột V–Y (Nhóm 1.3 — 4 tiêu chí)", "Phương pháp giảng dạy."},
+                {"kv", "Cột Z–AC (Nhóm 1.4 — 4 tiêu chí)", "Phương pháp đánh giá & phản hồi học tập."},
+                {"kv", "Cột AD–AG (Nhóm 1.5 — 4 tiêu chí)", "Điều kiện học tập và hỗ trợ sinh viên."},
+                {"kv", "Cột AH–AI (Nhóm 1.6 — 2 tiêu chí)", "Đánh giá tổng thể."},
+                {"kv", "Cột AJ–AL (Câu hỏi mở 2.1–2.3)", "Điểm mạnh nổi bật, nội dung cần cải tiến, đề xuất cụ thể (tùy chọn, không tính vào điểm trung bình)."},
+                {"section", "3. QUY ƯỚC THANG ĐIỂM & LƯU Ý TẢI LÊN", ""},
+                {"kv", "Thang đo Likert (Cột N–AI)", "Chọn từ danh sách: 1 = Rất không đồng ý | 2 = Không đồng ý | 3 = Bình thường | 4 = Đồng ý | 5 = Rất đồng ý (hoặc nhập trực tiếp số 1–5)."},
+                {"note", "Tương thích xuất S-Link", "Hệ thống hỗ trợ tải lên trực tiếp tệp xuất nguyên gốc từ S-Link (tiêu đề ở dòng 1) hoặc tệp nhập theo biểu mẫu này (tiêu đề ở dòng 4). Các dòng \"Chưa thực hiện\" không có điểm sẽ tự động bỏ qua."},
+                {"note", "Xóa dữ liệu mẫu", "Thay thế 2 dòng dữ liệu mẫu (dòng 5–6) bằng dữ liệu khảo sát thực tế trước khi tải lên màn hình nhập liệu KPI T1.07."}
+            };
+
+            int grIdx = 3;
+            for (String[] entry : guideEntries) {
+                Row gr = guide.createRow(grIdx);
+                if ("section".equals(entry[0])) {
+                    gr.setHeightInPoints(24);
+                    Cell c0 = gr.createCell(0);
+                    c0.setCellValue(entry[1]);
+                    c0.setCellStyle(guideSectionStyle);
+                    gr.createCell(1).setCellStyle(guideSectionStyle);
+                    guide.addMergedRegion(new CellRangeAddress(grIdx, grIdx, 0, 1));
+                } else {
+                    boolean isNote = "note".equals(entry[0]);
+                    Cell c0 = gr.createCell(0);
+                    Cell c1 = gr.createCell(1);
+                    c0.setCellValue(entry[1]);
+                    c1.setCellValue(entry[2]);
+                    c0.setCellStyle(isNote ? guideNoteLabelStyle : guideLabelStyle);
+                    c1.setCellStyle(isNote ? guideNoteBodyStyle : guideBodyStyle);
+                    int lines = Math.max(1, (int) Math.ceil(entry[2].length() / 86.0));
+                    gr.setHeightInPoints(Math.max(22, lines * 17 + 6));
+                }
+                grIdx++;
             }
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -1086,8 +1430,8 @@ public class SurveyT107Service {
                     buildSchemaFromHeaders(rowCells);
                     return;
                 }
-                // Ignore a lone merged title banner row above the real header row
-                if (rowCells.size() == 1 && rowNum == 0) {
+                // Ignore merged title banner rows above the real header row (e.g. Row 1 Org + Row 2 KPI Title)
+                if (rowCells.size() == 1 && rowNum <= 4) {
                     return;
                 }
                 headerChecked = true;
@@ -1229,19 +1573,24 @@ public class SurveyT107Service {
             return ColumnSpec.rating(colIndex, body, null);
         }
 
+        if (lower.contains("mã gv") || lower.contains("họ tên gv") || lower.contains("giảng viên")
+            || lower.equals("giới tính") || lower.equals("dân tộc")
+            || lower.equals("trạng thái") || lower.contains("trạng thái sinh viên")
+            || lower.contains("tên lớp học phần") || lower.equals("lớp")
+            || lower.equals("stt") || lower.equals("email") || lower.contains("thời gian") || lower.contains("timestamp")
+            || lower.equals("khóa") || lower.equals("khoá") || lower.startsWith("khóa ") || lower.startsWith("khoá ")
+            || lower.contains("năm thứ")) {
+            return new ColumnSpec(colIndex, ColumnRole.METADATA_SKIP, raw, null);
+        }
         if (lower.contains("mã sinh viên") || lower.contains("mã sv") || lower.equals("mssv") || lower.contains("student code")) {
             return new ColumnSpec(colIndex, ColumnRole.STUDENT_CODE, raw, null);
         }
         if (lower.contains("họ và tên") || lower.contains("họ tên") || lower.contains("student name")) {
             return new ColumnSpec(colIndex, ColumnRole.STUDENT_NAME, raw, null);
         }
-        if (lower.equals("stt") || lower.equals("email") || lower.contains("thời gian") || lower.contains("timestamp")
-            || lower.equals("khóa") || lower.startsWith("khóa ") || lower.contains("năm thứ")) {
-            return new ColumnSpec(colIndex, ColumnRole.METADATA_SKIP, raw, null);
-        }
         if (!lower.contains("hài lòng") && raw.length() <= 60
             && (lower.equals("chương trình đào tạo") || lower.equals("ngành") || lower.equals("ngành đào tạo")
-                || lower.equals("lớp") || lower.equals("khoa"))) {
+                || lower.equals("khoa"))) {
             return new ColumnSpec(colIndex, ColumnRole.PROGRAM, raw, null);
         }
         if (!lower.contains("hài lòng")

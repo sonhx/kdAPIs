@@ -93,7 +93,7 @@ class KpiQ701ControllerTest {
         dbRow.put("source_mode", "EXCEL_UPLOAD");
         dbRow.put("validation_status", "OK");
         dbRow.put("notes", "");
-        dbRow.put("file_name", "mau_q701_ty_le_gv_co_huu_sv_fte.xlsx");
+        dbRow.put("file_name", "mau_q701_gv_co_huu_sv_fte.xlsx");
         dbRow.put("batch_id", "batch-q701");
         dbRow.put("uploaded_at", "2026-12-16T17:15:00");
 
@@ -104,7 +104,7 @@ class KpiQ701ControllerTest {
 
         MockMultipartFile file = new MockMultipartFile(
                 "file",
-                "mau_q701_ty_le_gv_co_huu_sv_fte.xlsx",
+                "mau_q701_gv_co_huu_sv_fte.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filledBytes
         );

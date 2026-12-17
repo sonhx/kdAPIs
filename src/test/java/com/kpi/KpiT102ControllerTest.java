@@ -57,6 +57,11 @@ class KpiT102ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
             assertEquals(2, wb.getNumberOfSheets());
             assertTrue(wb.getSheetName(0).contains("T1.02"));
+            Row headerRow = wb.getSheetAt(0).getRow(3);
+            assertNotNull(headerRow);
+            assertEquals(5, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(4).getStringCellValue().contains("T1.02"));
+            assertNull(headerRow.getCell(5));
         }
     }
 
@@ -91,7 +96,7 @@ class KpiT102ControllerTest {
         dbRow.put("retention_rate", 95.00);
         dbRow.put("validation_status", "OK");
         dbRow.put("notes", "");
-        dbRow.put("file_name", "mau_t102_duy_tri_sinh_vien.xlsx");
+        dbRow.put("file_name", "mau_t102_duy_tri_sv.xlsx");
         dbRow.put("batch_id", "batch-t102");
         dbRow.put("uploaded_at", "2026-12-16T17:50:00");
 
@@ -102,7 +107,7 @@ class KpiT102ControllerTest {
 
         MockMultipartFile file = new MockMultipartFile(
                 "file",
-                "mau_t102_duy_tri_sinh_vien.xlsx",
+                "mau_t102_duy_tri_sv.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 filledBytes
         );

@@ -41,7 +41,7 @@ import java.util.regex.Pattern;
 public class KpiG205Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiG205Controller.class);
-    private static final String TEMPLATE_FILENAME = "mau_g205_so_bai_bao_binh_quan_gv.xlsx";
+    private static final String TEMPLATE_FILENAME = "mau_g205_bai_bao_binh_quan_gv.xlsx";
     private static final String[] TEMPLATE_SCHOOL_YEARS = {
         "2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"
     };
@@ -248,7 +248,7 @@ public class KpiG205Controller {
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI G2.05 — SỐ BÀI BÁO BÌNH QUÂN MỖI GIẢNG VIÊN");
             c0.setCellStyle(titleStyle);
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
 
             // Row 2: Subtitle
             Row r1 = sheet.createRow(1);
@@ -256,7 +256,7 @@ public class KpiG205Controller {
             Cell c1 = r1.createCell(0);
             c1.setCellValue("Công thức: Tổng số bài báo ÷ Tổng GV cơ hữu (làm tròn 1 chữ số thập phân) | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
             c1.setCellStyle(subStyle);
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
 
             sheet.createRow(2).setHeightInPoints(8);
 
@@ -268,8 +268,7 @@ public class KpiG205Controller {
                 "Năm học (*)",
                 "Tổng số bài báo (*)",
                 "Tổng GV cơ hữu (*)",
-                "Bình quân G2.05 (bài/GV)",
-                "Ghi chú"
+                "Bình quân G2.05 (bài/GV)"
             };
             for (int i = 0; i < headers.length; i++) {
                 Cell hc = hdr.createCell(i);
@@ -304,9 +303,6 @@ public class KpiG205Controller {
                     "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + ",1),\"\")"
                 );
                 ratioCell.setCellStyle(ratioStyle);
-
-                Cell noteCell = r.createCell(5);
-                noteCell.setCellStyle(noteInputStyle);
             }
 
             // Sheet 2: Instructions
@@ -424,7 +420,7 @@ public class KpiG205Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colPapers = 2, colTotal = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colPapers = 2, colTotal = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);

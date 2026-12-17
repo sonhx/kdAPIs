@@ -121,12 +121,12 @@ public class KpiN305Controller {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
 
             XSSFSheet sheet = wb.createSheet("N3.05 - SV NCKH voi GV");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI N3.05 - TY LE SV THAM GIA NGHIEN CUU VOI GV");
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So SV tham gia de tai voi GV (*)",
-                "Tong so SV (*)", "Ty le N3.05 (%)", "So de tai co SV tham gia", "Ghi chu"
+                "Tong so SV (*)", "Ty le N3.05 (%)", "So de tai co SV tham gia"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -252,7 +252,7 @@ public class KpiN305Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colResearch = 2, colTotal = 3, colProjects = 5, colNotes = 6;
+        int colStt = 0, colYear = 1, colResearch = 2, colTotal = 3, colProjects = 5, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -297,7 +297,7 @@ public class KpiN305Controller {
             Integer researchStudents = parseNonNegativeInt(row.getCell(colResearch), evaluator);
             Integer totalStudents = parseNonNegativeInt(row.getCell(colTotal), evaluator);
             Integer projectCount = parseNonNegativeInt(row.getCell(colProjects), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (researchStudents == null && totalStudents == null) {
                 continue;

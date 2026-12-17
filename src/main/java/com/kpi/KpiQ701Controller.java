@@ -46,7 +46,7 @@ import java.util.regex.Pattern;
 public class KpiQ701Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiQ701Controller.class);
-    private static final String TEMPLATE_FILENAME = "mau_q701_ty_le_gv_co_huu_sv_fte.xlsx";
+    private static final String TEMPLATE_FILENAME = "mau_q701_gv_co_huu_sv_fte.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -147,7 +147,7 @@ public class KpiQ701Controller {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
 
             XSSFSheet sheet = wb.createSheet("Q7.01 - Ty le GV co huu SV");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI Q7.01 - TY LE GV CO HUU / SV (FTE)");
 
             Row hdr = sheet.createRow(3);
@@ -156,8 +156,7 @@ public class KpiQ701Controller {
                 "Nam hoc (*)",
                 "So GV co huu (FTE GV) (*)",
                 "Tong so SV (FTE SV) (*)",
-                "Ty le Q7.01 (FTE GV / FTE SV)",
-                "Ghi chu"
+                "Ty le Q7.01 (FTE GV / FTE SV)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -285,7 +284,7 @@ public class KpiQ701Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colLecturers = 2, colStudents = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colLecturers = 2, colStudents = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -328,7 +327,7 @@ public class KpiQ701Controller {
 
             Double fteLecturers = parsePositiveDouble(row.getCell(colLecturers), evaluator);
             Double fteStudents = parsePositiveDouble(row.getCell(colStudents), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             // Skip completely blank school-year rows
             if (fteLecturers == null && fteStudents == null) {

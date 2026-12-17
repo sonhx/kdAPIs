@@ -1,6 +1,7 @@
 package com.kpi;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.servlet.http.HttpServletRequest;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.*;
@@ -28,10 +29,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * KpiD802Controller - Combined REST endpoints for KPI D8.02 & KPI D8.03 (P. Giáo vụ)
- * - D8.02: "Tỷ lệ GV sử dụng LMS thường xuyên" = GV truy cập > 1 lần/tuần / tổng GV × 100%
- * - D8.03: "Tỷ lệ SV truy cập LMS trung bình mỗi tuần" = SV truy cập > 1 lần/tuần / tổng SV × 100%
- * Excel workbook has 2 data tabs ("D8.02 - Giang vien", "D8.03 - Sinh vien") + "Huong dan" tab.
+ * KpiD802Controller - Independent REST endpoints for KPI D8.02 (GV) and KPI D8.03 (SV) (P. Giáo vụ)
+ * - D8.02 (/kpi/d802/*): "Tỷ lệ GV sử dụng LMS thường xuyên" = GV truy cập > 1 lần/tuần / tổng GV × 100%
+ *   Template: mau_d802_gv_su_dung_lms.xlsx (sheets: "D8.02 - Giang vien", "Huongdan")
+ * - D8.03 (/kpi/d803/*): "Tỷ lệ SV truy cập LMS trung bình mỗi tuần" = SV truy cập > 1 lần/tuần / tổng SV × 100%
+ *   Template: mau_d803_sv_truy_cap_lms.xlsx (sheets: "D8.03 - Sinh vien", "Huongdan")
  * Chu kỳ: Học kỳ (Semester, cycle_id = 6, e.g. TERM_2025-2026_HK1)
  */
 @RestController
@@ -39,7 +41,8 @@ import java.util.regex.Pattern;
 public class KpiD802Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiD802Controller.class);
-    private static final String TEMPLATE_FILENAME = "mau_d802_d803_truy_cap_lms.xlsx";
+    private static final String D802_TEMPLATE_FILENAME = "mau_d802_gv_su_dung_lms.xlsx";
+    private static final String D803_TEMPLATE_FILENAME = "mau_d803_sv_truy_cap_lms.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -105,60 +108,90 @@ public class KpiD802Controller {
         return "D8.02";
     }
 
+    private String resolveKpiCode(HttpServletRequest request, String explicitKpiCode) {
+        if (explicitKpiCode != null && !explicitKpiCode.trim().isEmpty()) {
+            return normalizeKpiCode(explicitKpiCode);
+        }
+        if (request != null && request.getRequestURI() != null
+                && request.getRequestURI().toLowerCase().contains("d803")) {
+            return "D8.03";
+        }
+        return "D8.02";
+    }
+
+    private String getTemplateFilename(String activeKpi) {
+        return "D8.03".equals(activeKpi) ? D803_TEMPLATE_FILENAME : D802_TEMPLATE_FILENAME;
+    }
+
     // -------------------------------------------------------------------------
     // 1. GET /kpi/d802/template & /kpi/d803/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            HttpServletRequest request,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+        String activeKpi = resolveKpiCode(request, kpiCode);
+        String filename = getTemplateFilename(activeKpi);
         try {
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + filename,
+                "public/templates/" + filename
             };
             for (String p : possiblePaths) {
                 File f = new File(p);
                 if (f.exists() && f.canRead()) {
                     byte[] data = Files.readAllBytes(Paths.get(p));
-                    return buildXlsxDownloadResponse(data);
+                    return buildXlsxDownloadResponse(data, filename);
                 }
             }
-            byte[] dynamicData = buildFallbackWorkbook();
-            return buildXlsxDownloadResponse(dynamicData);
+            byte[] dynamicData = buildFallbackWorkbook(activeKpi);
+            return buildXlsxDownloadResponse(dynamicData, filename);
         } catch (Exception e) {
-            log.error("Error downloading D8.02/D8.03 template", e);
+            log.error("Error downloading {} template", activeKpi, e);
             return ResponseEntity.internalServerError().build();
         }
     }
 
-    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data) {
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data, String filename) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
         headers.setContentLength(data.length);
         return ResponseEntity.ok().headers(headers).body(data);
     }
 
-    private byte[] buildFallbackWorkbook() throws Exception {
+    private byte[] buildFallbackWorkbook(String activeKpi) throws Exception {
+        boolean isD803 = "D8.03".equals(activeKpi);
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             String[][] semesters = {
                 {"1", "HK1", "2024-2025"}, {"2", "HK2", "2024-2025"},
                 {"3", "HK1", "2025-2026"}, {"4", "HK2", "2025-2026"}, {"5", "HK3", "2025-2026"},
                 {"6", "HK1", "2026-2027"}, {"7", "HK2", "2026-2027"}, {"8", "HK3", "2026-2027"}
             };
-            createFallbackDataSheet(wb, "D8.02 - Giang vien",
-                    "KE KHAI KPI D8.02 - TY LE GIANG VIEN SU DUNG LMS THUONG XUYEN",
-                    "So GV truy cap > 1 lan/tuan (*)", "Tong so GV (*)", "Ty le D8.02 (%)", semesters);
-            createFallbackDataSheet(wb, "D8.03 - Sinh vien",
-                    "KE KHAI KPI D8.03 - TY LE SINH VIEN TRUY CAP LMS TRUNG BINH MOI TUAN",
-                    "So SV truy cap > 1 lan/tuan (*)", "Tong so SV (*)", "Ty le D8.03 (%)", semesters);
-            XSSFSheet info = wb.createSheet("Huong dan");
+            if (isD803) {
+                createFallbackDataSheet(wb, "D8.03 - Sinh vien",
+                        "Biểu mẫu nhập liệu KPI D8.03 — TỶ LỆ SINH VIÊN TRUY CẬP LMS TRUNG BÌNH MỖI TUẦN",
+                        "Số SV truy cập > 1 lần/tuần (*)", "Tổng số SV (*)", "Tỷ lệ D8.03 (%)", semesters);
+            } else {
+                createFallbackDataSheet(wb, "D8.02 - Giang vien",
+                        "Biểu mẫu nhập liệu KPI D8.02 — TỶ LỆ GIẢNG VIÊN SỬ DỤNG LMS THƯỜNG XUYÊN",
+                        "Số GV truy cập > 1 lần/tuần (*)", "Tổng số GV (*)", "Tỷ lệ D8.02 (%)", semesters);
+            }
+            XSSFSheet info = wb.createSheet("Huongdan");
             info.setColumnWidth(0, 24000);
-            String[] lines = {
-                "HUONG DAN SU DUNG BIEU MAU DUNG CHUNG KPI D8.02 & D8.03",
-                "1. Sheet 1 (D8.02 - Giang vien): Nhap So GV truy cap > 1 lan/tuan va Tong so GV theo hoc ky.",
-                "2. Sheet 2 (D8.03 - Sinh vien): Nhap So SV truy cap > 1 lan/tuan va Tong so SV theo hoc ky.",
-                "3. Tai len file Excel de he thong tu dong tinh ty le % va dong bo ca hai chi so."
-            };
+            String[] lines = isD803
+                ? new String[]{
+                    "HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG",
+                    "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI D8.03 — TỶ LỆ SINH VIÊN TRUY CẬP LMS TRUNG BÌNH MỖI TUẦN",
+                    "1. Nhập Số SV truy cập > 1 lần/tuần và Tổng số SV theo từng học kỳ tại sheet 'D8.03 - Sinh vien'.",
+                    "2. Tải lên tệp .xlsx để hệ thống tự động tính tỷ lệ % và đồng bộ KPI D8.03."
+                }
+                : new String[]{
+                    "HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG",
+                    "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI D8.02 — TỶ LỆ GIẢNG VIÊN SỬ DỤNG LMS THƯỜNG XUYÊN",
+                    "1. Nhập Số GV truy cập > 1 lần/tuần và Tổng số GV theo từng học kỳ tại sheet 'D8.02 - Giang vien'.",
+                    "2. Tải lên tệp .xlsx để hệ thống tự động tính tỷ lệ % và đồng bộ KPI D8.02."
+                };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
             }
@@ -170,10 +203,12 @@ public class KpiD802Controller {
     private void createFallbackDataSheet(XSSFWorkbook wb, String sheetName, String title,
                                          String activeHeader, String totalHeader, String rateHeader, String[][] semesters) {
         XSSFSheet sheet = wb.createSheet(sheetName);
-        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
-        sheet.createRow(0).createCell(0).setCellValue(title);
+        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+        sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+        sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+        sheet.createRow(1).createCell(0).setCellValue(title);
         Row hdr = sheet.createRow(3);
-        String[] headers = {"STT", "Hoc ky (*)", "Nam hoc (*)", activeHeader, totalHeader, rateHeader, "Ghi chu"};
+        String[] headers = {"STT", "Học kỳ (*)", "Năm học (*)", activeHeader, totalHeader, rateHeader};
         for (int i = 0; i < headers.length; i++) {
             hdr.createCell(i).setCellValue(headers[i]);
         }
@@ -192,16 +227,18 @@ public class KpiD802Controller {
 
     // -------------------------------------------------------------------------
     // 2. POST /kpi/d802/upload & /kpi/d803/upload
-    //    Parses both "D8.02 - Giang vien" and "D8.03 - Sinh vien" tabs
+    //    Parses only the target KPI sheet ("D8.02 - Giang vien" or "D8.03 - Sinh vien")
     // -------------------------------------------------------------------------
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<String> uploadUsageExcel(
+            HttpServletRequest request,
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "kpi_code", defaultValue = "D8.02") String kpiCode,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
         JSONObject result = new JSONObject();
-        String activeKpi = normalizeKpiCode(kpiCode);
+        String activeKpi = resolveKpiCode(request, kpiCode);
+        boolean isD803 = "D8.03".equals(activeKpi);
         try {
             if (file == null || file.isEmpty()) {
                 result.put("status", "ERROR");
@@ -209,7 +246,7 @@ public class KpiD802Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
+            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : getTemplateFilename(activeKpi);
             String batchId = UUID.randomUUID().toString();
 
             Map<String, LmsUsageRecord> mergedMap = new LinkedHashMap<>();
@@ -218,21 +255,23 @@ public class KpiD802Controller {
             try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
                 FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
 
-                Sheet lecturerSheet = findSheetByKeywords(workbook, new String[]{"d8.02", "d802", "giang vien", "giảng viên", "gv"}, 0);
-                Sheet studentSheet = findSheetByKeywords(workbook, new String[]{"d8.03", "d803", "sinh vien", "sinh viên", "sv"}, 1);
+                String[] targetKeywords = isD803
+                        ? new String[]{"d8.03", "d803", "sinh vien", "sinh viên", "sv"}
+                        : new String[]{"d8.02", "d802", "giang vien", "giảng viên", "gv"};
+                String[] otherKeywords = isD803
+                        ? new String[]{"d8.02", "d802", "giang vien", "giảng viên", "gv"}
+                        : new String[]{"d8.03", "d803", "sinh vien", "sinh viên", "sv"};
 
-                if (lecturerSheet == null && studentSheet == null) {
+                Sheet targetSheet = findTargetSheet(workbook, targetKeywords, otherKeywords);
+                if (targetSheet == null) {
                     result.put("status", "ERROR");
-                    result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho D8.02 hoặc D8.03.");
+                    result.put("message", isD803
+                            ? "Không tìm thấy sheet dữ liệu hợp lệ cho KPI D8.03 (Sinh viên). Vui lòng dùng file mẫu D8.03."
+                            : "Không tìm thấy sheet dữ liệu hợp lệ cho KPI D8.02 (Giảng viên). Vui lòng dùng file mẫu D8.02.");
                     return ResponseEntity.badRequest().body(result.toString());
                 }
 
-                if (lecturerSheet != null) {
-                    parseUsageSheet(lecturerSheet, evaluator, true, mergedMap, validationErrors);
-                }
-                if (studentSheet != null && studentSheet != lecturerSheet) {
-                    parseUsageSheet(studentSheet, evaluator, false, mergedMap, validationErrors);
-                }
+                parseUsageSheet(targetSheet, evaluator, !isD803, mergedMap, validationErrors);
             }
 
             if (!validationErrors.isEmpty()) {
@@ -244,7 +283,7 @@ public class KpiD802Controller {
 
             if (mergedMap.isEmpty()) {
                 result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong 2 tab D8.02 & D8.03.");
+                result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong tệp Excel KPI " + activeKpi + ".");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -253,7 +292,7 @@ public class KpiD802Controller {
                 rec.fileName = originalFilename;
                 rec.batchId = batchId;
                 upsertUsageRecord(rec, "EXCEL_UPLOAD", uploadedBy, true);
-                syncRecordToKpiDataPoints(rec, "EXCEL_UPLOAD", originalFilename);
+                syncRecordToKpiDataPoints(rec, activeKpi, "EXCEL_UPLOAD", originalFilename);
                 lastPeriodCode = rec.periodCode;
             }
 
@@ -262,36 +301,48 @@ public class KpiD802Controller {
             String targetPeriod = normalizePeriod(period, lastPeriodCode);
             JSONObject responsePayload = buildDataResponse(targetPeriod, activeKpi);
             responsePayload.put("status", "SUCCESS");
-            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI D8.02 & D8.03 thành công (" + mergedMap.size() + " học kỳ).");
+            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI " + activeKpi + " thành công (" + mergedMap.size() + " học kỳ).");
             responsePayload.put("uploaded_count", mergedMap.size());
             responsePayload.put("batch_id", batchId);
             responsePayload.put("file_name", originalFilename);
 
             return ResponseEntity.ok(responsePayload.toString());
         } catch (Exception e) {
-            log.error("Error processing D8.02/D8.03 Excel upload", e);
+            log.error("Error processing {} Excel upload", activeKpi, e);
             result.put("status", "ERROR");
             result.put("message", "Lỗi đọc tệp Excel: " + e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
     }
 
-    private Sheet findSheetByKeywords(Workbook wb, String[] keywords, int fallbackIdx) {
+    private Sheet findTargetSheet(Workbook wb, String[] targetKeywords, String[] otherKeywords) {
+        // 1. Prefer exact keyword match for the requested KPI
         for (int i = 0; i < wb.getNumberOfSheets(); i++) {
             String name = wb.getSheetName(i).toLowerCase();
             if (name.contains("huong dan") || name.contains("hướng dẫn") || name.contains("huongdan")) {
                 continue;
             }
-            for (String kw : keywords) {
+            for (String kw : targetKeywords) {
                 if (name.contains(kw)) {
                     return wb.getSheetAt(i);
                 }
             }
         }
-        if (fallbackIdx >= 0 && fallbackIdx < wb.getNumberOfSheets()) {
-            String name = wb.getSheetName(fallbackIdx).toLowerCase();
-            if (!name.contains("huong dan") && !name.contains("hướng dẫn") && !name.contains("huongdan")) {
-                return wb.getSheetAt(fallbackIdx);
+        // 2. Fallback to first non-guide sheet ONLY if it doesn't explicitly belong to the other KPI
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String name = wb.getSheetName(i).toLowerCase();
+            if (name.contains("huong dan") || name.contains("hướng dẫn") || name.contains("huongdan")) {
+                continue;
+            }
+            boolean belongsToOther = false;
+            for (String kw : otherKeywords) {
+                if (name.contains(kw)) {
+                    belongsToOther = true;
+                    break;
+                }
+            }
+            if (!belongsToOther) {
+                return wb.getSheetAt(i);
             }
         }
         return null;
@@ -305,7 +356,7 @@ public class KpiD802Controller {
         int colYear = 2;
         int colActive = 3;
         int colTotal = 4;
-        int colNotes = 6;
+        int colNotes = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -358,7 +409,7 @@ public class KpiD802Controller {
 
             String activeStr = getCellString(row.getCell(colActive), evaluator);
             String totalStr = getCellString(row.getCell(colTotal), evaluator);
-            String rowNote = getCellString(row.getCell(colNotes), evaluator);
+            String rowNote = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             // Skip unfilled semester rows
             if (activeStr.isEmpty() && totalStr.isEmpty()) {
@@ -410,52 +461,20 @@ public class KpiD802Controller {
 
     // -------------------------------------------------------------------------
     // 3. POST /kpi/d802/save & /kpi/d803/save
-    //    Quick summary input from the modal
+    //    Independent quick summary input from the modal
     // -------------------------------------------------------------------------
     @PostMapping("/save")
-    public ResponseEntity<String> saveManualSummary(@RequestBody String body) {
+    public ResponseEntity<String> saveManualSummary(HttpServletRequest request, @RequestBody String body) {
         JSONObject res = new JSONObject();
         try {
             JSONObject payload = new JSONObject(body != null && !body.isBlank() ? body : "{}");
-            String activeKpi = normalizeKpiCode(payload.optString("kpi_code", "D8.02"));
+            String activeKpi = resolveKpiCode(request, payload.optString("kpi_code", ""));
+            boolean isD803 = "D8.03".equals(activeKpi);
             String periodCode = normalizePeriod(payload.optString("period", ""), null);
 
             String[] parts = extractSemesterAndYear(periodCode);
             String semester = parts[0];
             String schoolYear = parts[1];
-
-            Integer totalLecturers = payload.has("total_lecturers") && !payload.isNull("total_lecturers") && !payload.optString("total_lecturers", "").isBlank()
-                    ? payload.getInt("total_lecturers") : null;
-            Integer activeLecturers = payload.has("active_lecturers") && !payload.isNull("active_lecturers") && !payload.optString("active_lecturers", "").isBlank()
-                    ? payload.getInt("active_lecturers") : null;
-            Integer totalStudents = payload.has("total_students") && !payload.isNull("total_students") && !payload.optString("total_students", "").isBlank()
-                    ? payload.getInt("total_students") : null;
-            Integer activeStudents = payload.has("active_students") && !payload.isNull("active_students") && !payload.optString("active_students", "").isBlank()
-                    ? payload.getInt("active_students") : null;
-
-            boolean hasLecturerPair = totalLecturers != null || activeLecturers != null;
-            boolean hasStudentPair = totalStudents != null || activeStudents != null;
-
-            if (!hasLecturerPair && !hasStudentPair) {
-                res.put("status", "ERROR");
-                res.put("message", "Vui lòng nhập ít nhất số liệu cho Giảng viên (D8.02) hoặc Sinh viên (D8.03).");
-                return ResponseEntity.badRequest().body(res.toString());
-            }
-
-            if (hasLecturerPair) {
-                if (totalLecturers == null || activeLecturers == null || totalLecturers <= 0 || activeLecturers < 0 || activeLecturers > totalLecturers) {
-                    res.put("status", "ERROR");
-                    res.put("message", "Số liệu GV (D8.02) không hợp lệ: Tổng GV > 0 và 0 ≤ Số GV đạt ≤ Tổng GV.");
-                    return ResponseEntity.badRequest().body(res.toString());
-                }
-            }
-            if (hasStudentPair) {
-                if (totalStudents == null || activeStudents == null || totalStudents <= 0 || activeStudents < 0 || activeStudents > totalStudents) {
-                    res.put("status", "ERROR");
-                    res.put("message", "Số liệu SV (D8.03) không hợp lệ: Tổng SV > 0 và 0 ≤ Số SV đạt ≤ Tổng SV.");
-                    return ResponseEntity.badRequest().body(res.toString());
-                }
-            }
 
             Integer uploadedBy = payload.has("uploaded_by") && !payload.isNull("uploaded_by") ? payload.optInt("uploaded_by") : null;
             String batchId = UUID.randomUUID().toString();
@@ -465,32 +484,53 @@ public class KpiD802Controller {
             rec.semester = semester;
             rec.schoolYear = schoolYear;
             rec.rowOrder = 1;
-            if (hasLecturerPair) {
-                rec.totalLecturers = totalLecturers;
-                rec.activeLecturers = activeLecturers;
-                rec.lecturerRate = Math.round(((double) activeLecturers / totalLecturers) * 10000.0) / 100.0;
-            }
-            if (hasStudentPair) {
+
+            if (isD803) {
+                Integer totalStudents = payload.has("total_students") && !payload.isNull("total_students") && !payload.optString("total_students", "").isBlank()
+                        ? payload.getInt("total_students") : null;
+                Integer activeStudents = payload.has("active_students") && !payload.isNull("active_students") && !payload.optString("active_students", "").isBlank()
+                        ? payload.getInt("active_students") : null;
+                if (totalStudents == null || activeStudents == null || totalStudents <= 0 || activeStudents < 0 || activeStudents > totalStudents) {
+                    res.put("status", "ERROR");
+                    res.put("message", "Số liệu SV (D8.03) không hợp lệ: Tổng SV > 0 và 0 ≤ Số SV đạt ≤ Tổng SV.");
+                    return ResponseEntity.badRequest().body(res.toString());
+                }
                 rec.totalStudents = totalStudents;
                 rec.activeStudents = activeStudents;
                 rec.studentRate = Math.round(((double) activeStudents / totalStudents) * 10000.0) / 100.0;
+                rec.studentNotes = payload.optString("notes", "");
+            } else {
+                Integer totalLecturers = payload.has("total_lecturers") && !payload.isNull("total_lecturers") && !payload.optString("total_lecturers", "").isBlank()
+                        ? payload.getInt("total_lecturers") : null;
+                Integer activeLecturers = payload.has("active_lecturers") && !payload.isNull("active_lecturers") && !payload.optString("active_lecturers", "").isBlank()
+                        ? payload.getInt("active_lecturers") : null;
+                if (totalLecturers == null || activeLecturers == null || totalLecturers <= 0 || activeLecturers < 0 || activeLecturers > totalLecturers) {
+                    res.put("status", "ERROR");
+                    res.put("message", "Số liệu GV (D8.02) không hợp lệ: Tổng GV > 0 và 0 ≤ Số GV đạt ≤ Tổng GV.");
+                    return ResponseEntity.badRequest().body(res.toString());
+                }
+                rec.totalLecturers = totalLecturers;
+                rec.activeLecturers = activeLecturers;
+                rec.lecturerRate = Math.round(((double) activeLecturers / totalLecturers) * 10000.0) / 100.0;
+                rec.lecturerNotes = payload.optString("notes", "");
             }
+
             rec.notes = payload.optString("notes", "");
             rec.fileName = "Nhập trực tiếp trên hệ thống";
             rec.batchId = batchId;
 
             upsertUsageRecord(rec, "MANUAL_SUMMARY", uploadedBy, true);
-            syncRecordToKpiDataPoints(rec, "MANUAL_SUMMARY", null);
+            syncRecordToKpiDataPoints(rec, activeKpi, "MANUAL_SUMMARY", null);
             invalidateKpiCache();
 
             JSONObject responsePayload = buildDataResponse(periodCode, activeKpi);
             responsePayload.put("status", "SUCCESS");
-            responsePayload.put("message", "Đã lưu và đồng bộ số liệu D8.02 & D8.03 thành công.");
+            responsePayload.put("message", "Đã lưu và đồng bộ số liệu " + activeKpi + " thành công.");
             return ResponseEntity.ok(responsePayload.toString());
         } catch (Exception e) {
             log.error("Error saving manual D8.02/D8.03 data", e);
             res.put("status", "ERROR");
-            res.put("message", "Lỗi lưu số liệu D8.02 & D8.03: " + e.getMessage());
+            res.put("message", "Lỗi lưu số liệu: " + e.getMessage());
             return ResponseEntity.badRequest().body(res.toString());
         }
     }
@@ -500,40 +540,63 @@ public class KpiD802Controller {
     // -------------------------------------------------------------------------
     @GetMapping("/data")
     public ResponseEntity<String> getUsageData(
+            HttpServletRequest request,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "kpi_code", defaultValue = "D8.02") String kpiCode) {
+            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+        String activeKpi = resolveKpiCode(request, kpiCode);
         try {
             String normalizedPeriod = normalizePeriod(period, null);
-            String activeKpi = normalizeKpiCode(kpiCode);
             JSONObject response = buildDataResponse(normalizedPeriod, activeKpi);
             response.put("status", "SUCCESS");
             return ResponseEntity.ok(response.toString());
         } catch (Exception e) {
-            log.error("Error fetching D8.02/D8.03 data", e);
+            log.error("Error fetching {} data", activeKpi, e);
             JSONObject err = new JSONObject();
             err.put("status", "ERROR");
-            err.put("message", "Lỗi tải dữ liệu D8.02/D8.03: " + e.getMessage());
+            err.put("message", "Lỗi tải dữ liệu " + activeKpi + ": " + e.getMessage());
             return ResponseEntity.internalServerError().body(err.toString());
         }
     }
 
     // -------------------------------------------------------------------------
     // 5. DELETE /kpi/d802/data & /kpi/d803/data
+    //    Clears only the requested KPI side without deleting the other KPI's data
     // -------------------------------------------------------------------------
     @DeleteMapping("/data")
-    public ResponseEntity<String> deleteUsageData(@RequestParam(value = "period", required = false) String period) {
+    public ResponseEntity<String> deleteUsageData(
+            HttpServletRequest request,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
         JSONObject res = new JSONObject();
+        String activeKpi = resolveKpiCode(request, kpiCode);
+        boolean isD803 = "D8.03".equals(activeKpi);
         try {
             String normalizedPeriod = normalizePeriod(period, null);
-            int deleted = jdbcTemplate.update("DELETE FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ?", normalizedPeriod);
+            int affected;
+            if (isD803) {
+                affected = jdbcTemplate.update(
+                        "UPDATE dbo.kpi_d802_d803_lms_usage SET total_students = NULL, active_students = NULL, student_rate = NULL, student_notes = NULL, updated_at = SYSDATETIME() WHERE period_code = ?",
+                        normalizedPeriod
+                );
+            } else {
+                affected = jdbcTemplate.update(
+                        "UPDATE dbo.kpi_d802_d803_lms_usage SET total_lecturers = NULL, active_lecturers = NULL, lecturer_rate = NULL, lecturer_notes = NULL, updated_at = SYSDATETIME() WHERE period_code = ?",
+                        normalizedPeriod
+                );
+            }
+            jdbcTemplate.update(
+                    "DELETE FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ? AND total_lecturers IS NULL AND total_students IS NULL",
+                    normalizedPeriod
+            );
             res.put("status", "SUCCESS");
-            res.put("deleted", deleted);
+            res.put("kpi_code", activeKpi);
+            res.put("deleted", affected);
             res.put("period_code", normalizedPeriod);
             return ResponseEntity.ok(res.toString());
         } catch (Exception e) {
-            log.error("Error deleting D8.02/D8.03 data", e);
+            log.error("Error deleting {} data", activeKpi, e);
             res.put("status", "ERROR");
-            res.put("message", "Lỗi xóa dữ liệu D8.02/D8.03: " + e.getMessage());
+            res.put("message", "Lỗi xóa dữ liệu " + activeKpi + ": " + e.getMessage());
             return ResponseEntity.internalServerError().body(res.toString());
         }
     }
@@ -636,16 +699,16 @@ public class KpiD802Controller {
         return String.join(" | ", parts);
     }
 
-    private void syncRecordToKpiDataPoints(LmsUsageRecord rec, String entrySource, String fileName) {
+    private void syncRecordToKpiDataPoints(LmsUsageRecord rec, String activeKpi, String entrySource, String fileName) {
         String prefix = fileName != null ? String.format("[Từ tệp \"%s\"]: ", fileName) : "[Nhập trực tiếp]: ";
-        if (rec.lecturerRate != null && rec.totalLecturers != null && rec.activeLecturers != null) {
+        if ("D8.02".equals(activeKpi) && rec.lecturerRate != null && rec.totalLecturers != null && rec.activeLecturers != null) {
             String note = String.format(
                 "%s%s (%s) có %,d / %,d GV truy cập LMS > 1 lần/tuần → Tỷ lệ D8.02: %.2f%%.",
                 prefix, rec.semester, rec.schoolYear, rec.activeLecturers, rec.totalLecturers, rec.lecturerRate
             );
             syncToKpiDataPoints("D8.02", rec.periodCode, rec.lecturerRate, note, entrySource);
         }
-        if (rec.studentRate != null && rec.totalStudents != null && rec.activeStudents != null) {
+        if ("D8.03".equals(activeKpi) && rec.studentRate != null && rec.totalStudents != null && rec.activeStudents != null) {
             String note = String.format(
                 "%s%s (%s) có %,d / %,d SV truy cập LMS > 1 lần/tuần → Tỷ lệ D8.03: %.2f%%.",
                 prefix, rec.semester, rec.schoolYear, rec.activeStudents, rec.totalStudents, rec.studentRate
@@ -722,7 +785,10 @@ public class KpiD802Controller {
         String latestUploadedAt = null;
         String latestBatchId = null;
 
+        boolean isD803 = "D8.03".equals(activeKpi);
         for (Map<String, Object> row : dbRows) {
+            if (isD803 && row.get("total_students") == null) continue;
+            if (!isD803 && row.get("total_lecturers") == null) continue;
             JSONObject jo = new JSONObject();
             String pCode = Objects.toString(row.get("period_code"), "");
             jo.put("id", row.get("id"));

@@ -42,7 +42,7 @@ import java.util.regex.Pattern;
 public class KpiN308Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiN308Controller.class);
-    private static final String TEMPLATE_FILENAME = "mau_n308_bai_bao_tap_chi_uy_tin.xlsx";
+    private static final String TEMPLATE_FILENAME = "mau_n303_n308_bai_bao_quoc_te_uy_tin.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -173,14 +173,14 @@ public class KpiN308Controller {
             setThinBorders(textCell);
 
             XSSFSheet sheet = wb.createSheet("N3.03_N3.08 - Cong bo QT");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 8));
             Row r0 = sheet.createRow(0);
             r0.setHeightInPoints(26);
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI N3.03 & N3.08 - CÔNG BỐ QUỐC TẾ (SCOPUS/WoS) & TẠP CHÍ UY TÍN (Q1–Q2)");
             c0.setCellStyle(titleStyle);
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 8));
             Row r1 = sheet.createRow(1);
             Cell c1 = r1.createCell(0);
             c1.setCellValue("Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học | N3.03 = Scopus/WoS / Tổng × 100% | N3.08 = (Q1 + Q2) / Tổng × 100%");
@@ -197,10 +197,9 @@ public class KpiN308Controller {
                 "Tổng bài báo Q1–Q2",
                 "Tổng số bài báo (*)",
                 "Tỷ lệ N3.03 (%)",
-                "Tỷ lệ N3.08 (%)",
-                "Ghi chú"
+                "Tỷ lệ N3.08 (%)"
             };
-            int[] widths = {2200, 4800, 6200, 5000, 5000, 5400, 5400, 4800, 4800, 7800};
+            int[] widths = {2200, 4800, 6200, 5000, 5000, 5400, 5400, 4800, 4800};
             for (int i = 0; i < headers.length; i++) {
                 Cell hc = hdr.createCell(i);
                 hc.setCellValue(headers[i]);
@@ -249,9 +248,6 @@ public class KpiN308Controller {
                     "IF(AND(ISNUMBER(G" + excelRow + "),G" + excelRow + ">0,ISNUMBER(F" + excelRow + ")),ROUND(F" + excelRow + "/G" + excelRow + "*100,2),\"\")"
                 );
                 n308RateCell.setCellStyle(formulaCell);
-
-                Cell noteCell = r.createCell(9);
-                noteCell.setCellStyle(textCell);
             }
 
             XSSFSheet info = wb.createSheet("Huong dan");
@@ -377,7 +373,7 @@ public class KpiN308Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colScopusWos = -1, colQ1 = 2, colQ2 = 3, colTotal = 5, colNotes = 7;
+        int colStt = 0, colYear = 1, colScopusWos = -1, colQ1 = 2, colQ2 = 3, colTotal = 5, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -424,7 +420,7 @@ public class KpiN308Controller {
             Integer q1Papers = parseNonNegativeInt(row.getCell(colQ1), evaluator);
             Integer q2Papers = parseNonNegativeInt(row.getCell(colQ2), evaluator);
             Integer totalPapers = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (scopusWosPapers == null && q1Papers == null && q2Papers == null && totalPapers == null) {
                 continue;

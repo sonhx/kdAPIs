@@ -121,12 +121,12 @@ public class KpiG208Controller {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
 
             XSSFSheet sheet = wb.createSheet("G2.08 - Chung chi CDS");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI G2.08 - TY LE GV CO CHUNG CHI CHUYEN DOI SO");
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So GV co chung chi chuyen doi so (*)",
-                "Tong so GV (*)", "Ty le G2.08 (%)", "Ghi chu"
+                "Tong so GV (*)", "Ty le G2.08 (%)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -253,7 +253,7 @@ public class KpiG208Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colCertified = 2, colTotal = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colCertified = 2, colTotal = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -296,7 +296,7 @@ public class KpiG208Controller {
 
             Integer certifiedLecturers = parseNonNegativeInt(row.getCell(colCertified), evaluator);
             Integer excelTotalLecturers = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (certifiedLecturers == null && excelTotalLecturers == null) {
                 continue;

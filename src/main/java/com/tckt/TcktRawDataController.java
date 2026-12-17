@@ -33,10 +33,10 @@ public class TcktRawDataController {
     public ResponseEntity<byte[]> downloadTemplate() {
         try {
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/template_ket_qua_thu_chi.xlsx",
-                "e:/eclipse-workspace/qa-ims/public/templates/template_ket_qua_thu_chi.xlsx",
-                "src/main/resources/templates/template_ket_qua_thu_chi.xlsx",
-                "src/main/resources/static/templates/template_ket_qua_thu_chi.xlsx"
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/mau_n304_q702_q703_q707_ket_qua_thu_chi.xlsx",
+                "e:/eclipse-workspace/qa-ims/public/templates/mau_n304_q702_q703_q707_ket_qua_thu_chi.xlsx",
+                "src/main/resources/templates/mau_n304_q702_q703_q707_ket_qua_thu_chi.xlsx",
+                "src/main/resources/static/templates/mau_n304_q702_q703_q707_ket_qua_thu_chi.xlsx"
             };
 
             for (String p : possiblePaths) {
@@ -45,7 +45,7 @@ public class TcktRawDataController {
                     byte[] data = Files.readAllBytes(Paths.get(p));
                     HttpHeaders headers = new HttpHeaders();
                     headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-                    headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"template_ket_qua_thu_chi.xlsx\"");
+                    headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"mau_n304_q702_q703_q707_ket_qua_thu_chi.xlsx\"");
                     headers.setContentLength(data.length);
                     return ResponseEntity.ok().headers(headers).body(data);
                 }

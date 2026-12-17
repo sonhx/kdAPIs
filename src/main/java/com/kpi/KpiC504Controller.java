@@ -173,9 +173,9 @@ public class KpiC504Controller {
 
             // Sheet 1: Danh sach bao cao SAR
             XSSFSheet wsDetail = wb.createSheet("Danh sach bao cao SAR");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
             wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI C5.04: DANH SÁCH BÁO CÁO TỰ ĐÁNH GIÁ (SAR) ĐƯỢC CẬP NHẬT ĐÚNG KỲ");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
             wsDetail.createRow(1).createCell(0).setCellValue("Điền danh sách báo cáo SAR, chương trình đào tạo/CSGD, hạn cập nhật theo kế hoạch, ngày cập nhật thực tế và người cập nhật.");
 
             Row hRow = wsDetail.createRow(3);
@@ -183,7 +183,7 @@ public class KpiC504Controller {
                 "STT", "Năm / Kỳ (*)", "Mã báo cáo SAR", "Tên báo cáo SAR (*)",
                 "Tên chương trình đào tạo / CSGD (*)", "Loại báo cáo",
                 "Hạn cập nhật theo kế hoạch (*)", "Ngày cập nhật thực tế",
-                "Người cập nhật (*)", "Trạng thái đúng hạn", "Ghi chú"
+                "Người cập nhật (*)", "Trạng thái đúng hạn"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -195,12 +195,12 @@ public class KpiC504Controller {
 
             // Sheet 2: Tong hop
             XSSFSheet wsSummary = wb.createSheet("Tong hop");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
             wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP SỐ BÁO CÁO SAR ĐƯỢC CẬP NHẬT ĐÚNG KỲ (KPI C5.04)");
             Row sHeader = wsSummary.createRow(3);
             String[] sHeaders = {
                 "STT", "Năm / Kỳ (*)", "Tổng số báo cáo SAR", "Số SAR đúng hạn (C5.04)",
-                "Số SAR trễ hạn", "Số SAR chưa cập nhật", "Tỷ lệ đúng hạn (%)", "Ghi chú"
+                "Số SAR trễ hạn", "Số SAR chưa cập nhật", "Tỷ lệ đúng hạn (%)"
             };
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
@@ -647,7 +647,7 @@ public class KpiC504Controller {
         int colDeadline = 6;
         int colUpdatedDate = 7;
         int colUpdatedBy = 8;
-        int colNotes = 10;
+        int colNotes = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -722,7 +722,7 @@ public class KpiC504Controller {
             dr.deadlineDate = deadlineDate;
             dr.updatedDate = updatedDate;
             dr.updatedByName = getCellString(row.getCell(colUpdatedBy), evaluator);
-            dr.notes = getCellString(row.getCell(colNotes), evaluator);
+            dr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             dr.batchId = batchId;
 
             if (updatedDate == null) {
@@ -755,7 +755,7 @@ public class KpiC504Controller {
         int colOnTime = 3;
         int colLate = 4;
         int colNotUpdated = 5;
-        int colNote = 7;
+        int colNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -794,7 +794,7 @@ public class KpiC504Controller {
             Integer onTimeCount = parseNonNegativeInt(row.getCell(colOnTime), evaluator);
             Integer lateCount = parseNonNegativeInt(row.getCell(colLate), evaluator);
             Integer notUpdatedCount = parseNonNegativeInt(row.getCell(colNotUpdated), evaluator);
-            String notes = getCellString(row.getCell(colNote), evaluator);
+            String notes = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
 
             int ot = onTimeCount != null ? onTimeCount : 0;
             int lt = lateCount != null ? lateCount : 0;

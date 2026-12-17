@@ -107,12 +107,12 @@ public class KpiG203Controller {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
             XSSFSheet sheet = wb.createSheet("G2.03 - Tap huan QA OBE");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI G2.03 - TY LE GV DUOC TAP HUAN QA/ OBE");
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So GV tham du tap huan QA/ OBE (*)",
-                "Tong so GV (*)", "Ty le G2.03 (%)", "Ghi chu"
+                "Tong so GV (*)", "Ty le G2.03 (%)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -239,7 +239,7 @@ public class KpiG203Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, TrainingRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colTrained = 2, colTotal = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colTrained = 2, colTotal = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -282,7 +282,7 @@ public class KpiG203Controller {
 
             Integer trained = parseNonNegativeInt(row.getCell(colTrained), evaluator);
             Integer total = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (trained == null && total == null) {
                 continue;

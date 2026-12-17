@@ -196,13 +196,13 @@ public class KpiC5CapaController {
             Row h = ws.createRow(3);
             String[] heads = {"STT", "Năm / Kỳ (*)", "Mã CAPA", "Tên / nội dung CAPA (*)", "Đơn vị chủ trì",
                 "Ngày mở CAPA", "Hạn hoàn thành (*)", "Ngày hoàn thành thực tế", "Trạng thái phê duyệt (*)",
-                "Trạng thái hoàn thành", "Ghi chú"};
+                "Trạng thái hoàn thành"};
             for (int i = 0; i < heads.length; i++) h.createCell(i).setCellValue(heads[i]);
             XSSFSheet sm = wb.createSheet("Tong hop");
             Row sh = sm.createRow(3);
             String[] sheads = {"STT", "Năm / Kỳ (*)", "Tổng số CAPA mở (C5.01)", "CAPA hoàn thành đúng hạn",
                 "CAPA hoàn thành trễ hạn", "CAPA chưa hoàn thành", "Tỷ lệ khép vòng đúng hạn % (C5.02)",
-                "CAPA được duyệt", "Tỷ lệ đề xuất được duyệt % (C5.03)", "Ghi chú"};
+                "CAPA được duyệt", "Tỷ lệ đề xuất được duyệt % (C5.03)"};
             for (int i = 0; i < sheads.length; i++) sh.createCell(i).setCellValue(sheads[i]);
             wb.write(out);
             return out.toByteArray();
@@ -551,7 +551,7 @@ public class KpiC5CapaController {
     private void parseDetailSheet(Sheet sheet, FormulaEvaluator ev, PeriodInfo defaultPeriod, String batchId,
                                   Map<String, List<DetailRow>> byPeriod, Map<String, PeriodInfo> meta, List<String> errors) {
         int headerRow = -1;
-        int cStt = 0, cPeriod = 1, cCode = 2, cTitle = 3, cOwner = 4, cOpened = 5, cDue = 6, cDone = 7, cApproval = 8, cNotes = 10;
+        int cStt = 0, cPeriod = 1, cCode = 2, cTitle = 3, cOwner = 4, cOpened = 5, cDue = 6, cDone = 7, cApproval = 8, cNotes = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -615,7 +615,7 @@ public class KpiC5CapaController {
             d.completedDate = done;
             d.approvalStatus = parseApproval(cellString(row.getCell(cApproval), ev));
             d.approved = "APPROVED".equals(d.approvalStatus);
-            d.notes = cellString(row.getCell(cNotes), ev);
+            d.notes = cNotes >= 0 ? cellString(row.getCell(cNotes), ev) : "";
             d.batchId = batchId;
 
             if (done == null) {
@@ -634,7 +634,7 @@ public class KpiC5CapaController {
     private void parseSummarySheet(Sheet sheet, FormulaEvaluator ev, PeriodInfo defaultPeriod, String fileName, String batchId,
                                    Map<String, SummaryRow> out, Map<String, PeriodInfo> meta) {
         int headerRow = -1;
-        int cPeriod = 1, cTotal = 2, cOnTime = 3, cLate = 4, cOpen = 5, cApproved = 7, cNote = 9;
+        int cPeriod = 1, cTotal = 2, cOnTime = 3, cLate = 4, cOpen = 5, cApproved = 7, cNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -692,7 +692,7 @@ public class KpiC5CapaController {
             s.open = op;
             s.approved = ap;
             finalizeRates(s);
-            s.notes = cellString(row.getCell(cNote), ev);
+            s.notes = cNote >= 0 ? cellString(row.getCell(cNote), ev) : "";
             s.fileName = fileName;
             s.batchId = batchId;
             out.put(pi.periodCode, s);

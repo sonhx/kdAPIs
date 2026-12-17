@@ -270,14 +270,14 @@ public class KpiK605Controller {
             titleRow.setHeightInPoints(26);
             Cell titleCell = titleRow.createCell(0);
             titleCell.setCellValue("BIỂU MẪU KPI K6.05: DANH SÁCH MINH CHỨNG / HỒ SƠ QA ĐƯỢC SỐ HÓA");
-            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
+            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
 
             Row headerRow = ws.createRow(3);
             headerRow.setHeightInPoints(28);
             String[] headers = {
                 "STT", "Năm / Kỳ (*)", "Mã minh chứng / Hồ sơ", "Tên minh chứng / Hồ sơ QA (*)",
                 "Tiêu chuẩn / Lĩnh vực QA", "Đơn vị lưu trữ / Cung cấp", "Trạng thái số hóa (*)",
-                "Định dạng lưu trữ", "Đường dẫn / Link IMS QA", "Ngày số hóa", "Ghi chú"
+                "Định dạng lưu trữ", "Đường dẫn / Link IMS QA", "Ngày số hóa"
             };
             CellStyle hdrStyle = wb.createCellStyle();
             Font hdrFont = wb.createFont();

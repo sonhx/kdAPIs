@@ -151,9 +151,7 @@ public class KpiD801Controller {
                         "   - Chon 'Moodle', 'D-Space', 'MS Teams', hoac 'Khac'.",
                         "5. Cot H (Ma / Link khoa hoc tren LMS):",
                         "   - Dien duong dan link khoa hoc LMS (URL) hoac ma dinh danh khoa hoc tren LMS.",
-                        "6. Cot I (Ghi chu):",
-                        "   - Ghi chu bo sung (neu co).",
-                        "7. Luu file va tai len he thong tai o 'Tai len tep da dien' de he thong tu dong tinh toan ty le D8.01.",
+                        "6. Luu file va tai len he thong tai o 'Tai len tep da dien' de he thong tu dong tinh toan ty le D8.01.",
                         "",
                         "CONG THUC TINH:",
                         "KPI D8.01 = (So hoc phan quan ly tren LMS / Tong so hoc phan trong CSDL [2.854]) x 100%"
@@ -171,7 +169,7 @@ public class KpiD801Controller {
                 String[] headers = {
                         "STT", "Ma hoc phan (*)", "Ten hoc phan (*)", "So tin chi",
                         "Chuong trinh dao tao", "Quan ly tren LMS (*) (Co/Khong)",
-                        "Nen tang LMS (Moodle/D-Space/MS Teams)", "Ma / Link khoa hoc tren LMS", "Ghi chu"
+                        "Nen tang LMS (Moodle/D-Space/MS Teams)", "Ma / Link khoa hoc tren LMS"
                 };
 
                 CellStyle headerStyle = workbook.createCellStyle();
@@ -226,7 +224,6 @@ public class KpiD801Controller {
                     // LMS platform default
                     row.createCell(6).setCellValue("Moodle");
                     row.createCell(7).setCellValue("");
-                    row.createCell(8).setCellValue("");
                 }
 
                 dataSheet.setColumnWidth(0, 2000); // STT
@@ -237,7 +234,6 @@ public class KpiD801Controller {
                 dataSheet.setColumnWidth(5, 7500); // Quan ly tren LMS
                 dataSheet.setColumnWidth(6, 6000); // Nen tang LMS
                 dataSheet.setColumnWidth(7, 9000); // Ma / Link LMS
-                dataSheet.setColumnWidth(8, 7000); // Ghi chu
 
                 // Add dropdown data validation for LMS Managed column (Col 5)
                 if (courses.size() > 0) {
@@ -412,7 +408,7 @@ public class KpiD801Controller {
             // Find header columns dynamically
             Row headerRow = sheet.getRow(0);
             int colCode = 1, colName = 2, colCredits = 3, colProgram = 4, colLmsStatus = 5, colPlatform = 6, colUrl = 7,
-                    colNotes = 8;
+                    colNotes = -1;
             if (headerRow != null) {
                 for (int ci = 0; ci < headerRow.getLastCellNum(); ci++) {
                     String hVal = formatter.formatCellValue(headerRow.getCell(ci)).toLowerCase().trim();

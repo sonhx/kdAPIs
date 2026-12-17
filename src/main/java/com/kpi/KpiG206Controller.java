@@ -242,7 +242,7 @@ public class KpiG206Controller {
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI G2.06 — TỶ LỆ GIẢNG VIÊN THAM GIA HỘI THẢO QUỐC TẾ");
             c0.setCellStyle(titleStyle);
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
 
             // Row 2: Subtitle
             Row r1 = sheet.createRow(1);
@@ -250,7 +250,7 @@ public class KpiG206Controller {
             Cell c1 = r1.createCell(0);
             c1.setCellValue("Công thức: (GV tham dự ÷ Tổng GV) × 100% | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
             c1.setCellStyle(subStyle);
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
 
             sheet.createRow(2).setHeightInPoints(8);
 
@@ -262,8 +262,7 @@ public class KpiG206Controller {
                 "Năm học (*)",
                 "Số GV tham gia hội thảo quốc tế (*)",
                 "Tổng số GV (*)",
-                "Tỷ lệ G2.06 (%)",
-                "Ghi chú"
+                "Tỷ lệ G2.06 (%)"
             };
             for (int i = 0; i < headers.length; i++) {
                 Cell hc = hdr.createCell(i);
@@ -298,9 +297,6 @@ public class KpiG206Controller {
                     "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
                 );
                 rateCell.setCellStyle(rateStyle);
-
-                Cell noteCell = r.createCell(5);
-                noteCell.setCellStyle(noteInputStyle);
             }
 
             // Sheet 2: Instructions
@@ -418,7 +414,7 @@ public class KpiG206Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colParticipating = 2, colTotal = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colParticipating = 2, colTotal = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -461,7 +457,7 @@ public class KpiG206Controller {
 
             Integer participatingLecturers = parseNonNegativeInt(row.getCell(colParticipating), evaluator);
             Integer excelTotalLecturers = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (participatingLecturers == null && excelTotalLecturers == null) {
                 continue;

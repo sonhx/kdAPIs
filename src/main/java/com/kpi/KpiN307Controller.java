@@ -150,16 +150,16 @@ public class KpiN307Controller {
 
             // Sheet 1: Danh sach sang che
             XSSFSheet wsDetail = wb.createSheet("Danh sach sang che");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 11));
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
             wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI N3.07: DANH SÁCH SÁNG CHẾ, GIẢI PHÁP HỮU ÍCH ĐƯỢC CẤP");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 11));
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 10));
             wsDetail.createRow(1).createCell(0).setCellValue("Điền danh sách các Bằng độc quyền sáng chế & Giải pháp hữu ích được cấp trong kỳ.");
 
             Row hRow = wsDetail.createRow(3);
             String[] headers = {
                 "STT", "Năm / Kỳ (*)", "Tên sáng chế / Giải pháp hữu ích (*)", "Loại văn bằng (*)",
                 "Số văn bằng độc quyền", "Số đơn", "Ngày cấp bằng", "Tác giả / Nhóm tác giả (*)",
-                "Đơn vị / Khoa / Viện", "Chủ văn bằng", "Cơ quan cấp", "Ghi chú / Minh chứng"
+                "Đơn vị / Khoa / Viện", "Chủ văn bằng", "Cơ quan cấp"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -171,10 +171,10 @@ public class KpiN307Controller {
 
             // Sheet 2: Tong hop
             XSSFSheet wsSummary = wb.createSheet("Tong hop");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP SỐ SÁNG CHẾ, GIẢI PHÁP HỮU ÍCH ĐƯỢC CẤP (KPI N3.07)");
             Row sHeader = wsSummary.createRow(3);
-            String[] sHeaders = {"STT", "Năm / Kỳ (*)", "Số bằng Sáng chế", "Số Giải pháp hữu ích", "Tổng số được cấp (N3.07)", "Ghi chú"};
+            String[] sHeaders = {"STT", "Năm / Kỳ (*)", "Số bằng Sáng chế", "Số Giải pháp hữu ích", "Tổng số được cấp (N3.07)"};
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
             }
@@ -588,7 +588,7 @@ public class KpiN307Controller {
         int colUnit = 8;
         int colOwner = 9;
         int colAuthority = 10;
-        int colNote = 11;
+        int colNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -659,7 +659,7 @@ public class KpiN307Controller {
             dr.ownerOrganization = getCellString(row.getCell(colOwner), evaluator);
             String auth = getCellString(row.getCell(colAuthority), evaluator);
             dr.issuingAuthority = auth.isEmpty() ? "Cục SHTT" : auth;
-            dr.evidenceNote = getCellString(row.getCell(colNote), evaluator);
+            dr.evidenceNote = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
             dr.batchId = batchId;
 
             detailsByPeriod.computeIfAbsent(pi.periodCode, k -> new ArrayList<>()).add(dr);
@@ -680,7 +680,7 @@ public class KpiN307Controller {
         int colPatent = 2;
         int colUtility = 3;
         int colTotal = 4;
-        int colNote = 5;
+        int colNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -717,7 +717,7 @@ public class KpiN307Controller {
             Integer patentCount = parseNonNegativeInt(row.getCell(colPatent), evaluator);
             Integer utilityCount = parseNonNegativeInt(row.getCell(colUtility), evaluator);
             Integer totalCount = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String notes = getCellString(row.getCell(colNote), evaluator);
+            String notes = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
 
             int pCnt = patentCount != null ? patentCount : 0;
             int uCnt = utilityCount != null ? utilityCount : 0;

@@ -243,7 +243,7 @@ public class KpiN306Controller {
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI N3.06 — TỶ LỆ GIẢNG VIÊN CÓ CÔNG TRÌNH ĐƯỢC TRÍCH DẪN");
             c0.setCellStyle(titleStyle);
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
 
             // Row 2: Subtitle
             Row r1 = sheet.createRow(1);
@@ -251,7 +251,7 @@ public class KpiN306Controller {
             Cell c1 = r1.createCell(0);
             c1.setCellValue("Công thức: (GV có bài trích dẫn ÷ Tổng GV) × 100% | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
             c1.setCellStyle(subStyle);
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
 
             sheet.createRow(2).setHeightInPoints(8);
 
@@ -263,8 +263,7 @@ public class KpiN306Controller {
                 "Năm học (*)",
                 "Số GV có công trình được trích dẫn (*)",
                 "Tổng số GV (*)",
-                "Tỷ lệ N3.06 (%)",
-                "Ghi chú"
+                "Tỷ lệ N3.06 (%)"
             };
             for (int i = 0; i < headers.length; i++) {
                 Cell hc = hdr.createCell(i);
@@ -300,8 +299,6 @@ public class KpiN306Controller {
                 );
                 rateCell.setCellStyle(rateStyle);
 
-                Cell noteCell = r.createCell(5);
-                noteCell.setCellStyle(noteInputStyle);
             }
 
             // Sheet 2: Instructions
@@ -419,7 +416,7 @@ public class KpiN306Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colCited = 2, colTotal = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colCited = 2, colTotal = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -462,7 +459,7 @@ public class KpiN306Controller {
 
             Integer citedLecturers = parseNonNegativeInt(row.getCell(colCited), evaluator);
             Integer excelTotalLecturers = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (citedLecturers == null && excelTotalLecturers == null) {
                 continue;

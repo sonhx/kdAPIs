@@ -246,9 +246,9 @@ public class KpiD808Controller {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             XSSFSheet wsDetail = wb.createSheet("Danh_sach_quy_trinh_QA");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
             wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI D8.08: DANH SÁCH QUY TRÌNH QA & TRẠNG THÁI VẬN HÀNH TỰ ĐỘNG");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
             wsDetail.createRow(1).createCell(0).setCellValue("D8.08 = (Quy trình tự động / Tổng quy trình QA) × 100% | TT KT&ĐBCLGD | Năm học");
 
             Row hRow = wsDetail.createRow(3);
@@ -256,7 +256,7 @@ public class KpiD808Controller {
                 "STT", "Năm học (*)", "Mã quy trình", "Tên quy trình QA (*)",
                 "Nhóm quy trình QA", "Đơn vị chủ trì / Vận hành", "Trạng thái vận hành (*)",
                 "Hệ thống / Nền tảng vận hành", "Hình thức tự động hóa",
-                "Ngày vận hành tự động / Rà soát", "Ghi chú"
+                "Ngày vận hành tự động / Rà soát"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -278,12 +278,12 @@ public class KpiD808Controller {
             }
 
             XSSFSheet wsSummary = wb.createSheet("Tong_hop_D808");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
             wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP TỶ LỆ QUY TRÌNH QA VẬN HÀNH TỰ ĐỘNG (KPI D8.08)");
             Row sHeader = wsSummary.createRow(3);
             String[] sHeaders = {
                 "STT", "Năm học (*)", "Tổng số quy trình QA", "Số quy trình tự động",
-                "Số quy trình bán tự động", "Số quy trình thủ công", "Tỷ lệ D8.08 (%)", "Ghi chú"
+                "Số quy trình bán tự động", "Số quy trình thủ công", "Tỷ lệ D8.08 (%)"
             };
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
@@ -836,7 +836,7 @@ public class KpiD808Controller {
 
         int headerRowIdx = -1;
         int colPeriod = 1, colCode = 2, colName = 3, colGroup = 4, colUnit = 5;
-        int colStatus = 6, colPlatform = 7, colLevel = 8, colDate = 9, colNotes = 10;
+        int colStatus = 6, colPlatform = 7, colLevel = 8, colDate = 9, colNotes = -1;
 
         int maxScan = Math.min(12, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -920,7 +920,7 @@ public class KpiD808Controller {
             dr.platformSystem = getCellString(row.getCell(colPlatform), evaluator);
             dr.automationLevel = automationLevel;
             dr.goLiveDate = goLiveDate;
-            dr.notes = getCellString(row.getCell(colNotes), evaluator);
+            dr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             dr.batchId = batchId;
 
             detailsByPeriod.computeIfAbsent(pi.periodCode, k -> new ArrayList<>()).add(dr);
@@ -937,7 +937,7 @@ public class KpiD808Controller {
             Map<String, PeriodInfo> periodMeta) {
 
         int headerRowIdx = 3;
-        int colPeriod = 1, colTotal = 2, colAuto = 3, colSemi = 4, colManual = 5, colNotes = 7;
+        int colPeriod = 1, colTotal = 2, colAuto = 3, colSemi = 4, colManual = 5, colNotes = -1;
 
         int maxScan = Math.min(10, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -1002,7 +1002,7 @@ public class KpiD808Controller {
             sr.automationRate = computeRate(autoCount, total);
             sr.sourceMode = "EXCEL_UPLOAD";
             sr.validationStatus = "OK";
-            sr.notes = getCellString(row.getCell(colNotes), evaluator);
+            sr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             sr.fileName = fileName;
             sr.batchId = batchId;
 

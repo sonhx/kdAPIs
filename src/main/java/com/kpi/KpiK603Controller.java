@@ -196,9 +196,9 @@ public class KpiK603Controller {
 
             // Sheet 1: Danh sach Khoa - Bo mon
             XSSFSheet wsDetail = wb.createSheet("Danh sach Khoa - Bo mon");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
             wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI K6.03: DANH SÁCH KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 10));
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
             wsDetail.createRow(1).createCell(0).setCellValue("Liệt kê toàn bộ Khoa / Bộ môn trong kỳ báo cáo và đánh dấu trạng thái Đã đánh giá / Chưa đánh giá.");
 
             Row hRow = wsDetail.createRow(3);
@@ -206,7 +206,7 @@ public class KpiK603Controller {
                 "STT", "Năm / Kỳ (*)", "Mã đơn vị", "Tên Khoa / Bộ môn (*)",
                 "Loại đơn vị", "Trạng thái đánh giá nội bộ (*)",
                 "Ngày đánh giá", "Số QĐ / Biên bản",
-                "Kết quả đánh giá", "Đơn vị / Trưởng đoàn đánh giá", "Ghi chú"
+                "Kết quả đánh giá", "Đơn vị / Trưởng đoàn đánh giá"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -218,12 +218,12 @@ public class KpiK603Controller {
 
             // Sheet 2: Tong hop
             XSSFSheet wsSummary = wb.createSheet("Tong hop");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
             wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP TỶ LỆ KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ (KPI K6.03)");
             Row sHeader = wsSummary.createRow(3);
             String[] sHeaders = {
                 "STT", "Năm / Kỳ (*)", "Tổng số Khoa / Bộ môn", "Số đơn vị được đánh giá",
-                "Số đơn vị chưa đánh giá", "Tỷ lệ K6.03 (%)", "Ghi chú"
+                "Số đơn vị chưa đánh giá", "Tỷ lệ K6.03 (%)"
             };
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
@@ -737,7 +737,7 @@ public class KpiK603Controller {
 
         int headerRowIdx = -1;
         int colPeriod = 1, colCode = 2, colName = 3, colType = 4, colStatus = 5;
-        int colDate = 6, colDecision = 7, colResult = 8, colAuditor = 9, colNotes = 10;
+        int colDate = 6, colDecision = 7, colResult = 8, colAuditor = 9, colNotes = -1;
 
         int maxScan = Math.min(12, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -821,7 +821,7 @@ public class KpiK603Controller {
             dr.auditDecisionNo = getCellString(row.getCell(colDecision), evaluator);
             dr.evaluationResult = evalResult;
             dr.leadAuditor = getCellString(row.getCell(colAuditor), evaluator);
-            dr.notes = getCellString(row.getCell(colNotes), evaluator);
+            dr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             dr.batchId = batchId;
 
             detailsByPeriod.computeIfAbsent(pi.periodCode, k -> new ArrayList<>()).add(dr);
@@ -838,7 +838,7 @@ public class KpiK603Controller {
             Map<String, PeriodInfo> periodMeta) {
 
         int headerRowIdx = 3;
-        int colPeriod = 1, colTotal = 2, colEval = 3, colNotEval = 4, colNotes = 6;
+        int colPeriod = 1, colTotal = 2, colEval = 3, colNotEval = 4, colNotes = -1;
 
         int maxScan = Math.min(10, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -896,7 +896,7 @@ public class KpiK603Controller {
             sr.evaluationRate = computeRate(evalCount, total);
             sr.sourceMode = "EXCEL_UPLOAD";
             sr.validationStatus = "OK";
-            sr.notes = getCellString(row.getCell(colNotes), evaluator);
+            sr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             sr.fileName = fileName;
             sr.batchId = batchId;
 

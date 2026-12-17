@@ -41,7 +41,7 @@ import java.util.regex.Pattern;
 public class KpiT102Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiT102Controller.class);
-    private static final String TEMPLATE_FILENAME = "mau_t102_duy_tri_sinh_vien.xlsx";
+    private static final String TEMPLATE_FILENAME = "mau_t102_duy_tri_sv.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -126,13 +126,13 @@ public class KpiT102Controller {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
 
             XSSFSheet sheet = wb.createSheet("T1.02 - Duy tri SV");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI T1.02 - TY LE DUY TRI SINH VIEN QUA CAC NAM HOC");
 
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So SV tiep tuc hoc (*)",
-                "Tong SV dau nam (*)", "Ty le T1.02 (%)", "Ghi chu"
+                "Tong SV dau nam (*)", "Ty le T1.02 (%)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -259,7 +259,7 @@ public class KpiT102Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colRetained = 2, colInitial = 3, colNotes = 5;
+        int colStt = 0, colYear = 1, colRetained = 2, colInitial = 3, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -302,7 +302,7 @@ public class KpiT102Controller {
 
             Integer retainedStudents = parseNonNegativeInt(row.getCell(colRetained), evaluator);
             Integer initialStudents = parseNonNegativeInt(row.getCell(colInitial), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (retainedStudents == null && initialStudents == null) {
                 continue;

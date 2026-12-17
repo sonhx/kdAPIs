@@ -145,13 +145,13 @@ public class KpiH401Controller {
                 {"6", "HK1", "2026-2027"}, {"7", "HK2", "2026-2027"}, {"8", "HK3", "2026-2027"}
             };
             XSSFSheet sheet = wb.createSheet("H4.01_H4.06 - Tu van & CLB");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 8));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI DUNG CHUNG KPI H4.01 & H4.06 - TU VAN HOC TAP & CLB SV");
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Hoc ky (*)", "Nam hoc (*)", "Tong so SV (*)",
                 "SV su dung DV tu van hoc tap (H4.01)", "Ty le H4.01 (%)",
-                "So SV tham gia CLB (H4.06)", "Ty le H4.06 (%)", "Ghi chu"
+                "So SV tham gia CLB (H4.06)", "Ty le H4.06 (%)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -284,7 +284,7 @@ public class KpiH401Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, StudentSupportRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colSem = 1, colYear = 2, colTotal = 3, colAdvising = 4, colClub = 6, colNotes = 8;
+        int colStt = 0, colSem = 1, colYear = 2, colTotal = 3, colAdvising = 4, colClub = 6, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -327,7 +327,7 @@ public class KpiH401Controller {
             Integer total = parseNonNegativeInt(row.getCell(colTotal), evaluator);
             Integer advising = parseNonNegativeInt(row.getCell(colAdvising), evaluator);
             Integer club = parseNonNegativeInt(row.getCell(colClub), evaluator);
-            String note = getCellString(row.getCell(colNotes), evaluator);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             if (total == null && advising == null && club == null) {
                 continue;
