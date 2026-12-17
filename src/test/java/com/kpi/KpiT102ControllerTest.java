@@ -77,7 +77,8 @@ class KpiT102ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheetAt(0);
-            Row row = sheet.getRow(7); // 2025-2026
+            Row row = sheet.getRow(4); // Single cycle row (Row 5)
+            row.getCell(1).setCellValue("2025-2026");
             if (row.getCell(2) == null) row.createCell(2);
             if (row.getCell(3) == null) row.createCell(3);
             row.getCell(2).setCellValue(14250); // retained

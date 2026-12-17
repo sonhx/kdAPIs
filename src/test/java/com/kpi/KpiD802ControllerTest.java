@@ -89,7 +89,11 @@ class KpiD802ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
-            Row gvRow = gvSheet.getRow(6); // HK1 2025-2026
+            Row gvRow = gvSheet.getRow(4); // Single cycle row (Row 5)
+            gvRow.getCell(1).setCellValue("HK1");
+            gvRow.getCell(2).setCellValue("2025-2026");
+            if (gvRow.getCell(3) == null) gvRow.createCell(3);
+            if (gvRow.getCell(4) == null) gvRow.createCell(4);
             gvRow.getCell(3).setCellValue(320); // active lecturers
             gvRow.getCell(4).setCellValue(400); // total lecturers -> 80.00%
             wb.write(out);
@@ -155,7 +159,11 @@ class KpiD802ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(d803Template));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet svSheet = wb.getSheet("D8.03 - Sinh vien");
-            Row svRow = svSheet.getRow(6); // HK1 2025-2026
+            Row svRow = svSheet.getRow(4); // Single cycle row (Row 5)
+            svRow.getCell(1).setCellValue("HK1");
+            svRow.getCell(2).setCellValue("2025-2026");
+            if (svRow.getCell(3) == null) svRow.createCell(3);
+            if (svRow.getCell(4) == null) svRow.createCell(4);
             svRow.getCell(3).setCellValue(12750);
             svRow.getCell(4).setCellValue(15000); // 85.00%
             wb.write(out);
@@ -230,7 +238,11 @@ class KpiD802ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
-            Row gvRow = gvSheet.getRow(6);
+            Row gvRow = gvSheet.getRow(4);
+            gvRow.getCell(1).setCellValue("HK1");
+            gvRow.getCell(2).setCellValue("2025-2026");
+            if (gvRow.getCell(3) == null) gvRow.createCell(3);
+            if (gvRow.getCell(4) == null) gvRow.createCell(4);
             gvRow.getCell(3).setCellValue(500);
             gvRow.getCell(4).setCellValue(400);
             wb.write(out);

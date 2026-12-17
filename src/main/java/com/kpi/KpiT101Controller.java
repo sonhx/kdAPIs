@@ -133,6 +133,55 @@ public class KpiT101Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            // 0. Auto-detect simplified 3-field (+ auto-formula rate) template vs. legacy detailed template
+            int simpleHeaderRowIdx = -1;
+            int simpleColYear = -1;
+            int simpleColPlanned = -1;
+            int simpleColEnrolled = -1;
+            boolean hasLegacyMajorCol = false;
+
+            for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
+                Row row = sheet.getRow(r);
+                if (row == null) continue;
+
+                int rowColYear = -1;
+                int rowColPlanned = -1;
+                int rowColEnrolled = -1;
+                for (int c = 0; c < row.getLastCellNum(); c++) {
+                    String val = getCellString(row, c).trim().toLowerCase();
+                    if (val.isEmpty()) continue;
+                    if (val.contains("mã xét tuyển") || val.contains("mã ngành")) {
+                        hasLegacyMajorCol = true;
+                    } else if ((val.equals("năm") || val.startsWith("năm ") || val.startsWith("năm(") || val.contains("năm tuyển sinh"))
+                            && !val.contains("học kỳ")) {
+                        rowColYear = c;
+                    } else if (val.contains("kế hoạch") || val.contains("chỉ tiêu")) {
+                        rowColPlanned = c;
+                    } else if (val.contains("nhập học") || val.contains("thực tế")) {
+                        rowColEnrolled = c;
+                    }
+                }
+                if (hasLegacyMajorCol) {
+                    break;
+                }
+                if (rowColPlanned != -1 && rowColEnrolled != -1) {
+                    simpleHeaderRowIdx = r;
+                    simpleColYear = rowColYear;
+                    simpleColPlanned = rowColPlanned;
+                    simpleColEnrolled = rowColEnrolled;
+                    break;
+                }
+            }
+
+            if (!hasLegacyMajorCol && simpleHeaderRowIdx != -1) {
+                return processSimpleAdmissionUpload(
+                    sheet, evaluator, file, year, period, uploadedBy,
+                    simpleHeaderRowIdx, simpleColYear, simpleColPlanned, simpleColEnrolled
+                );
+            }
+
+            // ── LEGACY DETAILED FORMAT (BVH/BVS + Major + Program Type + Faculty) ──
+            // Preserved intact in code; bypassed when using the simplified template.
             // 1. Fetch official admissions quota from dbo.admissions for target year
             String quotaSql = "SELECT campus_code, major_code, major_name, program_type, target_quota " +
                               "FROM dbo.admissions WHERE admission_year = ?";
@@ -388,6 +437,8 @@ public class KpiT101Controller {
 
             // Build JSON Response
             result.put("status", "SUCCESS");
+            result.put("mode", "DETAILED");
+            result.put("has_data", true);
             result.put("message", "Tải lên và tính toán chỉ số KPI T1.01 thành công.");
             result.put("period_code", normalizedPeriod);
             result.put("admission_year", year);
@@ -439,6 +490,173 @@ public class KpiT101Controller {
         }
     }
 
+    /**
+     * Parses the simplified T1.01 Excel template containing only:
+     *   - Năm (*)
+     *   - Tuyển sinh theo kế hoạch (*)
+     *   - Số lượng nhập học thực tế (*)
+     *   - Tỷ lệ (%) [optional auto-formula column, recalculated server-side]
+     */
+    private ResponseEntity<String> processSimpleAdmissionUpload(
+            Sheet sheet,
+            FormulaEvaluator evaluator,
+            MultipartFile file,
+            int requestedYear,
+            String period,
+            Integer uploadedBy,
+            int headerRowIdx,
+            int colYear,
+            int colPlanned,
+            int colEnrolled) {
+
+        JSONObject result = new JSONObject();
+
+        int effectiveColYear = (colYear != -1) ? colYear : 0;
+        int effectiveColPlanned = (colPlanned != -1) ? colPlanned : 1;
+        int effectiveColEnrolled = (colEnrolled != -1) ? colEnrolled : 2;
+
+        Integer matchedYear = null;
+        int matchedPlanned = 0;
+        int matchedEnrolled = 0;
+        boolean matchedHasPlanned = false;
+        boolean matchedHasEnrolled = false;
+        boolean foundRow = false;
+
+        for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+
+            String firstCellLower = getCellString(row, 0).trim().toLowerCase();
+            if (firstCellLower.startsWith("ghi chú") || firstCellLower.startsWith("lưu ý")
+                    || firstCellLower.startsWith("hướng dẫn") || firstCellLower.startsWith("tổng")) {
+                break;
+            }
+
+            boolean hasYearVal = hasCellValue(row, effectiveColYear);
+            boolean hasPlannedVal = hasCellValue(row, effectiveColPlanned);
+            boolean hasEnrolledVal = hasCellValue(row, effectiveColEnrolled);
+            if (!hasYearVal && !hasPlannedVal && !hasEnrolledVal) {
+                continue;
+            }
+
+            Integer rowYear = null;
+            if (hasYearVal) {
+                String yearStr = getCellString(row, effectiveColYear).trim();
+                Matcher ym = Pattern.compile("(20\\d{2})").matcher(yearStr);
+                if (ym.find()) {
+                    rowYear = Integer.parseInt(ym.group(1));
+                }
+            }
+
+            int plannedVal = hasPlannedVal ? getCellInt(row, effectiveColPlanned, evaluator) : 0;
+            int enrolledVal = hasEnrolledVal ? getCellInt(row, effectiveColEnrolled, evaluator) : 0;
+
+            boolean isExactYearMatch = (rowYear != null && rowYear == requestedYear);
+            if (!foundRow || isExactYearMatch || (hasPlannedVal && hasEnrolledVal && !(matchedHasPlanned && matchedHasEnrolled))) {
+                matchedYear = rowYear;
+                matchedPlanned = plannedVal;
+                matchedEnrolled = enrolledVal;
+                matchedHasPlanned = hasPlannedVal;
+                matchedHasEnrolled = hasEnrolledVal;
+                foundRow = true;
+                if (isExactYearMatch && hasPlannedVal && hasEnrolledVal) {
+                    break;
+                }
+            }
+        }
+
+        if (!foundRow) {
+            result.put("status", "ERROR");
+            result.put("message", "Không tìm thấy dòng dữ liệu tuyển sinh hợp lệ trong tệp Excel.");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        if (matchedYear == null || matchedYear < 2000) {
+            result.put("status", "ERROR");
+            result.put("message", "Vui lòng nhập Năm tuyển sinh hợp lệ (ví dụ: 2026) trong tệp Excel.");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        if (!matchedHasPlanned || matchedPlanned <= 0) {
+            result.put("status", "ERROR");
+            result.put("message", "Vui lòng nhập Chỉ tiêu tuyển sinh (> 0) trong tệp Excel.");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        if (!matchedHasEnrolled || matchedEnrolled < 0) {
+            result.put("status", "ERROR");
+            result.put("message", "Vui lòng nhập Số lượng nhập học thực tế (≥ 0) trong tệp Excel.");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        int effectiveYear = (matchedYear != null && matchedYear > 0) ? matchedYear : requestedYear;
+        String normalizedPeriod = normalizePeriod(period, effectiveYear);
+        String batchId = UUID.randomUUID().toString();
+
+        UnitStats allTotal = new UnitStats("ALL", "INSTITUTION", "Toàn Học viện");
+        allTotal.campus = "ALL";
+        allTotal.targetQuota = matchedPlanned;
+        allTotal.enrolledCount = matchedEnrolled;
+        allTotal.calculateRate();
+
+        // Persist into dbo.kpi_t101_admission_data (institution summary only)
+        jdbcTemplate.update("DELETE FROM dbo.kpi_t101_admission_data WHERE period_code = ?", normalizedPeriod);
+        jdbcTemplate.update("DELETE FROM dbo.kpi_t101_major_enrollment WHERE period_code = ?", normalizedPeriod);
+
+        String insertSummarySql =
+            "INSERT INTO dbo.kpi_t101_admission_data " +
+            "(period_code, admission_year, campus, unit_type, unit_code, unit_name, target_quota, enrolled_count, enrollment_rate, notes, uploaded_by, batch_id) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+        jdbcTemplate.update(insertSummarySql, ps -> {
+            ps.setString(1, normalizedPeriod);
+            ps.setInt(2, effectiveYear);
+            ps.setString(3, allTotal.campus);
+            ps.setString(4, allTotal.unitType);
+            ps.setString(5, allTotal.unitCode);
+            ps.setString(6, allTotal.unitName);
+            ps.setInt(7, allTotal.targetQuota);
+            ps.setInt(8, allTotal.enrolledCount);
+            ps.setBigDecimal(9, java.math.BigDecimal.valueOf(allTotal.enrollmentRate));
+            ps.setString(10, null);
+            if (uploadedBy != null) ps.setInt(11, uploadedBy);
+            else ps.setNull(11, Types.INTEGER);
+            ps.setString(12, batchId);
+        });
+
+        String calcNote = String.format(
+            "[Tự động từ tệp kết quả nhập học \"%s\"]: Năm %d — Nhập học thực tế %,d / %,d chỉ tiêu tuyển sinh → Tỷ lệ T1.01: %.2f%%.",
+            file.getOriginalFilename(),
+            effectiveYear,
+            allTotal.enrolledCount,
+            allTotal.targetQuota,
+            allTotal.enrollmentRate
+        );
+
+        syncToKpiDataPoints(effectiveYear, normalizedPeriod, allTotal.enrollmentRate, calcNote);
+
+        JSONObject campusJson = new JSONObject();
+        campusJson.put("all", unitStatsToJson(allTotal));
+
+        result.put("status", "SUCCESS");
+        result.put("mode", "SIMPLE");
+        result.put("has_data", true);
+        result.put("message", "Tải lên và tính toán chỉ số KPI T1.01 thành công.");
+        result.put("period_code", normalizedPeriod);
+        result.put("admission_year", effectiveYear);
+        result.put("batch_id", batchId);
+        result.put("kpi_code", "T1.01");
+        result.put("institutional_rate", allTotal.enrollmentRate);
+        result.put("total_enrolled", allTotal.enrolledCount);
+        result.put("total_quota", allTotal.targetQuota);
+        result.put("calc_note", calcNote);
+        result.put("campus_summary", campusJson);
+        result.put("departments", new JSONArray());
+        result.put("majors", new JSONArray());
+
+        return ResponseEntity.ok(result.toString());
+    }
+
     // -------------------------------------------------------------------------
     // 3. GET /api/kpi/t101/data - Retrieve parsed admissions KPI data
     // -------------------------------------------------------------------------
@@ -477,6 +695,7 @@ public class KpiT101Controller {
             double instRate = 0.0;
             int totalEnrolled = 0;
             int totalQuota = 0;
+            int storedYear = year;
 
             for (Map<String, Object> r : summaryList) {
                 String uType = (String) r.get("unit_type");
@@ -485,6 +704,8 @@ public class KpiT101Controller {
 
                 if ("INSTITUTION".equalsIgnoreCase(uType)) {
                     campusJson.put("all", uObj);
+                    Number yNum = (Number) r.get("admission_year");
+                    if (yNum != null && yNum.intValue() > 0) storedYear = yNum.intValue();
                     Number rateNum = (Number) r.get("enrollment_rate");
                     if (rateNum != null) instRate = rateNum.doubleValue();
                     Number eNum = (Number) r.get("enrolled_count");
@@ -515,9 +736,14 @@ public class KpiT101Controller {
                 majorsArr.put(mo);
             }
 
+            boolean hasData = !summaryList.isEmpty();
+            boolean isDetailed = majorsArr.length() > 0 || deptArr.length() > 0 || campusJson.has("bvh") || campusJson.has("bvs");
+
             result.put("status", "SUCCESS");
+            result.put("has_data", hasData);
+            result.put("mode", isDetailed ? "DETAILED" : "SIMPLE");
             result.put("period_code", normalizedPeriod);
-            result.put("admission_year", year);
+            result.put("admission_year", storedYear);
             result.put("kpi_code", "T1.01");
             result.put("institutional_rate", instRate);
             result.put("total_enrolled", totalEnrolled);
@@ -644,6 +870,16 @@ public class KpiT101Controller {
                 ? Math.round((this.enrolledCount * 100.0 / this.targetQuota) * 100.0) / 100.0
                 : 0.0;
         }
+    }
+
+    private boolean hasCellValue(Row row, int col) {
+        if (row == null || col < 0) return false;
+        Cell cell = row.getCell(col);
+        if (cell == null) return false;
+        CellType type = cell.getCellType();
+        if (type == CellType.BLANK) return false;
+        if (type == CellType.STRING) return !cell.getStringCellValue().trim().isEmpty();
+        return type == CellType.NUMERIC || type == CellType.FORMULA;
     }
 
     private String getCellString(Row row, int col) {
