@@ -50,6 +50,12 @@ public class MCService {
     @Autowired
     private GroupExtend groupExtend;
 
+    @Autowired(required = false)
+    private com.evidencevault.EvidenceVaultService evidenceVaultService;
+
+    @Autowired(required = false)
+    private com.evidencevault.EvidenceVaultAuthHelper evidenceVaultAuthHelper;
+
     @PostMapping("/upload_stats")
     public String uploadMinhchungStats(@RequestBody String sReq) {
         JSONObject jout = mcExtend.uploadMCStats();
@@ -346,6 +352,9 @@ public class MCService {
 
             int proof_id = jin.getInt("id");
             mcExtend.deleteProof(proof_id);
+            if (evidenceVaultService != null) {
+                evidenceVaultService.markLinkDeletedByLegacyMcId(proof_id);
+            }
             jout.put("code", 200);
         } catch (JSONException e) {
             e.printStackTrace();
@@ -369,6 +378,9 @@ public class MCService {
             int iRes = mcExtend.changeLockStateFrameProofs(frame_id, is_locked);
             if (iRes < 0) {
                 return "{\"code\":99991, \"description\":\"Error\"}";
+            }
+            if (is_locked == 1 && evidenceVaultService != null) {
+                evidenceVaultService.pinVersionForFrame(frame_id);
             }
 
             jout.put("description", "Thành công");
@@ -1036,6 +1048,37 @@ public class MCService {
     @GetMapping("/view/{id}")
     public void viewEvidenceFile(@PathVariable int id, HttpServletRequest request, HttpServletResponse response) {
         try {
+            // If linked to the Common Evidence Vault, enforce visibility scope & serve pinned/current version
+            if (evidenceVaultService != null && evidenceVaultAuthHelper != null) {
+                com.evidencevault.VaultCallerContext vaultCaller = evidenceVaultAuthHelper.resolveCaller(request, null);
+                com.evidencevault.EvidenceVaultService.ResolvedVaultFile vf = evidenceVaultService.resolveVaultFileForLegacyMcId(id, vaultCaller);
+                if ("FORBIDDEN".equals(vf.status)) {
+                    response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                    response.setContentType("text/html;charset=UTF-8");
+                    response.getWriter().write("<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Không có quyền truy cập</title></head>"
+                            + "<body style='font-family:sans-serif;padding:40px;text-align:center;background:#F8FAFC;'>"
+                            + "<div style='max-width:520px;margin:0 auto;background:#fff;padding:30px;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,0.08);'>"
+                            + "<h2 style='color:#DC2626;'>🔒 Tài liệu hạn chế quyền truy cập</h2>"
+                            + "<p style='color:#475569;'>Minh chứng này có mức bảo mật <strong>" + vf.visibilityScope + "</strong>. "
+                            + "Vui lòng đăng nhập bằng tài khoản được phân quyền (TTKT/Admin hoặc đơn vị sở hữu) để xem.</p>"
+                            + "</div></body></html>");
+                    return;
+                }
+                if ("FOUND".equals(vf.status) && vf.file != null) {
+                    response.setContentType(vf.mimeType);
+                    ContentDisposition disposition = ContentDisposition.inline()
+                            .filename(vf.displayFilename, StandardCharsets.UTF_8)
+                            .build();
+                    response.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition.toString());
+                    response.setContentLengthLong(vf.file.length());
+                    try (InputStream in = new FileInputStream(vf.file); OutputStream out = response.getOutputStream()) {
+                        in.transferTo(out);
+                        out.flush();
+                    }
+                    return;
+                }
+            }
+
             Map<String, Object> mc = mcExtend.getEvidenceById(id);
             if (mc == null) {
                 response.setContentType("text/html;charset=UTF-8");
