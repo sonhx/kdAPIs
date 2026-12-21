@@ -20,6 +20,30 @@ public final class DynamicCodeGenerator {
         return "MOET";
     }
 
+    private static final Pattern VALID_CODE_PATTERN =
+            Pattern.compile("^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$");
+    private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s");
+
+    /**
+     * Validates a cycle display code without trimming it first.
+     * Returns null when valid, or a Vietnamese error message when invalid.
+     */
+    public static String validateDisplayCode(String rawCode) {
+        if (rawCode == null || rawCode.isEmpty()) {
+            return "Vui lòng nhập mã minh chứng hiển thị cho đợt kiểm định";
+        }
+        if (WHITESPACE_PATTERN.matcher(rawCode).find()) {
+            return "Mã minh chứng không được chứa khoảng trắng (bao gồm khoảng trắng đầu, cuối hoặc ở giữa)";
+        }
+        if (rawCode.length() > 50) {
+            return "Mã minh chứng hiển thị tối đa 50 ký tự để tương thích với MOET";
+        }
+        if (rawCode.contains("..") || !VALID_CODE_PATTERN.matcher(rawCode).matches()) {
+            return "Mã minh chứng chỉ được gồm chữ cái không dấu (A-Z, a-z), chữ số (0-9) và các ký tự '.', '-', '_'; không bắt đầu/kết thúc bằng ký tự đặc biệt và không chứa '..'";
+        }
+        return null;
+    }
+
     public static String suggestNextCode(String pattern, String fIndex, String fFIndex, Collection<String> existingCodes) {
         String normPattern = pattern != null ? pattern.trim().toUpperCase(Locale.ROOT) : "MOET";
         Set<String> used = new HashSet<>();
@@ -34,8 +58,8 @@ public final class DynamicCodeGenerator {
         switch (normPattern) {
             case "AUN_QA": {
                 String base = normalizeIndexForAun(fIndex, fFIndex);
-                String prefix = "Exhibit " + base + ".";
-                int next = findMaxTrailingInt(existingCodes, "^EXHIBIT\\s+" + Pattern.quote(base) + "\\.(\\d+)$") + 1;
+                String prefix = "Exhibit-" + base + ".";
+                int next = findMaxTrailingInt(existingCodes, "^EXHIBIT[\\s_-]+" + Pattern.quote(base) + "\\.(\\d+)$") + 1;
                 String candidate = prefix + next;
                 while (used.contains(candidate.toUpperCase(Locale.ROOT))) {
                     next++;
@@ -44,11 +68,11 @@ public final class DynamicCodeGenerator {
                 return candidate;
             }
             case "ASIIN": {
-                int next = findMaxTrailingInt(existingCodes, "^APPENDIX\\s+(\\d+)$") + 1;
-                String candidate = "Appendix " + next;
+                int next = findMaxTrailingInt(existingCodes, "^APPENDIX[\\s_-]+(\\d+)$") + 1;
+                String candidate = "Appendix-" + next;
                 while (used.contains(candidate.toUpperCase(Locale.ROOT))) {
                     next++;
-                    candidate = "Appendix " + next;
+                    candidate = "Appendix-" + next;
                 }
                 return candidate;
             }

@@ -392,12 +392,24 @@ public class KdExtend {
             cycle = cycle + 1;
 
             String sqlInsert = "insert into TBL_Kiemdinh (cycle, loai_hinh_id, FromYear, ToYear, CT_ID, standard_id, ghi_chu, CreatedTime, CreatedBy, IsDeleted) "
+                    + " OUTPUT INSERTED.ID "
                     + " values(?, ?, ?, ?, ?, ?, ?, GETDATE(), ?, 0)";
-            evidenceJdbcTemplate.update(sqlInsert, cycle, loai_hinh_id, FromYear, ToYear, ct_id, standard_id, ghi_chu, createdby);
-            return 1;
+            Integer newId = evidenceJdbcTemplate.queryForObject(sqlInsert, Integer.class, cycle, loai_hinh_id, FromYear, ToYear, ct_id, standard_id, ghi_chu, createdby);
+            return newId != null ? newId : 0;
         } catch (Exception e) {
             e.printStackTrace();
             throw new RuntimeException(e);
+        }
+    }
+
+    public String getProgramAbbrById(int ctId) {
+        try {
+            List<String> rows = evidenceJdbcTemplate.queryForList(
+                "SELECT abbr FROM dbo.TBL_Nganh_daotao WHERE ID = ?", String.class, ctId
+            );
+            return (!rows.isEmpty() && rows.get(0) != null) ? rows.get(0).trim() : "";
+        } catch (Exception e) {
+            return "";
         }
     }
 

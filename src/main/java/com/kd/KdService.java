@@ -24,6 +24,9 @@ public class KdService {
 	@Autowired
 	private SessionService sessionService;
 
+	@Autowired
+	private StandardFrameTemplateService standardFrameTemplateService;
+
 	@PostMapping("/list")
 	public String listKdApi(@RequestBody String sReq) {
 		JSONObject jout = new JSONObject();
@@ -201,9 +204,24 @@ public class KdService {
 			int ct_id = jin.getInt("ct_id");
 			int standard_id = jin.getInt("standard_id");
 
-			kdExtend.addKd(ten, loai_hinh_id, FromYear, ToYear, ct_id, standard_id, ghi_chu, sst.UserID);
+			boolean initFrame = !jin.has("init_frame") || jin.optBoolean("init_frame", true);
+			Integer templateId = (jin.has("template_id") && !jin.isNull("template_id") && !jin.optString("template_id", "").isBlank())
+				? jin.getInt("template_id") : null;
+
+			int newKdId = kdExtend.addKd(ten, loai_hinh_id, FromYear, ToYear, ct_id, standard_id, ghi_chu, sst.UserID);
+			String doituongKd = kdExtend.getProgramAbbrById(ct_id);
+			int createdFrameNodes = 0;
+			if (initFrame && newKdId > 0) {
+				createdFrameNodes = standardFrameTemplateService.instantiateFrameForKd(newKdId, doituongKd, templateId, standard_id, sst.UserID);
+			}
+
 			jout.put("code", 200);
-			jout.put("description", "Thành công");
+			jout.put("kd_id", newKdId);
+			jout.put("doituong_kd", doituongKd);
+			jout.put("created_frame_nodes", createdFrameNodes);
+			jout.put("description", createdFrameNodes > 0
+				? "Tạo đợt kiểm định thành công và đã khởi tạo " + createdFrameNodes + " nhánh khung minh chứng!"
+				: "Thành công");
 		} catch (JSONException e) {
 			logger.error("Unexpected error", e);
 			return "{\"code\":" + 800 + ", \"description\":\"" + "JSON error: Thiếu tham số? " + e.getMessage() + "\"}";

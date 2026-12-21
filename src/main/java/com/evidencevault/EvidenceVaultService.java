@@ -764,7 +764,145 @@ public class EvidenceVaultService {
     }
 
     // -------------------------------------------------------------------------
-    // 9. LINK VAULT ASSET TO CYCLE + PROJECT THIN ROW INTO TBL_MINHCHUNG
+    // 9. VERIFY DISPLAY CODE (Format + Unique Document via asset_uuid / SHA-256)
+    // -------------------------------------------------------------------------
+    public JSONObject verifyDisplayCode(
+            VaultCallerContext caller,
+            String assetUuid,
+            int kdId,
+            String doituongKd,
+            int frameId,
+            String rawDisplayCode,
+            Long pinFileId) {
+
+        JSONObject result = new JSONObject();
+        String formatError = DynamicCodeGenerator.validateDisplayCode(rawDisplayCode);
+        if (formatError != null) {
+            result.put("valid", false);
+            result.put("status", "INVALID_FORMAT");
+            result.put("http_status", 400);
+            result.put("message", formatError);
+            return result;
+        }
+
+        Map<String, Object> asset = findAssetRow(assetUuid);
+        if (asset == null) {
+            throw new VaultAccessException(404, "Không tìm thấy minh chứng trong Kho dùng chung");
+        }
+        String visScope = str(asset.get("visibility_scope"));
+        if (!EvidenceVaultAuthHelper.canViewAsset(caller, visScope, str(asset.get("owner_org_id")), str(asset.get("created_by")))) {
+            throw new VaultAccessException(403, "Bạn không có quyền sử dụng minh chứng này");
+        }
+
+        String targetHash = resolveTargetFileHash(assetUuid, pinFileId != null ? pinFileId : toNullableLong(asset.get("current_file_id")));
+        Set<Integer> linkedLegacyIds = new HashSet<>();
+        boolean matchedSameDocElsewhere = false;
+
+        // Check 1: Active links in IQA.dbo.evidence_cycle_links
+        List<Map<String, Object>> linkRows = jdbcTemplate.queryForList(
+            "SELECT cl.link_id, CAST(cl.asset_uuid AS VARCHAR(36)) AS asset_uuid, cl.frame_id, cl.legacy_mc_id, " +
+            "       cl.display_code, a.asset_code, a.title_vi, a.visibility_scope, a.owner_org_id, a.created_by, " +
+            "       f.sha256_hash, f.storage_path " +
+            "FROM dbo.evidence_cycle_links cl WITH (NOLOCK) " +
+            "INNER JOIN dbo.evidence_vault_assets a WITH (NOLOCK) ON a.asset_uuid = cl.asset_uuid " +
+            "LEFT JOIN dbo.evidence_vault_files f WITH (NOLOCK) ON f.file_id = COALESCE(cl.pinned_file_id, a.current_file_id) " +
+            "WHERE cl.kd_id = ? AND cl.doituong_kd = ? AND UPPER(cl.display_code) = UPPER(?) " +
+            "  AND cl.is_deleted = 0 AND a.is_deleted = 0",
+            kdId, doituongKd, rawDisplayCode
+        );
+
+        for (Map<String, Object> r : linkRows) {
+            Integer legacyId = toNullableInt(r.get("legacy_mc_id"));
+            if (legacyId != null) linkedLegacyIds.add(legacyId);
+
+            if (toInt(r.get("frame_id")) == frameId) {
+                result.put("valid", false);
+                result.put("status", "DUPLICATE_IN_FRAME");
+                result.put("http_status", 409);
+                result.put("message", "Mã minh chứng '" + rawDisplayCode + "' đã được gán ở tiêu chí này.");
+                return result;
+            }
+
+            String existingHash = str(r.get("sha256_hash"));
+            if (existingHash.isBlank()) {
+                File f = resolveVaultDiskFile(str(r.get("storage_path")));
+                if (f != null && f.exists() && f.isFile()) {
+                    existingHash = computeFileSha256(f);
+                }
+            }
+
+            boolean sameAsset = assetUuid.equalsIgnoreCase(str(r.get("asset_uuid")));
+            boolean sameHash = !targetHash.isBlank() && !existingHash.isBlank() && targetHash.equalsIgnoreCase(existingHash);
+            if (!sameAsset && !sameHash) {
+                boolean canSeeConflict = EvidenceVaultAuthHelper.canViewAsset(
+                    caller,
+                    str(r.get("visibility_scope")),
+                    str(r.get("owner_org_id")),
+                    str(r.get("created_by"))
+                );
+                String msg = canSeeConflict
+                    ? "Mã minh chứng '" + rawDisplayCode + "' đã trỏ tới tài liệu khác (" + str(r.get("asset_code")) + " - " + str(r.get("title_vi")) + ", khác nội dung/SHA-256). Một mã minh chứng chỉ được trỏ tới một tài liệu duy nhất."
+                    : "Mã minh chứng '" + rawDisplayCode + "' đã được sử dụng cho một tài liệu bảo mật khác trong đợt này. Vui lòng chọn mã khác.";
+                result.put("valid", false);
+                result.put("status", "CONFLICT_DIFFERENT_DOCUMENT");
+                result.put("http_status", 409);
+                result.put("message", msg);
+                return result;
+            }
+            matchedSameDocElsewhere = true;
+        }
+
+        // Check 2: Legacy records in kiemdinh.dbo.TBL_MINHCHUNG (not already linked above)
+        try {
+            List<Map<String, Object>> legacyRows = evidenceJdbcTemplate.queryForList(
+                "SELECT ID, f_id, ma_mc, ten_mc, path " +
+                "FROM dbo.TBL_MINHCHUNG WITH (NOLOCK) " +
+                "WHERE kd_id = ? AND doituong_kd = ? AND UPPER(LTRIM(RTRIM(ma_mc))) = UPPER(?) " +
+                "  AND (IsDeleted IS NULL OR IsDeleted = 0)",
+                kdId, doituongKd, rawDisplayCode
+            );
+            for (Map<String, Object> m : legacyRows) {
+                if (linkedLegacyIds.contains(toInt(m.get("ID")))) {
+                    continue;
+                }
+                if (toInt(m.get("f_id")) == frameId) {
+                    result.put("valid", false);
+                    result.put("status", "DUPLICATE_IN_FRAME");
+                    result.put("http_status", 409);
+                    result.put("message", "Mã minh chứng '" + rawDisplayCode + "' đã tồn tại ở tiêu chí này trong danh sách minh chứng MOET.");
+                    return result;
+                }
+                File lf = resolveLegacyPhysicalFile(str(m.get("path")));
+                String legacyHash = (lf != null && lf.exists() && lf.isFile()) ? computeFileSha256(lf) : "";
+                if (!targetHash.isBlank() && !legacyHash.isBlank() && targetHash.equalsIgnoreCase(legacyHash)) {
+                    matchedSameDocElsewhere = true;
+                } else {
+                    String reason = legacyHash.isBlank()
+                        ? "không thể xác minh trùng mã băm SHA-256 với tệp gốc"
+                        : "khác mã băm SHA-256";
+                    result.put("valid", false);
+                    result.put("status", "CONFLICT_DIFFERENT_DOCUMENT");
+                    result.put("http_status", 409);
+                    result.put("message", "Mã minh chứng '" + rawDisplayCode + "' đã được dùng cho minh chứng MOET khác ('" + str(m.get("ten_mc")) + "', " + reason + "). Một mã minh chứng chỉ được trỏ tới một tài liệu duy nhất.");
+                    return result;
+                }
+            }
+        } catch (Exception ignored) {}
+
+        result.put("valid", true);
+        result.put("http_status", 200);
+        if (matchedSameDocElsewhere) {
+            result.put("status", "SAME_DOCUMENT_REUSE");
+            result.put("message", "Mã hợp lệ: cùng tài liệu (khớp SHA-256/tài liệu gốc) đã dùng ở tiêu chí khác — cho phép tham chiếu chéo.");
+        } else {
+            result.put("status", "AVAILABLE");
+            result.put("message", "Mã hợp lệ và chưa được sử dụng trong đợt kiểm định này.");
+        }
+        return result;
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. LINK VAULT ASSET TO CYCLE + PROJECT THIN ROW INTO TBL_MINHCHUNG
     // -------------------------------------------------------------------------
     public JSONObject linkAssetToCycle(
             VaultCallerContext caller,
@@ -777,30 +915,15 @@ public class EvidenceVaultService {
             Long pinFileId,
             String notes) {
 
+        JSONObject verify = verifyDisplayCode(caller, assetUuid, kdId, doituongKd, frameId, displayCode, pinFileId);
+        if (!verify.optBoolean("valid", false)) {
+            throw new VaultAccessException(verify.optInt("http_status", 400), verify.optString("message", "Mã minh chứng không hợp lệ"));
+        }
+        String code = displayCode;
+
         Map<String, Object> asset = findAssetRow(assetUuid);
         if (asset == null) throw new VaultAccessException(404, "Không tìm thấy minh chứng trong Kho dùng chung");
-
         String visScope = str(asset.get("visibility_scope"));
-        if (!EvidenceVaultAuthHelper.canViewAsset(caller, visScope, str(asset.get("owner_org_id")), str(asset.get("created_by")))) {
-            throw new VaultAccessException(403, "Bạn không có quyền sử dụng minh chứng này");
-        }
-
-        String code = displayCode != null ? displayCode.trim() : "";
-        if (code.isBlank()) {
-            throw new VaultAccessException(400, "Vui lòng nhập mã minh chứng hiển thị cho đợt kiểm định");
-        }
-        if (code.length() > 50) {
-            throw new VaultAccessException(400, "Mã minh chứng hiển thị tối đa 50 ký tự để tương thích với MOET");
-        }
-
-        // Duplicate code check within same cycle + doituong
-        Integer dupCount = jdbcTemplate.queryForObject(
-            "SELECT COUNT(*) FROM dbo.evidence_cycle_links WHERE kd_id = ? AND doituong_kd = ? AND UPPER(display_code) = UPPER(?) AND is_deleted = 0",
-            Integer.class, kdId, doituongKd, code
-        );
-        if (dupCount != null && dupCount > 0) {
-            throw new VaultAccessException(409, "Mã minh chứng '" + code + "' đã tồn tại trong đợt kiểm định này");
-        }
 
         // Resolve file (pinned or current)
         Long resolvedFileId = pinFileId != null ? pinFileId : toNullableLong(asset.get("current_file_id"));
@@ -1330,13 +1453,7 @@ public class EvidenceVaultService {
         if (!destFile.getParentFile().exists()) destFile.getParentFile().mkdirs();
         Files.copy(srcFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
 
-        MessageDigest sha = MessageDigest.getInstance("SHA-256");
-        try (InputStream is = new FileInputStream(destFile);
-             DigestInputStream dis = new DigestInputStream(is, sha)) {
-            byte[] buf = new byte[8192];
-            while (dis.read(buf) > 0) { /* digest */ }
-        }
-        String hashHex = bytesToHex(sha.digest());
+        String hashHex = computeFileSha256(destFile);
 
         jdbcTemplate.update(
             "UPDATE dbo.evidence_vault_files SET storage_path = ?, sha256_hash = ? WHERE file_id = ?",
@@ -1583,6 +1700,39 @@ public class EvidenceVaultService {
             return filename.substring(idx).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9.]", "");
         }
         return "";
+    }
+
+    private String resolveTargetFileHash(String assetUuid, Long fileId) {
+        if (fileId == null) return "";
+        try {
+            List<Map<String, Object>> fRows = jdbcTemplate.queryForList(
+                "SELECT sha256_hash, storage_path FROM dbo.evidence_vault_files WITH (NOLOCK) " +
+                "WHERE file_id = ? AND asset_uuid = ? AND is_deleted = 0",
+                fileId, assetUuid
+            );
+            if (fRows.isEmpty()) return "";
+            String hash = str(fRows.get(0).get("sha256_hash"));
+            if (!hash.isBlank()) return hash;
+            File diskFile = resolveVaultDiskFile(str(fRows.get(0).get("storage_path")));
+            return (diskFile != null && diskFile.exists() && diskFile.isFile()) ? computeFileSha256(diskFile) : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private String computeFileSha256(File file) {
+        if (file == null || !file.exists() || !file.isFile()) return "";
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            try (InputStream is = new FileInputStream(file);
+                 DigestInputStream dis = new DigestInputStream(is, sha)) {
+                byte[] buf = new byte[8192];
+                while (dis.read(buf) > 0) { /* digest */ }
+            }
+            return bytesToHex(sha.digest());
+        } catch (Exception ignored) {
+            return "";
+        }
     }
 
     private static String bytesToHex(byte[] bytes) {

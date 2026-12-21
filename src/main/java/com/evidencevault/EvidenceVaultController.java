@@ -313,6 +313,29 @@ public class EvidenceVaultController {
     }
 
     // -------------------------------------------------------------------------
+    // 9B. VERIFY DISPLAY CODE (Format + Unique Document via asset_uuid / SHA-256)
+    // -------------------------------------------------------------------------
+    @GetMapping("/verify-code")
+    public ResponseEntity<String> verifyCode(
+            HttpServletRequest request,
+            @RequestParam("kdId") int kdId,
+            @RequestParam(name = "doituongKd", required = false, defaultValue = "") String doituongKd,
+            @RequestParam("frameId") int frameId,
+            @RequestParam("assetUuid") String assetUuid,
+            @RequestParam("displayCode") String displayCode,
+            @RequestParam(name = "pinFileId", required = false) Long pinFileId) {
+        try {
+            VaultCallerContext caller = authHelper.resolveCaller(request, null);
+            if (caller == null) return unauthorized();
+            return jsonOk(vaultService.verifyDisplayCode(caller, assetUuid, kdId, doituongKd, frameId, displayCode, pinFileId));
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            return jsonError(500, e.getMessage());
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 10. LINK VAULT ASSET TO CYCLE
     // -------------------------------------------------------------------------
     @PostMapping("/link")
