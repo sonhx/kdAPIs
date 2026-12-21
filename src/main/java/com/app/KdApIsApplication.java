@@ -17,7 +17,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
         "com.admissions", "com.app", "com.bcrs", "com.bienban", "com.bieumau",
         "com.booking", "com.campusarea", "com.capa", "com.common", "com.config",
         "com.course", "com.ct", "com.ctcl", "com.daemon", "com.daotao",
-        "com.db", "com.document", "com.email", "com.employees", "com.fcm",
+        "com.db", "com.document", "com.email", "com.employees", "com.evidencevault", "com.fcm",
         "com.file", "com.hanhdv", "com.hemis", "com.importdata", "com.kd",
         "com.kdcl", "com.ketqua", "com.khcn", "com.kpi", "com.minhchung",
         "com.notification", "com.ocr", "com.org", "com.orgs", "com.personnel",

@@ -106,19 +106,7 @@ public class EvidenceVaultService {
         List<Object> params = new ArrayList<>();
 
         // Strict server-side visibility enforcement
-        if (!caller.isTtktOrAdmin()) {
-            where.append(" AND (a.visibility_scope = 'INSTITUTE_PUBLIC' ")
-                 .append("      OR (a.visibility_scope = 'DEPT_ONLY' AND ( ")
-                 .append("           (a.owner_org_id IS NOT NULL AND a.owner_org_id <> '' AND a.owner_org_id = ?) ")
-                 .append("           OR a.created_by = ? ");
-            params.add(caller.getOrgId());
-            params.add(caller.getUserId());
-            if (!caller.getEmail().isBlank()) {
-                where.append(" OR LOWER(a.created_by) = LOWER(?) ");
-                params.add(caller.getEmail());
-            }
-            where.append("      ))) ");
-        }
+        appendVisibilityWhere("a", caller, where, params);
 
         if (visibilityFilter != null && !visibilityFilter.isBlank() && !"ALL".equalsIgnoreCase(visibilityFilter)) {
             String normVis = EvidenceVaultAuthHelper.normalizeScope(visibilityFilter);
@@ -266,45 +254,62 @@ public class EvidenceVaultService {
         return out;
     }
 
-    public JSONObject getVaultStats(VaultCallerContext caller) {
-        StringBuilder visWhere = new StringBuilder(" WHERE a.is_deleted = 0 ");
-        List<Object> params = new ArrayList<>();
+    private void appendVisibilityWhere(String alias, VaultCallerContext caller, StringBuilder where, List<Object> params) {
         if (!caller.isTtktOrAdmin()) {
-            visWhere.append(" AND (a.visibility_scope = 'INSTITUTE_PUBLIC' ")
-                    .append("      OR (a.visibility_scope = 'DEPT_ONLY' AND ( ")
-                    .append("           (a.owner_org_id IS NOT NULL AND a.owner_org_id <> '' AND a.owner_org_id = ?) ")
-                    .append("           OR a.created_by = ? ");
+            where.append(" AND (").append(alias).append(".visibility_scope = 'INSTITUTE_PUBLIC' ")
+                 .append("      OR (").append(alias).append(".visibility_scope = 'DEPT_ONLY' AND ( ")
+                 .append("           (").append(alias).append(".owner_org_id IS NOT NULL AND ").append(alias).append(".owner_org_id <> '' AND ").append(alias).append(".owner_org_id = ?) ")
+                 .append("           OR ").append(alias).append(".created_by = ? ");
             params.add(caller.getOrgId());
             params.add(caller.getUserId());
             if (!caller.getEmail().isBlank()) {
-                visWhere.append(" OR LOWER(a.created_by) = LOWER(?) ");
+                where.append(" OR LOWER(").append(alias).append(".created_by) = LOWER(?) ");
                 params.add(caller.getEmail());
             }
-            visWhere.append("      ))) ");
+            where.append("      ))) ");
         }
+    }
+
+    public JSONObject getVaultStats(VaultCallerContext caller) {
+        StringBuilder visWhere = new StringBuilder(" WHERE a.is_deleted = 0 ");
+        List<Object> params = new ArrayList<>();
+        appendVisibilityWhere("a", caller, visWhere, params);
 
         String sql =
             "SELECT COUNT(*) AS total_assets, " +
-            "       SUM(CASE WHEN a.visibility_scope = 'INSTITUTE_PUBLIC' THEN 1 ELSE 0 END) AS public_count, " +
-            "       SUM(CASE WHEN a.visibility_scope = 'DEPT_ONLY' THEN 1 ELSE 0 END) AS dept_count, " +
-            "       SUM(CASE WHEN a.visibility_scope = 'INTERNAL_TTKT' THEN 1 ELSE 0 END) AS ttkt_count, " +
-            "       (SELECT COUNT(*) FROM dbo.evidence_cycle_links cl WITH (NOLOCK) " +
-            "        INNER JOIN dbo.evidence_vault_assets ax WITH (NOLOCK) ON ax.asset_uuid = cl.asset_uuid " +
-            "        WHERE cl.is_deleted = 0 AND ax.is_deleted = 0 " +
-            (caller.isTtktOrAdmin() ? "" : " AND (ax.visibility_scope = 'INSTITUTE_PUBLIC' OR (ax.visibility_scope = 'DEPT_ONLY' AND ax.owner_org_id = '" + caller.getOrgId().replace("'", "''") + "')) ") +
-            "       ) AS total_links, " +
-            "       SUM(CASE WHEN EXISTS (SELECT 1 FROM dbo.evidence_vault_files ef WITH (NOLOCK) " +
-            "           WHERE ef.asset_uuid = a.asset_uuid AND ef.is_deleted = 0 " +
-            "             AND ef.variant_type IN ('ORIGINAL_EN','TRANSLATION_EN','EXEC_SUMMARY_EN')) THEN 1 ELSE 0 END) AS en_ready_count " +
-            "FROM dbo.evidence_vault_assets a WITH (NOLOCK) " + visWhere;
+            "       COALESCE(SUM(CASE WHEN a.visibility_scope = 'INSTITUTE_PUBLIC' THEN 1 ELSE 0 END), 0) AS public_count, " +
+            "       COALESCE(SUM(CASE WHEN a.visibility_scope = 'DEPT_ONLY' THEN 1 ELSE 0 END), 0) AS dept_count, " +
+            "       COALESCE(SUM(CASE WHEN a.visibility_scope = 'INTERNAL_TTKT' THEN 1 ELSE 0 END), 0) AS ttkt_count, " +
+            "       COALESCE(SUM(CASE WHEN en.asset_uuid IS NOT NULL THEN 1 ELSE 0 END), 0) AS en_ready_count " +
+            "FROM dbo.evidence_vault_assets a WITH (NOLOCK) " +
+            "LEFT JOIN ( " +
+            "    SELECT DISTINCT ef.asset_uuid " +
+            "    FROM dbo.evidence_vault_files ef WITH (NOLOCK) " +
+            "    WHERE ef.is_deleted = 0 " +
+            "      AND ef.variant_type IN ('ORIGINAL_EN','TRANSLATION_EN','EXEC_SUMMARY_EN') " +
+            ") en ON en.asset_uuid = a.asset_uuid " +
+            visWhere;
 
         Map<String, Object> row = jdbcTemplate.queryForMap(sql, params.toArray());
+
+        StringBuilder linksWhere = new StringBuilder(" WHERE cl.is_deleted = 0 AND ax.is_deleted = 0 ");
+        List<Object> linkParams = new ArrayList<>();
+        appendVisibilityWhere("ax", caller, linksWhere, linkParams);
+
+        String linksSql =
+            "SELECT COUNT(*) " +
+            "FROM dbo.evidence_cycle_links cl WITH (NOLOCK) " +
+            "INNER JOIN dbo.evidence_vault_assets ax WITH (NOLOCK) ON ax.asset_uuid = cl.asset_uuid " +
+            linksWhere;
+
+        Integer totalLinks = jdbcTemplate.queryForObject(linksSql, Integer.class, linkParams.toArray());
+
         JSONObject stats = new JSONObject();
         stats.put("total_assets", toInt(row.get("total_assets")));
         stats.put("public_count", toInt(row.get("public_count")));
         stats.put("dept_count", toInt(row.get("dept_count")));
         stats.put("ttkt_count", caller.isTtktOrAdmin() ? toInt(row.get("ttkt_count")) : 0);
-        stats.put("total_links", toInt(row.get("total_links")));
+        stats.put("total_links", totalLinks != null ? totalLinks : 0);
         stats.put("en_ready_count", toInt(row.get("en_ready_count")));
         return stats;
     }
