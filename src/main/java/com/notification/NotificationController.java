@@ -1,7 +1,12 @@
 package com.notification;
 
+import jakarta.servlet.http.Cookie;
+import jakarta.servlet.http.HttpServletRequest;
 import org.json.JSONObject;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -12,46 +17,77 @@ import com.session.struct_session;
 @RequestMapping("/api/notifications")
 public class NotificationController {
 
+    private static final String SESSION_COOKIE_NAME = "qa_sso_session_id";
+
     @Autowired
     private NotificationExtend notificationExtend;
 
     @Autowired
     private SessionService sessionService;
 
-    /**
-     * Server-Sent Events (SSE) real-time push endpoint for live notification updates.
-     */
-    @GetMapping("/subscribe")
-    public SseEmitter subscribe(@RequestParam(value = "session_id", required = false) String sessionId) {
-        struct_session sst = sessionService.getSessionInfo(sessionId);
-        String userId = (sst != null) ? String.valueOf(sst.UserID) : "1";
-        return notificationExtend.subscribeUser(userId);
+    private String extractSessionId(HttpServletRequest request, JSONObject jin) {
+        if (request != null) {
+            String authHeader = request.getHeader("Authorization");
+            if (authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
+                String bearer = authHeader.substring(7).trim();
+                if (!bearer.isEmpty()) return bearer;
+            }
+            String xSession = request.getHeader("X-Session-Id");
+            if (xSession != null && !xSession.isBlank()) {
+                return xSession.trim();
+            }
+            Cookie[] cookies = request.getCookies();
+            if (cookies != null) {
+                for (Cookie c : cookies) {
+                    if (SESSION_COOKIE_NAME.equals(c.getName()) && c.getValue() != null && !c.getValue().isBlank()) {
+                        return c.getValue().trim();
+                    }
+                }
+            }
+        }
+        if (jin != null && jin.has("session_id") && !jin.isNull("session_id")) {
+            String bodySid = jin.optString("session_id", "").trim();
+            if (!bodySid.isEmpty()) return bodySid;
+        }
+        return null;
     }
 
-    private String resolveUserId(JSONObject jin) {
-        if (jin.has("userId") && !jin.isNull("userId") && !jin.get("userId").toString().isBlank()) {
-            return String.valueOf(jin.get("userId"));
+    private String resolveAuthenticatedUserId(HttpServletRequest request, JSONObject jin) {
+        String sessionId = extractSessionId(request, jin);
+        if (sessionId == null || sessionId.isBlank()) {
+            return null;
         }
-        if (jin.has("user_id") && !jin.isNull("user_id") && !jin.get("user_id").toString().isBlank()) {
-            return String.valueOf(jin.get("user_id"));
-        }
-        if (jin.has("user_name") && !jin.isNull("user_name") && !jin.get("user_name").toString().isBlank()) {
-            return String.valueOf(jin.get("user_name"));
-        }
-        String sessionId = jin.has("session_id") ? jin.getString("session_id") : null;
         struct_session sst = sessionService.getSessionInfo(sessionId);
         if (sst != null && sst.UserID > 0) {
             return String.valueOf(sst.UserID);
         }
-        return "1";
+        return null;
+    }
+
+    private String unauthorizedResponse() {
+        JSONObject jout = new JSONObject();
+        jout.put("code", 401);
+        jout.put("description", "Chưa đăng nhập hoặc phiên làm việc đã hết hạn");
+        return jout.toString();
+    }
+
+    /**
+     * Server-Sent Events (SSE) real-time push endpoint for live notification updates.
+     * Authenticates via Authorization Bearer header, X-Session-Id header, or HttpOnly/SSO session cookie.
+     */
+    @GetMapping(value = "/subscribe", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public ResponseEntity<SseEmitter> subscribe(HttpServletRequest request) {
+        String userId = resolveAuthenticatedUserId(request, null);
+        if (userId == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        return ResponseEntity.ok(notificationExtend.subscribeUser(userId));
     }
 
     @RequestMapping(value = "/list", method = {RequestMethod.GET, RequestMethod.POST}, produces = "application/json;charset=UTF-8")
     public String getUserNotifications(
+            HttpServletRequest request,
             @RequestBody(required = false) String sReq,
-            @RequestParam(value = "userId", required = false) String paramUserId,
-            @RequestParam(value = "user_id", required = false) String paramUserId2,
-            @RequestParam(value = "session_id", required = false) String paramSessionId,
             @RequestParam(value = "category", required = false) String paramCategory,
             @RequestParam(value = "unread_only", required = false) Boolean paramUnreadOnly,
             @RequestParam(value = "page", required = false) Integer paramPage,
@@ -59,17 +95,15 @@ public class NotificationController {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = (sReq != null && !sReq.isBlank()) ? new JSONObject(sReq) : new JSONObject();
-            if (paramUserId != null && !paramUserId.isBlank()) jin.put("userId", paramUserId);
-            if (paramUserId2 != null && !paramUserId2.isBlank()) jin.put("user_id", paramUserId2);
-            if (paramSessionId != null && !paramSessionId.isBlank()) jin.put("session_id", paramSessionId);
+            String userId = resolveAuthenticatedUserId(request, jin);
+            if (userId == null) {
+                return unauthorizedResponse();
+            }
+
             if (paramCategory != null && !paramCategory.isBlank()) jin.put("category", paramCategory);
             if (paramUnreadOnly != null) jin.put("unread_only", paramUnreadOnly);
             if (paramPage != null) jin.put("page", paramPage);
             if (paramPageSize != null) jin.put("page_size", paramPageSize);
-
-            String userId = resolveUserId(jin);
-            
-            System.out.println("Fetching notifications for userId: " + userId);
 
             String category = jin.has("category") ? jin.getString("category") : "ALL";
             Boolean unreadOnly = jin.has("unread_only") ? jin.getBoolean("unread_only") : false;
@@ -87,21 +121,17 @@ public class NotificationController {
 
     @RequestMapping(value = "/unread-count", method = {RequestMethod.GET, RequestMethod.POST}, produces = "application/json;charset=UTF-8")
     public String getUnreadCount(
-            @RequestBody(required = false) String sReq,
-            @RequestParam(value = "userId", required = false) String paramUserId,
-            @RequestParam(value = "user_id", required = false) String paramUserId2,
-            @RequestParam(value = "session_id", required = false) String paramSessionId) {
+            HttpServletRequest request,
+            @RequestBody(required = false) String sReq) {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = (sReq != null && !sReq.isBlank()) ? new JSONObject(sReq) : new JSONObject();
-            if (paramUserId != null && !paramUserId.isBlank()) jin.put("userId", paramUserId);
-            if (paramUserId2 != null && !paramUserId2.isBlank()) jin.put("user_id", paramUserId2);
-            if (paramSessionId != null && !paramSessionId.isBlank()) jin.put("session_id", paramSessionId);
-
-            String userId = resolveUserId(jin);
+            String userId = resolveAuthenticatedUserId(request, jin);
+            if (userId == null) {
+                return unauthorizedResponse();
+            }
 
             int count = notificationExtend.getUnreadCount(userId);
-
             jout.put("code", 200);
             jout.put("unread_count", count);
             return jout.toString();
@@ -113,14 +143,16 @@ public class NotificationController {
     }
 
     @PostMapping(value = "/mark-read", produces = "application/json;charset=UTF-8")
-    public String markAsRead(@RequestBody String sReq) {
+    public String markAsRead(HttpServletRequest request, @RequestBody String sReq) {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = new JSONObject(sReq);
-            String userId = resolveUserId(jin);
+            String userId = resolveAuthenticatedUserId(request, jin);
+            if (userId == null) {
+                return unauthorizedResponse();
+            }
 
             Object rawDeliveryId = jin.has("delivery_id") ? jin.get("delivery_id") : null;
-
             if (rawDeliveryId == null) {
                 jout.put("code", 400);
                 jout.put("description", "Thiếu delivery_id");
@@ -140,14 +172,16 @@ public class NotificationController {
     }
 
     @PostMapping(value = "/mark-all-read", produces = "application/json;charset=UTF-8")
-    public String markAllAsRead(@RequestBody String sReq) {
+    public String markAllAsRead(HttpServletRequest request, @RequestBody String sReq) {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = new JSONObject(sReq);
-            String userId = resolveUserId(jin);
+            String userId = resolveAuthenticatedUserId(request, jin);
+            if (userId == null) {
+                return unauthorizedResponse();
+            }
 
             boolean ok = notificationExtend.markAllAsRead(userId);
-
             jout.put("code", ok ? 200 : 500);
             jout.put("description", ok ? "Thành công" : "Lỗi cập nhật");
             return jout.toString();
@@ -159,14 +193,16 @@ public class NotificationController {
     }
 
     @PostMapping(value = "/delete", produces = "application/json;charset=UTF-8")
-    public String deleteNotification(@RequestBody String sReq) {
+    public String deleteNotification(HttpServletRequest request, @RequestBody String sReq) {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = new JSONObject(sReq);
-            String userId = resolveUserId(jin);
+            String userId = resolveAuthenticatedUserId(request, jin);
+            if (userId == null) {
+                return unauthorizedResponse();
+            }
 
             Object rawDeliveryId = jin.has("delivery_id") ? jin.get("delivery_id") : null;
-
             if (rawDeliveryId == null) {
                 jout.put("code", 400);
                 jout.put("description", "Thiếu delivery_id");
@@ -186,11 +222,14 @@ public class NotificationController {
     }
 
     @PostMapping(value = "/get-preferences", produces = "application/json;charset=UTF-8")
-    public String getUserPreferences(@RequestBody String sReq) {
+    public String getUserPreferences(HttpServletRequest request, @RequestBody String sReq) {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = new JSONObject(sReq);
-            String userId = resolveUserId(jin);
+            String userId = resolveAuthenticatedUserId(request, jin);
+            if (userId == null) {
+                return unauthorizedResponse();
+            }
 
             JSONObject prefs = notificationExtend.getUserPreferences(userId);
             return prefs.toString();
@@ -202,14 +241,16 @@ public class NotificationController {
     }
 
     @PostMapping(value = "/save-preferences", produces = "application/json;charset=UTF-8")
-    public String saveUserPreferences(@RequestBody String sReq) {
+    public String saveUserPreferences(HttpServletRequest request, @RequestBody String sReq) {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = new JSONObject(sReq);
-            String userId = resolveUserId(jin);
+            String userId = resolveAuthenticatedUserId(request, jin);
+            if (userId == null) {
+                return unauthorizedResponse();
+            }
 
             boolean ok = notificationExtend.saveUserPreferences(userId, jin);
-
             jout.put("code", ok ? 200 : 500);
             jout.put("description", ok ? "Lưu cài đặt thông báo cá nhân thành công!" : "Lỗi khi lưu cài đặt");
             return jout.toString();
@@ -224,13 +265,14 @@ public class NotificationController {
      * Test endpoint: Triggers real-time notifications to test Notification Center.
      */
     @PostMapping(value = "/test-trigger", produces = "application/json;charset=UTF-8")
-    public String triggerTestNotification(@RequestBody String sReq) {
+    public String triggerTestNotification(HttpServletRequest request, @RequestBody String sReq) {
         JSONObject jout = new JSONObject();
         try {
             JSONObject jin = new JSONObject(sReq);
-            String sessionId = jin.has("session_id") ? jin.getString("session_id") : null;
-            struct_session sst = sessionService.getSessionInfo(sessionId);
-            String currentUserId = (sst != null) ? String.valueOf(sst.UserID) : "1";
+            String currentUserId = resolveAuthenticatedUserId(request, jin);
+            if (currentUserId == null) {
+                return unauthorizedResponse();
+            }
 
             String customTitle = jin.has("title") ? jin.getString("title") : "Thông báo thử nghiệm E-IQA";
             String customMsg = jin.has("message") ? jin.getString("message") : "Đây là thông báo thử nghiệm thời gian thực từ hệ thống E-IQA.";
