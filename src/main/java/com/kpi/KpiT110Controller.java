@@ -305,6 +305,22 @@ public class KpiT110Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            Set<String> filePeriods = new LinkedHashSet<>();
+            for (AwardSummaryRow sr : parsedSummaries) {
+                filePeriods.add(sr.periodCode != null ? sr.periodCode : ("SCHOOLYEAR_" + sr.schoolYear));
+            }
+            for (String sy : detailsByYear.keySet()) {
+                if (sy != null && !sy.trim().isEmpty()) {
+                    filePeriods.add("SCHOOLYEAR_" + sy.trim());
+                }
+            }
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, filePeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
             // Persist summaries (replace per school_year)
             for (AwardSummaryRow sr : parsedSummaries) {
                 jdbcTemplate.update("DELETE FROM dbo.kpi_t110_award_summary WHERE school_year = ?", sr.schoolYear);

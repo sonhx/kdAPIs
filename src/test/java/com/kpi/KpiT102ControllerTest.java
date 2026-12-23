@@ -132,4 +132,88 @@ class KpiT102ControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value("ERROR"));
     }
+
+    @Test
+    void t102UploadRejectsMismatchedSchoolYearAndWritesNothing() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/t102/template"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row row = sheet.getRow(4);
+            row.getCell(1).setCellValue("2024-2025");
+            if (row.getCell(2) == null) row.createCell(2);
+            if (row.getCell(3) == null) row.createCell(3);
+            row.getCell(2).setCellValue(14000);
+            row.getCell(3).setCellValue(15000);
+            wb.write(out);
+            filledBytes = out.toByteArray();
+        }
+
+        MockMultipartFile file = new MockMultipartFile(
+                "file",
+                "mau_t102_2024_2025.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/t102/upload")
+                        .file(file)
+                        .param("period", "SCHOOLYEAR_2025-2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        verify(jdbcTemplate, never()).update(anyString(), any(Object[].class));
+        verify(jdbcTemplate, never()).update(anyString(), any(org.springframework.jdbc.core.PreparedStatementSetter.class));
+    }
+
+    @Test
+    void t102UploadRejectsMultiSchoolYearFileAndWritesNothing() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/t102/template"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row r1 = sheet.getRow(4);
+            r1.getCell(1).setCellValue("2024-2025");
+            if (r1.getCell(2) == null) r1.createCell(2);
+            if (r1.getCell(3) == null) r1.createCell(3);
+            r1.getCell(2).setCellValue(14000);
+            r1.getCell(3).setCellValue(15000);
+
+            Row r2 = sheet.createRow(5);
+            r2.createCell(0).setCellValue(2);
+            r2.createCell(1).setCellValue("2025-2026");
+            r2.createCell(2).setCellValue(14250);
+            r2.createCell(3).setCellValue(15000);
+            wb.write(out);
+            filledBytes = out.toByteArray();
+        }
+
+        MockMultipartFile file = new MockMultipartFile(
+                "file",
+                "mau_t102_multi.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/t102/upload")
+                        .file(file)
+                        .param("period", "SCHOOLYEAR_2025-2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        verify(jdbcTemplate, never()).update(anyString(), any(Object[].class));
+        verify(jdbcTemplate, never()).update(anyString(), any(org.springframework.jdbc.core.PreparedStatementSetter.class));
+    }
 }

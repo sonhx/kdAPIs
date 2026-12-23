@@ -829,6 +829,17 @@ public class KpiG204Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            Set<String> filePeriods = new LinkedHashSet<>();
+            for (ParsedRow r : parsedRows) {
+                filePeriods.add(r.periodCode);
+            }
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, filePeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
             Set<String> touchedPeriods = new LinkedHashSet<>();
             for (ParsedRow r : parsedRows) {
                 Map<String, Object> ps = fetchPeriodStatusRow(r.periodCode);

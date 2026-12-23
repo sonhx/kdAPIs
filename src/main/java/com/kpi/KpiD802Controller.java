@@ -287,6 +287,13 @@ public class KpiD802Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, mergedMap.keySet());
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
             String lastPeriodCode = null;
             for (LmsUsageRecord rec : mergedMap.values()) {
                 rec.fileName = originalFilename;

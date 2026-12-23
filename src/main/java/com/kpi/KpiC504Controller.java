@@ -348,6 +348,16 @@ public class KpiC504Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            Set<String> uploadedPeriods = new LinkedHashSet<>();
+            uploadedPeriods.addAll(detailsByPeriod.keySet());
+            uploadedPeriods.addAll(finalSummaries.keySet());
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, uploadedPeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
             int totalDetailCount = 0;
 
             for (Map.Entry<String, SarSummaryRow> entry : finalSummaries.entrySet()) {

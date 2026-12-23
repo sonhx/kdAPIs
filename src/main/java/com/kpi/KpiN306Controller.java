@@ -367,6 +367,13 @@ public class KpiN306Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, parsedMap.keySet());
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
             String lastPeriodCode = null;
             for (SummaryRecord rec : parsedMap.values()) {
                 rec.fileName = originalFilename;

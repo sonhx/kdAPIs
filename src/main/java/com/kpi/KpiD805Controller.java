@@ -285,7 +285,7 @@ public class KpiD805Controller {
     // -------------------------------------------------------------------------
     // 2. POST /kpi/d805/upload
     // -------------------------------------------------------------------------
-    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> uploadDataSystemsExcel(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
@@ -326,27 +326,9 @@ public class KpiD805Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            String remappedFromPeriod = null;
-            if (hasExplicitPeriod && detailsByPeriod.size() == 1 && !detailsByPeriod.containsKey(defaultPeriod.periodCode)) {
-                String sourcePeriodCode = detailsByPeriod.keySet().iterator().next();
-                List<DataSystemDetailRow> rowsToRemap = detailsByPeriod.remove(sourcePeriodCode);
-                if (rowsToRemap != null) {
-                    for (DataSystemDetailRow dr : rowsToRemap) {
-                        dr.periodCode = defaultPeriod.periodCode;
-                        dr.reportPeriodLabel = defaultPeriod.label;
-                    }
-                    detailsByPeriod.put(defaultPeriod.periodCode, rowsToRemap);
-                    periodMeta.put(defaultPeriod.periodCode, defaultPeriod);
-                    remappedFromPeriod = sourcePeriodCode;
-                }
-            }
-
             Map<String, DataSystemSummaryRow> summaryFromSheet = new LinkedHashMap<>();
             if (summarySheet != null) {
                 parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, summaryFromSheet, periodMeta);
-                if (remappedFromPeriod != null) {
-                    summaryFromSheet.remove(remappedFromPeriod);
-                }
             }
 
             // Build final summaries: detail rows take priority for any period present in detailSheet
@@ -417,6 +399,16 @@ public class KpiD805Controller {
             if (finalSummaries.isEmpty()) {
                 result.put("status", "ERROR");
                 result.put("message", "Không tìm thấy dữ liệu hệ thống dữ liệu hợp lệ trong tệp Excel. Vui lòng nhập danh sách tại Sheet \"Danh sach he thong du lieu\" hoặc số tổng hợp tại Sheet \"Tong hop\".");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            Set<String> uploadedPeriods = new LinkedHashSet<>();
+            uploadedPeriods.addAll(detailsByPeriod.keySet());
+            uploadedPeriods.addAll(finalSummaries.keySet());
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, uploadedPeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
             }
 

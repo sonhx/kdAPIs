@@ -466,6 +466,18 @@ public class KpiK605Controller {
                 return ResponseEntity.badRequest().body(res.toString());
             }
 
+            Set<String> uploadedPeriods = new LinkedHashSet<>();
+            for (EvidenceDetailRow d : parsedDetails) {
+                uploadedPeriods.add(d.periodCode);
+            }
+            uploadedPeriods.addAll(summaryMap.keySet());
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, uploadedPeriods);
+            if (periodMismatchErr != null) {
+                res.put("status", "ERROR");
+                res.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(res.toString());
+            }
+
             // Persist per periodCode (replace existing data for uploaded periods)
             for (EvidenceSummaryRow sum : summaryMap.values()) {
                 jdbcTemplate.update("DELETE FROM dbo.kpi_k605_digitized_evidence_summary WHERE period_code = ?", sum.periodCode);

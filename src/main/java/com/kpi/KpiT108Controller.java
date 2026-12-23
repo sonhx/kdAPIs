@@ -135,7 +135,7 @@ public class KpiT108Controller {
     // -------------------------------------------------------------------------
     // 2. POST /kpi/t108/upload
     // -------------------------------------------------------------------------
-    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> uploadAcademicWarningData(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
@@ -279,6 +279,17 @@ public class KpiT108Controller {
             if (parsedRows.isEmpty()) {
                 result.put("status", "ERROR");
                 result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            Set<String> filePeriods = new LinkedHashSet<>();
+            for (WarningRow wr : parsedRows) {
+                filePeriods.add(wr.periodCode);
+            }
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, filePeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
             }
 

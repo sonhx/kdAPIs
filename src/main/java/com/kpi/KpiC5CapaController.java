@@ -308,6 +308,16 @@ public class KpiC5CapaController {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            Set<String> uploadedPeriods = new LinkedHashSet<>();
+            uploadedPeriods.addAll(detailsByPeriod.keySet());
+            uploadedPeriods.addAll(finals.keySet());
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, uploadedPeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
             int detailCount = 0;
             for (Map.Entry<String, SummaryRow> entry : finals.entrySet()) {
                 String pCode = entry.getKey();

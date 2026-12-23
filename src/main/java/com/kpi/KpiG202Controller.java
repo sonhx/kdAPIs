@@ -650,6 +650,24 @@ public class KpiG202Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            Set<String> filePeriods = new LinkedHashSet<>();
+            for (CertSummaryRow sr : parsedSummaries) {
+                filePeriods.add(sr.periodCode != null ? sr.periodCode : ("SCHOOLYEAR_" + sr.schoolYear));
+            }
+            if (detailSheetHasCertifications) {
+                for (LecturerCertRow lr : parsedLecturers) {
+                    if (lr.schoolYear != null && !lr.schoolYear.trim().isEmpty()) {
+                        filePeriods.add("SCHOOLYEAR_" + lr.schoolYear.trim());
+                    }
+                }
+            }
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, filePeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
             // Persist summary rows (replace per school_year)
             for (CertSummaryRow sr : parsedSummaries) {
                 jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", sr.schoolYear);

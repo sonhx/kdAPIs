@@ -308,4 +308,81 @@ class KpiD802ControllerTest {
                 .andExpect(jsonPath("$.active_d803_rate").value(88.0))
                 .andExpect(jsonPath("$.active_rate").value(88.0));
     }
+
+    @Test
+    void uploadD802RejectsMismatchedTermAndMultiTermFilesWithoutWriting() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/d802/template"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        // Case 1: single mismatched term (HK2 uploaded into HK1 card)
+        byte[] mismatchBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
+            Row r = gvSheet.getRow(4);
+            r.getCell(1).setCellValue("HK2");
+            r.getCell(2).setCellValue("2025-2026");
+            if (r.getCell(3) == null) r.createCell(3);
+            if (r.getCell(4) == null) r.createCell(4);
+            r.getCell(3).setCellValue(320);
+            r.getCell(4).setCellValue(400);
+            wb.write(out);
+            mismatchBytes = out.toByteArray();
+        }
+
+        MockMultipartFile mismatchFile = new MockMultipartFile(
+                "file",
+                "d802_hk2.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mismatchBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/d802/upload")
+                        .file(mismatchFile)
+                        .param("period", "TERM_2025-2026_HK1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // Case 2: multi-term file (HK1 + HK2)
+        byte[] multiBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
+            Row r1 = gvSheet.getRow(4);
+            r1.getCell(1).setCellValue("HK1");
+            r1.getCell(2).setCellValue("2025-2026");
+            if (r1.getCell(3) == null) r1.createCell(3);
+            if (r1.getCell(4) == null) r1.createCell(4);
+            r1.getCell(3).setCellValue(320);
+            r1.getCell(4).setCellValue(400);
+
+            Row r2 = gvSheet.createRow(5);
+            r2.createCell(0).setCellValue(2);
+            r2.createCell(1).setCellValue("HK2");
+            r2.createCell(2).setCellValue("2025-2026");
+            r2.createCell(3).setCellValue(340);
+            r2.createCell(4).setCellValue(400);
+            wb.write(out);
+            multiBytes = out.toByteArray();
+        }
+
+        MockMultipartFile multiFile = new MockMultipartFile(
+                "file",
+                "d802_multi.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                multiBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/d802/upload")
+                        .file(multiFile)
+                        .param("period", "TERM_2025-2026_HK1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        verify(jdbcTemplate, never()).update(anyString(), any(Object[].class));
+        verify(jdbcTemplate, never()).update(anyString(), any(org.springframework.jdbc.core.PreparedStatementSetter.class));
+    }
 }

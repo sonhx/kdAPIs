@@ -10,13 +10,18 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import com.kpi.KpiPeriodValidationHelper;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping({"/api/tckt/raw-data", "/tckt/raw-data", "/api/tckt"})
@@ -195,7 +200,7 @@ public class TcktRawDataController {
      * Uploads an Excel file containing BVH, BVS and Toàn Học viện columns,
      * parses values, persists to DB, and auto-syncs calculated KPI percentage values.
      */
-    @PostMapping("/upload")
+    @PostMapping(value = "/upload", produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> uploadRawDataFile(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "year", required = false, defaultValue = "2026") int year,
@@ -227,12 +232,15 @@ public class TcktRawDataController {
 
             DataFormatter formatter = new DataFormatter();
 
-            // Extract unit from metadata rows (e.g. Row 3 or 4) if present
-            for (int r = 0; r <= 6; r++) {
+            // Extract unit and report year from metadata rows (e.g. Row 3 or 4) if present
+            Set<String> fileYears = new LinkedHashSet<>();
+            Pattern yearPattern = Pattern.compile("(20\\d{2})");
+            for (int r = 0; r <= Math.min(8, dataSheet.getLastRowNum()); r++) {
                 Row metaRow = dataSheet.getRow(r);
                 if (metaRow == null) continue;
                 for (int c = 0; c < metaRow.getLastCellNum(); c++) {
-                    String cellText = formatter.formatCellValue(metaRow.getCell(c)).trim().toLowerCase();
+                    String rawCell = formatter.formatCellValue(metaRow.getCell(c)).trim();
+                    String cellText = rawCell.toLowerCase();
                     if (cellText.contains("đơn vị tính") || cellText.contains("don vi tinh")) {
                         if (c + 1 < metaRow.getLastCellNum()) {
                             String metaUnit = formatter.formatCellValue(metaRow.getCell(c + 1)).trim();
@@ -241,6 +249,28 @@ public class TcktRawDataController {
                             }
                         }
                     }
+                    if (cellText.contains("năm báo cáo") || cellText.contains("nam bao cao")) {
+                        Matcher sameMatcher = yearPattern.matcher(rawCell);
+                        if (sameMatcher.find()) {
+                            fileYears.add("ANNUAL_" + sameMatcher.group(1));
+                        } else if (c + 1 < metaRow.getLastCellNum()) {
+                            String nextCell = formatter.formatCellValue(metaRow.getCell(c + 1)).trim();
+                            Matcher nextMatcher = yearPattern.matcher(nextCell);
+                            if (nextMatcher.find()) {
+                                fileYears.add("ANNUAL_" + nextMatcher.group(1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!fileYears.isEmpty()) {
+                String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle("ANNUAL_" + year, fileYears);
+                if (periodMismatchErr != null) {
+                    JSONObject err = new JSONObject();
+                    err.put("status", "ERROR");
+                    err.put("message", periodMismatchErr);
+                    return ResponseEntity.badRequest().body(err.toString());
                 }
             }
 

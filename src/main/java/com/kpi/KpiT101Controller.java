@@ -106,7 +106,7 @@ public class KpiT101Controller {
     // -------------------------------------------------------------------------
     // 2. POST /api/kpi/t101/upload - Upload filled Excel file, parse, join & persist
     // -------------------------------------------------------------------------
-    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> uploadAdmissionData(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "year", defaultValue = "2026") int year,
@@ -521,6 +521,7 @@ public class KpiT101Controller {
         boolean matchedHasPlanned = false;
         boolean matchedHasEnrolled = false;
         boolean foundRow = false;
+        Set<String> filePeriods = new LinkedHashSet<>();
 
         for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
             Row row = sheet.getRow(r);
@@ -548,6 +549,10 @@ public class KpiT101Controller {
                 }
             }
 
+            if (rowYear != null && rowYear >= 2000) {
+                filePeriods.add("YEAR_" + rowYear);
+            }
+
             int plannedVal = hasPlannedVal ? getCellInt(row, effectiveColPlanned, evaluator) : 0;
             int enrolledVal = hasEnrolledVal ? getCellInt(row, effectiveColEnrolled, evaluator) : 0;
 
@@ -559,9 +564,6 @@ public class KpiT101Controller {
                 matchedHasPlanned = hasPlannedVal;
                 matchedHasEnrolled = hasEnrolledVal;
                 foundRow = true;
-                if (isExactYearMatch && hasPlannedVal && hasEnrolledVal) {
-                    break;
-                }
             }
         }
 
@@ -577,6 +579,14 @@ public class KpiT101Controller {
             return ResponseEntity.badRequest().body(result.toString());
         }
 
+        String expectedPeriod = (period != null && !period.trim().isEmpty()) ? period : ("YEAR_" + requestedYear);
+        String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(expectedPeriod, filePeriods);
+        if (periodMismatchErr != null) {
+            result.put("status", "ERROR");
+            result.put("message", periodMismatchErr);
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
         if (!matchedHasPlanned || matchedPlanned <= 0) {
             result.put("status", "ERROR");
             result.put("message", "Vui lòng nhập Chỉ tiêu tuyển sinh (> 0) trong tệp Excel.");
@@ -589,8 +599,11 @@ public class KpiT101Controller {
             return ResponseEntity.badRequest().body(result.toString());
         }
 
-        int effectiveYear = (matchedYear != null && matchedYear > 0) ? matchedYear : requestedYear;
-        String normalizedPeriod = normalizePeriod(period, effectiveYear);
+        String normalizedPeriod = normalizePeriod(expectedPeriod, matchedYear);
+        Matcher periodYearMatcher = Pattern.compile("(20\\d{2})").matcher(normalizedPeriod);
+        final int effectiveYear = periodYearMatcher.find()
+                ? Integer.parseInt(periodYearMatcher.group(1))
+                : matchedYear;
         String batchId = UUID.randomUUID().toString();
 
         UnitStats allTotal = new UnitStats("ALL", "INSTITUTION", "Toàn Học viện");

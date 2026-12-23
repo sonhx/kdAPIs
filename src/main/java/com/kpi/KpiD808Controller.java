@@ -347,28 +347,9 @@ public class KpiD808Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            // If user selected a specific period in modal and uploaded a single-period file with another period label, remap to selected period
-            String remappedFromPeriod = null;
-            if (hasExplicitPeriod && detailsByPeriod.size() == 1 && !detailsByPeriod.containsKey(defaultPeriod.periodCode)) {
-                String sourcePeriodCode = detailsByPeriod.keySet().iterator().next();
-                List<QaProcessDetailRow> rowsToRemap = detailsByPeriod.remove(sourcePeriodCode);
-                if (rowsToRemap != null) {
-                    for (QaProcessDetailRow dr : rowsToRemap) {
-                        dr.periodCode = defaultPeriod.periodCode;
-                        dr.reportPeriodLabel = defaultPeriod.label;
-                    }
-                    detailsByPeriod.put(defaultPeriod.periodCode, rowsToRemap);
-                    periodMeta.put(defaultPeriod.periodCode, defaultPeriod);
-                    remappedFromPeriod = sourcePeriodCode;
-                }
-            }
-
             Map<String, QaProcessSummaryRow> summaryFromSheet = new LinkedHashMap<>();
             if (summarySheet != null) {
                 parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, summaryFromSheet, periodMeta);
-                if (remappedFromPeriod != null) {
-                    summaryFromSheet.remove(remappedFromPeriod);
-                }
             }
 
             // Build final summaries: detail rows take priority for any period present in detailSheet
@@ -443,6 +424,16 @@ public class KpiD808Controller {
             if (finalSummaries.isEmpty()) {
                 result.put("status", "ERROR");
                 result.put("message", "Không tìm thấy dữ liệu quy trình QA hợp lệ trong tệp Excel. Vui lòng nhập danh sách tại Sheet \"Danh_sach_quy_trinh_QA\" hoặc số tổng hợp tại Sheet \"Tong_hop_D808\".");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            Set<String> uploadedPeriods = new LinkedHashSet<>();
+            uploadedPeriods.addAll(detailsByPeriod.keySet());
+            uploadedPeriods.addAll(finalSummaries.keySet());
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, uploadedPeriods);
+            if (periodMismatchErr != null) {
+                result.put("status", "ERROR");
+                result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
