@@ -1,6 +1,7 @@
 package com.kpi;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.servlet.http.HttpServletRequest;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.*;
@@ -39,6 +40,8 @@ public class KpiH401Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiH401Controller.class);
     private static final String TEMPLATE_FILENAME = "mau_h401_h406_tu_van_clb_sv.xlsx";
+    private static final String TEMPLATE_H401_FILENAME = "mau_h401_tu_van_hoc_tap.xlsx";
+    private static final String TEMPLATE_H406_FILENAME = "mau_h406_clb_hoc_thuat_ky_nang.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -130,11 +133,44 @@ public class KpiH401Controller {
     }
 
     private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data) {
+        return buildXlsxDownloadResponse(data, TEMPLATE_FILENAME);
+    }
+
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data, String filename) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
         headers.setContentLength(data.length);
         return ResponseEntity.ok().headers(headers).body(data);
+    }
+
+    // -------------------------------------------------------------------------
+    // 1b. GET /kpi/h401/template/separate & /kpi/h406/template/separate (qa-dashboard admin)
+    // -------------------------------------------------------------------------
+    @GetMapping("/template/separate")
+    public ResponseEntity<byte[]> downloadSeparateTemplate(
+            HttpServletRequest request,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+        try {
+            String uri = request != null && request.getRequestURI() != null ? request.getRequestURI().toLowerCase(Locale.ROOT) : "";
+            boolean isH406 = "H4.06".equalsIgnoreCase(kpiCode) || uri.contains("/h406/");
+            String targetFilename = isH406 ? TEMPLATE_H406_FILENAME : TEMPLATE_H401_FILENAME;
+            String[] possiblePaths = {
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
+            };
+            for (String p : possiblePaths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    byte[] data = Files.readAllBytes(Paths.get(p));
+                    return buildXlsxDownloadResponse(data, targetFilename);
+                }
+            }
+            return ResponseEntity.notFound().build();
+        } catch (Exception e) {
+            log.error("Error downloading separate H4.01/H4.06 template", e);
+            return ResponseEntity.internalServerError().build();
+        }
     }
 
     private byte[] buildFallbackWorkbook() throws Exception {
@@ -194,9 +230,11 @@ public class KpiH401Controller {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "kpi_code", defaultValue = "H4.01") String kpiCode,
+            @RequestParam(value = "separate", defaultValue = "false") boolean separate,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
         JSONObject result = new JSONObject();
         String activeKpi = normalizeKpiCode(kpiCode);
+        String kpiLabel = separate ? activeKpi : "H4.01 & H4.06";
         try {
             if (file == null || file.isEmpty()) {
                 result.put("status", "ERROR");
@@ -204,7 +242,10 @@ public class KpiH401Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
+            String defaultFilename = separate
+                    ? ("H4.06".equals(activeKpi) ? TEMPLATE_H406_FILENAME : TEMPLATE_H401_FILENAME)
+                    : TEMPLATE_FILENAME;
+            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : defaultFilename;
             String batchId = UUID.randomUUID().toString();
 
             Map<String, StudentSupportRecord> parsedMap = new LinkedHashMap<>();
@@ -215,10 +256,10 @@ public class KpiH401Controller {
                 Sheet dataSheet = findDataSheet(workbook);
                 if (dataSheet == null) {
                     result.put("status", "ERROR");
-                    result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho H4.01 & H4.06.");
+                    result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho " + kpiLabel + ".");
                     return ResponseEntity.badRequest().body(result.toString());
                 }
-                parseSheet(dataSheet, evaluator, parsedMap, validationErrors);
+                parseSheet(dataSheet, evaluator, parsedMap, validationErrors, separate ? activeKpi : null);
             }
 
             if (!validationErrors.isEmpty()) {
@@ -230,7 +271,7 @@ public class KpiH401Controller {
 
             if (parsedMap.isEmpty()) {
                 result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong tệp Excel H4.01 & H4.06.");
+                result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong tệp Excel " + kpiLabel + ".");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -245,7 +286,7 @@ public class KpiH401Controller {
             for (StudentSupportRecord rec : parsedMap.values()) {
                 rec.fileName = originalFilename;
                 rec.batchId = batchId;
-                upsertRecord(rec, "EXCEL_UPLOAD", uploadedBy, true);
+                upsertRecord(rec, "EXCEL_UPLOAD", uploadedBy, !separate, separate);
                 syncRecordToKpiDataPoints(rec, "EXCEL_UPLOAD", originalFilename);
                 lastPeriodCode = rec.periodCode;
             }
@@ -255,7 +296,7 @@ public class KpiH401Controller {
             String targetPeriod = normalizePeriod(period, lastPeriodCode);
             JSONObject responsePayload = buildDataResponse(targetPeriod, activeKpi);
             responsePayload.put("status", "SUCCESS");
-            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI H4.01 & H4.06 thành công (" + parsedMap.size() + " học kỳ).");
+            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI " + kpiLabel + " thành công (" + parsedMap.size() + " học kỳ).");
             responsePayload.put("uploaded_count", parsedMap.size());
             responsePayload.put("batch_id", batchId);
             responsePayload.put("file_name", originalFilename);
@@ -289,9 +330,9 @@ public class KpiH401Controller {
     }
 
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
-                            Map<String, StudentSupportRecord> parsedMap, List<String> errors) {
+                            Map<String, StudentSupportRecord> parsedMap, List<String> errors, String expectedKpiCode) {
         int headerRowIdx = -1;
-        int colStt = 0, colSem = 1, colYear = 2, colTotal = 3, colAdvising = 4, colClub = 6, colNotes = -1;
+        int colStt = 0, colSem = 1, colYear = 2, colTotal = -1, colAdvising = -1, colClub = -1, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -318,7 +359,21 @@ public class KpiH401Controller {
             }
         }
 
-        if (headerRowIdx < 0) headerRowIdx = 3;
+        if (headerRowIdx < 0) {
+            headerRowIdx = 3;
+            colTotal = 3;
+            colAdvising = 4;
+            colClub = 6;
+        }
+
+        if ("H4.01".equalsIgnoreCase(expectedKpiCode) && colAdvising < 0) {
+            errors.add("Tệp Excel không chứa cột \"SV sử dụng DV tư vấn học tập (H4.01)\". Vui lòng sử dụng đúng file mẫu H4.01.");
+            return;
+        }
+        if ("H4.06".equalsIgnoreCase(expectedKpiCode) && colClub < 0) {
+            errors.add("Tệp Excel không chứa cột \"Số SV tham gia CLB học thuật – kỹ năng (H4.06)\". Vui lòng sử dụng đúng file mẫu H4.06.");
+            return;
+        }
 
         int order = 0;
         for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
@@ -331,10 +386,16 @@ public class KpiH401Controller {
             String sy = normalizeSchoolYear(yearRaw);
             if (sem == null || sy == null) continue;
 
-            Integer total = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            Integer advising = parseNonNegativeInt(row.getCell(colAdvising), evaluator);
-            Integer club = parseNonNegativeInt(row.getCell(colClub), evaluator);
+            Integer total = colTotal >= 0 ? parseNonNegativeInt(row.getCell(colTotal), evaluator) : null;
+            Integer advising = colAdvising >= 0 ? parseNonNegativeInt(row.getCell(colAdvising), evaluator) : null;
+            Integer club = colClub >= 0 ? parseNonNegativeInt(row.getCell(colClub), evaluator) : null;
             String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
+
+            if ("H4.01".equalsIgnoreCase(expectedKpiCode)) {
+                club = null;
+            } else if ("H4.06".equalsIgnoreCase(expectedKpiCode)) {
+                advising = null;
+            }
 
             if (total == null && advising == null && club == null) {
                 continue;
@@ -346,7 +407,13 @@ public class KpiH401Controller {
                 continue;
             }
             if (advising == null && club == null) {
-                errors.add(label + ": Cần nhập ít nhất một chỉ số (SV tư vấn học tập H4.01 hoặc SV tham gia CLB H4.06).");
+                if ("H4.01".equalsIgnoreCase(expectedKpiCode)) {
+                    errors.add(label + ": Vui lòng nhập số SV sử dụng dịch vụ tư vấn học tập (H4.01).");
+                } else if ("H4.06".equalsIgnoreCase(expectedKpiCode)) {
+                    errors.add(label + ": Vui lòng nhập số SV tham gia CLB học thuật – kỹ năng (H4.06).");
+                } else {
+                    errors.add(label + ": Cần nhập ít nhất một chỉ số (SV tư vấn học tập H4.01 hoặc SV tham gia CLB H4.06).");
+                }
                 continue;
             }
             if (advising != null && (advising < 0 || advising > total)) {
@@ -390,6 +457,8 @@ public class KpiH401Controller {
         try {
             JSONObject payload = new JSONObject(body);
             String activeKpi = normalizeKpiCode(payload.optString("kpi_code", "H4.01"));
+            boolean separate = payload.optBoolean("separate", false);
+            String kpiLabel = separate ? activeKpi : "H4.01 & H4.06";
             String periodCode = normalizePeriod(payload.optString("period", ""), null);
             String[] semYear = extractSemesterAndYear(periodCode);
             String semester = semYear[0];
@@ -402,6 +471,14 @@ public class KpiH401Controller {
             Integer clubStudents = payload.has("club_students") && !payload.isNull("club_students") && !payload.optString("club_students").isBlank()
                     ? payload.optInt("club_students", -1) : null;
 
+            if (separate) {
+                if ("H4.01".equals(activeKpi)) {
+                    clubStudents = null;
+                } else if ("H4.06".equals(activeKpi)) {
+                    advisingStudents = null;
+                }
+            }
+
             if (totalStudents == null || totalStudents <= 0) {
                 res.put("status", "ERROR");
                 res.put("message", "Tổng số SV phải là số nguyên lớn hơn 0.");
@@ -409,7 +486,13 @@ public class KpiH401Controller {
             }
             if (advisingStudents == null && clubStudents == null) {
                 res.put("status", "ERROR");
-                res.put("message", "Vui lòng nhập ít nhất số liệu cho H4.01 (tư vấn học tập) hoặc H4.06 (CLB học thuật – kỹ năng).");
+                if (separate && "H4.01".equals(activeKpi)) {
+                    res.put("message", "Vui lòng nhập số liệu SV sử dụng dịch vụ tư vấn học tập (H4.01).");
+                } else if (separate && "H4.06".equals(activeKpi)) {
+                    res.put("message", "Vui lòng nhập số liệu SV tham gia CLB học thuật – kỹ năng (H4.06).");
+                } else {
+                    res.put("message", "Vui lòng nhập ít nhất số liệu cho H4.01 (tư vấn học tập) hoặc H4.06 (CLB học thuật – kỹ năng).");
+                }
                 return ResponseEntity.badRequest().body(res.toString());
             }
             if (advisingStudents != null && (advisingStudents < 0 || advisingStudents > totalStudents)) {
@@ -444,13 +527,13 @@ public class KpiH401Controller {
             rec.fileName = "Nhập trực tiếp trên hệ thống";
             rec.batchId = batchId;
 
-            upsertRecord(rec, "MANUAL_SUMMARY", uploadedBy, true);
+            upsertRecord(rec, "MANUAL_SUMMARY", uploadedBy, !separate, separate);
             syncRecordToKpiDataPoints(rec, "MANUAL_SUMMARY", null);
             invalidateKpiCache();
 
             JSONObject responsePayload = buildDataResponse(periodCode, activeKpi);
             responsePayload.put("status", "SUCCESS");
-            responsePayload.put("message", "Đã lưu và đồng bộ số liệu H4.01 & H4.06 thành công.");
+            responsePayload.put("message", "Đã lưu và đồng bộ số liệu " + kpiLabel + " thành công.");
             return ResponseEntity.ok(responsePayload.toString());
         } catch (Exception e) {
             log.error("Error saving manual H4.01/H4.06 data", e);
@@ -503,7 +586,7 @@ public class KpiH401Controller {
         }
     }
 
-    private void upsertRecord(StudentSupportRecord rec, String sourceMode, Integer uploadedBy, boolean preserveOtherSide) {
+    private void upsertRecord(StudentSupportRecord rec, String sourceMode, Integer uploadedBy, boolean preserveOtherSide, boolean separateMode) {
         List<Map<String, Object>> existing = jdbcTemplate.queryForList(
             "SELECT TOP 1 id, total_students, advising_students, advising_rate, club_students, club_rate " +
             "FROM dbo.kpi_h401_h406_student_support WHERE period_code = ?",
@@ -512,7 +595,7 @@ public class KpiH401Controller {
 
         if (!existing.isEmpty()) {
             Map<String, Object> old = existing.get(0);
-            if (preserveOtherSide && rec.totalStudents != null && rec.totalStudents > 0) {
+            if (!separateMode && preserveOtherSide && rec.totalStudents != null && rec.totalStudents > 0) {
                 if (rec.advisingStudents == null && old.get("advising_students") != null) {
                     int prevAdv = ((Number) old.get("advising_students")).intValue();
                     if (prevAdv <= rec.totalStudents) {
@@ -529,14 +612,26 @@ public class KpiH401Controller {
                 }
             }
             long id = ((Number) old.get("id")).longValue();
+            String updateSql = separateMode
+                ? "UPDATE dbo.kpi_h401_h406_student_support SET " +
+                  "semester = ?, school_year = ?, row_order = ?, " +
+                  "total_students = ?, " +
+                  "advising_students = COALESCE(?, advising_students), " +
+                  "advising_rate = COALESCE(?, advising_rate), " +
+                  "club_students = COALESCE(?, club_students), " +
+                  "club_rate = COALESCE(?, club_rate), " +
+                  "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, " +
+                  "uploaded_by = ?, updated_at = SYSDATETIME(), batch_id = ? " +
+                  "WHERE id = ?"
+                : "UPDATE dbo.kpi_h401_h406_student_support SET " +
+                  "semester = ?, school_year = ?, row_order = ?, " +
+                  "total_students = ?, advising_students = ?, advising_rate = ?, " +
+                  "club_students = ?, club_rate = ?, " +
+                  "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, " +
+                  "uploaded_by = ?, updated_at = SYSDATETIME(), batch_id = ? " +
+                  "WHERE id = ?";
             jdbcTemplate.update(
-                "UPDATE dbo.kpi_h401_h406_student_support SET " +
-                "semester = ?, school_year = ?, row_order = ?, " +
-                "total_students = ?, advising_students = ?, advising_rate = ?, " +
-                "club_students = ?, club_rate = ?, " +
-                "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, " +
-                "uploaded_by = ?, updated_at = SYSDATETIME(), batch_id = ? " +
-                "WHERE id = ?",
+                updateSql,
                 ps -> {
                     ps.setString(1, rec.semester);
                     ps.setString(2, rec.schoolYear);

@@ -1,6 +1,7 @@
 package com.kpi;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.servlet.http.HttpServletRequest;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.*;
@@ -43,6 +44,8 @@ public class KpiN308Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiN308Controller.class);
     private static final String TEMPLATE_FILENAME = "mau_n303_n308_bai_bao_quoc_te_uy_tin.xlsx";
+    private static final String TEMPLATE_N303_FILENAME = "mau_n303_cong_bo_quoc_te.xlsx";
+    private static final String TEMPLATE_N308_FILENAME = "mau_n308_bai_bao_tap_chi_uy_tin.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -111,11 +114,44 @@ public class KpiN308Controller {
     }
 
     private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data) {
+        return buildXlsxDownloadResponse(data, TEMPLATE_FILENAME);
+    }
+
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data, String filename) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
         headers.setContentLength(data.length);
         return ResponseEntity.ok().headers(headers).body(data);
+    }
+
+    // -------------------------------------------------------------------------
+    // 1b. GET /kpi/n303/template/separate or /kpi/n308/template/separate (qa-dashboard admin)
+    // -------------------------------------------------------------------------
+    @GetMapping("/template/separate")
+    public ResponseEntity<byte[]> downloadSeparateTemplate(
+            HttpServletRequest request,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+        try {
+            String uri = request != null && request.getRequestURI() != null ? request.getRequestURI().toLowerCase(Locale.ROOT) : "";
+            boolean isN303 = "N3.03".equalsIgnoreCase(kpiCode) || uri.contains("/n303/");
+            String targetFilename = isN303 ? TEMPLATE_N303_FILENAME : TEMPLATE_N308_FILENAME;
+            String[] possiblePaths = {
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
+            };
+            for (String p : possiblePaths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    byte[] data = Files.readAllBytes(Paths.get(p));
+                    return buildXlsxDownloadResponse(data, targetFilename);
+                }
+            }
+            return ResponseEntity.notFound().build();
+        } catch (Exception e) {
+            log.error("Error downloading separate N3.03/N3.08 template", e);
+            return ResponseEntity.internalServerError().build();
+        }
     }
 
     private byte[] buildFallbackWorkbook() throws Exception {
@@ -285,6 +321,7 @@ public class KpiN308Controller {
     public ResponseEntity<String> uploadExcel(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
         JSONObject result = new JSONObject();
         try {
@@ -308,7 +345,7 @@ public class KpiN308Controller {
                     result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho KPI N3.08.");
                     return ResponseEntity.badRequest().body(result.toString());
                 }
-                parseSheet(dataSheet, evaluator, parsedMap, validationErrors);
+                parseSheet(dataSheet, evaluator, parsedMap, validationErrors, kpiCode);
             }
 
             if (!validationErrors.isEmpty()) {
@@ -378,9 +415,9 @@ public class KpiN308Controller {
     }
 
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
-                            Map<String, SummaryRecord> parsedMap, List<String> errors) {
+                            Map<String, SummaryRecord> parsedMap, List<String> errors, String expectedKpiCode) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colScopusWos = -1, colQ1 = 2, colQ2 = 3, colTotal = 5, colNotes = -1;
+        int colStt = 0, colYear = 1, colScopusWos = -1, colQ1 = -1, colQ2 = -1, colTotal = -1, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -412,7 +449,21 @@ public class KpiN308Controller {
             }
         }
 
-        if (headerRowIdx < 0) headerRowIdx = 3;
+        if (headerRowIdx < 0) {
+            headerRowIdx = 3;
+            colQ1 = 2;
+            colQ2 = 3;
+            colTotal = 5;
+        }
+
+        if ("N3.03".equalsIgnoreCase(expectedKpiCode) && colScopusWos < 0) {
+            errors.add("Tệp Excel không chứa cột \"Số bài báo Scopus/WoS\" của KPI N3.03. Vui lòng sử dụng đúng file mẫu N3.03.");
+            return;
+        }
+        if ("N3.08".equalsIgnoreCase(expectedKpiCode) && colQ1 < 0 && colQ2 < 0) {
+            errors.add("Tệp Excel không chứa cột \"Số bài báo Q1\" / \"Số bài báo Q2\" của KPI N3.08. Vui lòng sử dụng đúng file mẫu N3.08.");
+            return;
+        }
 
         int order = 0;
         for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
@@ -424,10 +475,17 @@ public class KpiN308Controller {
             if (sy == null) continue;
 
             Integer scopusWosPapers = colScopusWos >= 0 ? parseNonNegativeInt(row.getCell(colScopusWos), evaluator) : null;
-            Integer q1Papers = parseNonNegativeInt(row.getCell(colQ1), evaluator);
-            Integer q2Papers = parseNonNegativeInt(row.getCell(colQ2), evaluator);
-            Integer totalPapers = parseNonNegativeInt(row.getCell(colTotal), evaluator);
+            Integer q1Papers = colQ1 >= 0 ? parseNonNegativeInt(row.getCell(colQ1), evaluator) : null;
+            Integer q2Papers = colQ2 >= 0 ? parseNonNegativeInt(row.getCell(colQ2), evaluator) : null;
+            Integer totalPapers = colTotal >= 0 ? parseNonNegativeInt(row.getCell(colTotal), evaluator) : null;
             String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
+
+            if ("N3.03".equalsIgnoreCase(expectedKpiCode)) {
+                q1Papers = null;
+                q2Papers = null;
+            } else if ("N3.08".equalsIgnoreCase(expectedKpiCode)) {
+                scopusWosPapers = null;
+            }
 
             if (scopusWosPapers == null && q1Papers == null && q2Papers == null && totalPapers == null) {
                 continue;
@@ -436,6 +494,16 @@ public class KpiN308Controller {
             String label = "Năm học " + sy;
             if (totalPapers == null || totalPapers <= 0) {
                 errors.add(label + ": Tổng số bài báo phải lớn hơn 0.");
+                continue;
+            }
+            if (scopusWosPapers == null && q1Papers == null && q2Papers == null) {
+                if ("N3.03".equalsIgnoreCase(expectedKpiCode)) {
+                    errors.add(label + ": Vui lòng nhập Số bài báo Scopus/WoS (N3.03).");
+                } else if ("N3.08".equalsIgnoreCase(expectedKpiCode)) {
+                    errors.add(label + ": Vui lòng nhập Số bài báo Q1 hoặc Q2 (N3.08).");
+                } else {
+                    errors.add(label + ": Vui lòng nhập ít nhất Số bài báo Scopus/WoS (N3.03) hoặc Số bài báo Q1–Q2 (N3.08).");
+                }
                 continue;
             }
             if (scopusWosPapers != null && scopusWosPapers > totalPapers) {
@@ -645,8 +713,14 @@ public class KpiN308Controller {
             long id = ((Number) existing.get(0).get("id")).longValue();
             jdbcTemplate.update(
                 "UPDATE dbo.kpi_n308_prestigious_papers_summary SET " +
-                "school_year = ?, row_order = ?, scopus_wos_papers = ?, international_rate = ?, " +
-                "q1_papers = ?, q2_papers = ?, q1_q2_papers = ?, total_papers = ?, prestigious_rate = ?, " +
+                "school_year = ?, row_order = ?, " +
+                "scopus_wos_papers = COALESCE(?, scopus_wos_papers), " +
+                "international_rate = COALESCE(?, international_rate), " +
+                "q1_papers = COALESCE(?, q1_papers), " +
+                "q2_papers = COALESCE(?, q2_papers), " +
+                "q1_q2_papers = COALESCE(?, q1_q2_papers), " +
+                "total_papers = ?, " +
+                "prestigious_rate = COALESCE(?, prestigious_rate), " +
                 "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, " +
                 "uploaded_by = ?, updated_at = SYSDATETIME(), batch_id = ? " +
                 "WHERE id = ?",

@@ -1,6 +1,7 @@
 package com.kpi;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.servlet.http.HttpServletRequest;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.xssf.usermodel.*;
@@ -43,6 +44,8 @@ public class KpiG202Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiG202Controller.class);
     private static final String TEMPLATE_FILENAME = "mau_g202_g207_chung_chi_gv.xlsx";
+    private static final String TEMPLATE_G202_FILENAME = "mau_g202_gv_chung_chi_nvsp.xlsx";
+    private static final String TEMPLATE_G207_FILENAME = "mau_g207_gv_chung_chi_ngoai_ngu.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -108,6 +111,14 @@ public class KpiG202Controller {
         }
     }
 
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data, String filename) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
+        headers.setContentLength(data.length);
+        return ResponseEntity.ok().headers(headers).body(data);
+    }
+
     // -------------------------------------------------------------------------
     // 1. GET /kpi/g202/template & /kpi/g207/template
     //    Dynamically generate Excel template pre-filled with active lecturers
@@ -118,11 +129,7 @@ public class KpiG202Controller {
             List<Map<String, Object>> lecturers = fetchActiveLecturersFromPersonnel();
             if (!lecturers.isEmpty()) {
                 byte[] bytes = buildDynamicTemplateWorkbook(lecturers);
-                HttpHeaders headers = new HttpHeaders();
-                headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-                headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
-                headers.setContentLength(bytes.length);
-                return ResponseEntity.ok().headers(headers).body(bytes);
+                return buildXlsxDownloadResponse(bytes, TEMPLATE_FILENAME);
             }
 
             // Fallback to static template file
@@ -134,17 +141,350 @@ public class KpiG202Controller {
                 File f = new File(p);
                 if (f.exists() && f.canRead()) {
                     byte[] data = Files.readAllBytes(Paths.get(p));
-                    HttpHeaders headers = new HttpHeaders();
-                    headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-                    headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
-                    headers.setContentLength(data.length);
-                    return ResponseEntity.ok().headers(headers).body(data);
+                    return buildXlsxDownloadResponse(data, TEMPLATE_FILENAME);
                 }
             }
             return ResponseEntity.notFound().build();
         } catch (Exception e) {
             log.error("Error generating/downloading G2.02/G2.07 template", e);
             return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1b. GET /kpi/g202/template/separate & /kpi/g207/template/separate (qa-dashboard admin)
+    //     Dynamically generate single-KPI template pre-filled with active lecturers,
+    //     or fallback to static single-KPI template file.
+    // -------------------------------------------------------------------------
+    @GetMapping("/template/separate")
+    public ResponseEntity<byte[]> downloadSeparateTemplate(
+            HttpServletRequest request,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+        try {
+            String uri = request != null && request.getRequestURI() != null
+                    ? request.getRequestURI().toLowerCase(Locale.ROOT) : "";
+            boolean isG207 = "G2.07".equalsIgnoreCase(kpiCode) || uri.contains("/g207/");
+            String targetKpi = isG207 ? "G2.07" : "G2.02";
+            String targetFilename = isG207 ? TEMPLATE_G207_FILENAME : TEMPLATE_G202_FILENAME;
+
+            List<Map<String, Object>> lecturers = fetchActiveLecturersFromPersonnel();
+            if (!lecturers.isEmpty()) {
+                byte[] bytes = buildSeparateDynamicTemplateWorkbook(lecturers, targetKpi);
+                return buildXlsxDownloadResponse(bytes, targetFilename);
+            }
+
+            String[] possiblePaths = {
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
+            };
+            for (String p : possiblePaths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    byte[] data = Files.readAllBytes(Paths.get(p));
+                    return buildXlsxDownloadResponse(data, targetFilename);
+                }
+            }
+            return ResponseEntity.notFound().build();
+        } catch (Exception e) {
+            log.error("Error generating/downloading separate G2.02/G2.07 template", e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] buildSeparateDynamicTemplateWorkbook(List<Map<String, Object>> lecturers, String targetKpi) throws Exception {
+        boolean isG207 = "G2.07".equalsIgnoreCase(targetKpi);
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            XSSFCellStyle titleStyle = wb.createCellStyle();
+            XSSFFont titleFont = wb.createFont();
+            titleFont.setBold(true);
+            titleFont.setFontHeightInPoints((short) 13);
+            titleFont.setColor(IndexedColors.WHITE.getIndex());
+            titleStyle.setFont(titleFont);
+            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 30, (byte) 58, (byte) 138}, null));
+            titleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            titleStyle.setAlignment(HorizontalAlignment.CENTER);
+            titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+
+            XSSFCellStyle subStyle = wb.createCellStyle();
+            XSSFFont subFont = wb.createFont();
+            subFont.setItalic(true);
+            subFont.setFontHeightInPoints((short) 10);
+            subFont.setColor(new XSSFColor(new byte[]{(byte) 30, (byte) 64, (byte) 175}, null));
+            subStyle.setFont(subFont);
+            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 239, (byte) 246, (byte) 255}, null));
+            subStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            subStyle.setAlignment(HorizontalAlignment.CENTER);
+            subStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+
+            XSSFCellStyle headerStyle = wb.createCellStyle();
+            XSSFFont headerFont = wb.createFont();
+            headerFont.setBold(true);
+            headerFont.setFontHeightInPoints((short) 11);
+            headerFont.setColor(IndexedColors.WHITE.getIndex());
+            headerStyle.setFont(headerFont);
+            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 37, (byte) 99, (byte) 235}, null));
+            headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            headerStyle.setAlignment(HorizontalAlignment.CENTER);
+            headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            headerStyle.setWrapText(true);
+            applyThinBorders(headerStyle);
+
+            XSSFCellStyle inputStyle = wb.createCellStyle();
+            inputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 249, (byte) 195}, null));
+            inputStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            inputStyle.setAlignment(HorizontalAlignment.RIGHT);
+            inputStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            inputStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0"));
+            applyThinBorders(inputStyle);
+
+            XSSFCellStyle inputCenterStyle = wb.createCellStyle();
+            inputCenterStyle.cloneStyleFrom(inputStyle);
+            inputCenterStyle.setAlignment(HorizontalAlignment.CENTER);
+            inputCenterStyle.setDataFormat((short) 0);
+
+            XSSFCellStyle inputLeftStyle = wb.createCellStyle();
+            inputLeftStyle.cloneStyleFrom(inputStyle);
+            inputLeftStyle.setAlignment(HorizontalAlignment.LEFT);
+            inputLeftStyle.setDataFormat((short) 0);
+
+            XSSFCellStyle formulaStyle = wb.createCellStyle();
+            XSSFFont fFont = wb.createFont();
+            fFont.setBold(true);
+            fFont.setColor(new XSSFColor(new byte[]{(byte) 22, (byte) 101, (byte) 52}, null));
+            formulaStyle.setFont(fFont);
+            formulaStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 220, (byte) 252, (byte) 231}, null));
+            formulaStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            formulaStyle.setAlignment(HorizontalAlignment.RIGHT);
+            formulaStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            formulaStyle.setDataFormat(wb.createDataFormat().getFormat("0.00"));
+            applyThinBorders(formulaStyle);
+
+            XSSFCellStyle lockedStyle = wb.createCellStyle();
+            lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 248, (byte) 250, (byte) 252}, null));
+            lockedStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            lockedStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            applyThinBorders(lockedStyle);
+
+            XSSFCellStyle lockedCenterStyle = wb.createCellStyle();
+            lockedCenterStyle.cloneStyleFrom(lockedStyle);
+            lockedCenterStyle.setAlignment(HorizontalAlignment.CENTER);
+
+            // SHEET 1: Tong hop theo nam hoc
+            XSSFSheet ws1 = wb.createSheet("Tong hop theo nam hoc");
+            ws1.createFreezePane(0, 5);
+
+            Row r0 = ws1.createRow(0);
+            r0.setHeightInPoints(28);
+            Cell c0 = r0.createCell(0);
+            c0.setCellValue(isG207
+                    ? "BIỂU MẪU KPI G2.07 - TỶ LỆ GV CÓ CHỨNG CHỈ NGOẠI NGỮ (P. TCCB-LĐ)"
+                    : "BIỂU MẪU KPI G2.02 - TỶ LỆ GV CÓ CHỨNG CHỈ NVSP (P. TCCB-LĐ)");
+            c0.setCellStyle(titleStyle);
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 4));
+
+            Row r1 = ws1.createRow(1);
+            r1.setHeightInPoints(20);
+            Cell c1 = r1.createCell(0);
+            c1.setCellValue(isG207
+                    ? "G2.07: Tỷ lệ GV có CC Ngoại ngữ = Số GV đạt chuẩn NN / Tổng số GV × 100%"
+                    : "G2.02: Tỷ lệ GV có CC NVSP = Số GV có CC NVSP / Tổng số GV × 100%");
+            c1.setCellStyle(subStyle);
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 4));
+
+            Row r2 = ws1.createRow(2);
+            r2.setHeightInPoints(20);
+            Cell c2 = r2.createCell(0);
+            c2.setCellValue("Hướng dẫn: Điền số liệu vào ô màu vàng. Nếu đánh dấu chi tiết ở Sheet 'Danh sach giang vien' (" + lecturers.size() + " GV đang làm việc), có thể để trống cột C, D ở năm học tương ứng để hệ thống tự tổng hợp.");
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(2, 2, 0, 4));
+
+            String[] h1 = isG207
+                    ? new String[]{"STT", "Năm học (*)", "Tổng số GV (*)", "Số GV đạt chuẩn NN\n(G2.07) (*)", "Tỷ lệ G2.07\nNgoại ngữ (%)"}
+                    : new String[]{"STT", "Năm học (*)", "Tổng số GV (*)", "Số GV có CC NVSP\n(G2.02) (*)", "Tỷ lệ G2.02\nNVSP (%)"};
+            Row hr1 = ws1.createRow(4);
+            hr1.setHeightInPoints(32);
+            for (int i = 0; i < h1.length; i++) {
+                Cell cell = hr1.createCell(i);
+                cell.setCellValue(h1[i]);
+                cell.setCellStyle(headerStyle);
+            }
+
+            String[] schoolYears = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
+            for (int i = 0; i < schoolYears.length; i++) {
+                int rIdx = 5 + i;
+                int excelRow = rIdx + 1;
+                Row row = ws1.createRow(rIdx);
+                row.setHeightInPoints(22);
+
+                Cell sttCell = row.createCell(0);
+                sttCell.setCellValue(i + 1);
+                sttCell.setCellStyle(lockedCenterStyle);
+
+                Cell syCell = row.createCell(1);
+                syCell.setCellValue(schoolYears[i]);
+                syCell.setCellStyle(lockedCenterStyle);
+
+                Cell totalCell = row.createCell(2);
+                totalCell.setCellStyle(inputStyle);
+
+                Cell numCell = row.createCell(3);
+                numCell.setCellStyle(inputStyle);
+
+                Cell rateCell = row.createCell(4);
+                rateCell.setCellFormula(String.format("IF(AND(ISNUMBER(C%d),C%d>0,ISNUMBER(D%d)),ROUND(D%d/C%d*100,2),\"\")", excelRow, excelRow, excelRow, excelRow, excelRow));
+                rateCell.setCellStyle(formulaStyle);
+            }
+
+            int[] w1 = {1800, 3800, 5200, 5800, 4500};
+            for (int i = 0; i < w1.length; i++) ws1.setColumnWidth(i, w1[i]);
+
+            // SHEET 2: Danh sach giang vien
+            XSSFSheet ws2 = wb.createSheet("Danh sach giang vien");
+            ws2.createFreezePane(0, 4);
+
+            int s2LastCol = isG207 ? 10 : 8;
+            Row s2r0 = ws2.createRow(0);
+            s2r0.setHeightInPoints(26);
+            Cell s2c0 = s2r0.createCell(0);
+            s2c0.setCellValue(isG207
+                    ? "DANH SÁCH GIẢNG VIÊN - ĐÁNH DẤU CHỨNG CHỈ NGOẠI NGỮ (G2.07)"
+                    : "DANH SÁCH GIẢNG VIÊN - ĐÁNH DẤU CHỨNG CHỈ NVSP (G2.02)");
+            s2c0.setCellStyle(titleStyle);
+            ws2.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, s2LastCol));
+
+            Row s2r1 = ws2.createRow(1);
+            s2r1.setHeightInPoints(20);
+            Cell s2c1 = s2r1.createCell(0);
+            s2c1.setCellValue("Danh sách " + lecturers.size() + " giảng viên đang làm việc được đồng bộ từ hệ thống nhân sự. Đánh dấu vào các cột màu vàng.");
+            s2c1.setCellStyle(subStyle);
+            ws2.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, s2LastCol));
+
+            String[] h2 = isG207
+                    ? new String[]{
+                        "STT", "Mã cán bộ", "Họ và tên GV", "Đơn vị / Khoa", "Chức danh", "Email",
+                        "Đạt chuẩn NN?\n(G2.07)", "Loại CC Ngoại ngữ", "Trình độ / Điểm số",
+                        "Số hiệu / Ngày cấp CC NN", "ID hệ thống"
+                    }
+                    : new String[]{
+                        "STT", "Mã cán bộ", "Họ và tên GV", "Đơn vị / Khoa", "Chức danh", "Email",
+                        "Có CC NVSP?\n(G2.02)", "Thông tin CC NVSP\n(Số hiệu / Ngày cấp)", "ID hệ thống"
+                    };
+
+            Row hr2 = ws2.createRow(3);
+            hr2.setHeightInPoints(30);
+            for (int i = 0; i < h2.length; i++) {
+                Cell cell = hr2.createCell(i);
+                cell.setCellValue(h2[i]);
+                cell.setCellStyle(headerStyle);
+            }
+
+            for (int i = 0; i < lecturers.size(); i++) {
+                Map<String, Object> lec = lecturers.get(i);
+                Row row = ws2.createRow(4 + i);
+                row.setHeightInPoints(20);
+
+                Cell cStt = row.createCell(0);
+                cStt.setCellValue(i + 1);
+                cStt.setCellStyle(lockedCenterStyle);
+
+                Cell cCode = row.createCell(1);
+                cCode.setCellValue(Objects.toString(lec.get("lecturer_code"), ""));
+                cCode.setCellStyle(lockedCenterStyle);
+
+                Cell cName = row.createCell(2);
+                cName.setCellValue(Objects.toString(lec.get("lecturer_name"), ""));
+                cName.setCellStyle(lockedStyle);
+
+                Cell cUnit = row.createCell(3);
+                cUnit.setCellValue(Objects.toString(lec.get("unit_name"), ""));
+                cUnit.setCellStyle(lockedStyle);
+
+                Cell cPos = row.createCell(4);
+                cPos.setCellValue(Objects.toString(lec.get("position_title"), ""));
+                cPos.setCellStyle(lockedStyle);
+
+                Cell cEmail = row.createCell(5);
+                cEmail.setCellValue(Objects.toString(lec.get("email"), ""));
+                cEmail.setCellStyle(lockedStyle);
+
+                if (isG207) {
+                    row.createCell(6).setCellStyle(inputCenterStyle);
+                    row.createCell(7).setCellStyle(inputCenterStyle);
+                    row.createCell(8).setCellStyle(inputCenterStyle);
+                    row.createCell(9).setCellStyle(inputLeftStyle);
+                    Cell cPid = row.createCell(10);
+                    cPid.setCellValue(Objects.toString(lec.get("personnel_id"), ""));
+                    cPid.setCellStyle(lockedCenterStyle);
+                } else {
+                    row.createCell(6).setCellStyle(inputCenterStyle);
+                    row.createCell(7).setCellStyle(inputLeftStyle);
+                    Cell cPid = row.createCell(8);
+                    cPid.setCellValue(Objects.toString(lec.get("personnel_id"), ""));
+                    cPid.setCellStyle(lockedCenterStyle);
+                }
+            }
+
+            int lastLecRow = Math.max(4, 3 + lecturers.size());
+            DataValidationHelper dvHelper = ws2.getDataValidationHelper();
+            if (isG207) {
+                ws2.addValidationData(dvHelper.createValidation(
+                    dvHelper.createExplicitListConstraint(new String[]{"Đạt", "Chưa đạt"}),
+                    new CellRangeAddressList(4, lastLecRow, 6, 6)
+                ));
+                ws2.addValidationData(dvHelper.createValidation(
+                    dvHelper.createExplicitListConstraint(new String[]{"IELTS", "TOEFL", "TOEIC", "VSTEP", "Khung NLNN 6 bậc", "Bằng ĐH/SĐH NN", "Khác"}),
+                    new CellRangeAddressList(4, lastLecRow, 7, 7)
+                ));
+                int[] w2 = {1600, 3600, 6800, 7500, 5200, 6200, 3800, 4800, 4000, 6000, 6500};
+                for (int i = 0; i < w2.length; i++) ws2.setColumnWidth(i, w2[i]);
+            } else {
+                ws2.addValidationData(dvHelper.createValidation(
+                    dvHelper.createExplicitListConstraint(new String[]{"Có", "Không"}),
+                    new CellRangeAddressList(4, lastLecRow, 6, 6)
+                ));
+                int[] w2 = {1600, 3600, 6800, 7500, 5200, 6200, 3800, 6500, 6500};
+                for (int i = 0; i < w2.length; i++) ws2.setColumnWidth(i, w2[i]);
+            }
+
+            // SHEET 3: Huongdan
+            XSSFSheet ws3 = wb.createSheet("Huongdan");
+            ws3.setColumnWidth(0, 28000);
+            String[] instructions = isG207
+                    ? new String[]{
+                        "HƯỚNG DẪN NHẬP LIỆU KPI G2.07 — CHỨNG CHỈ NGOẠI NGỮ GIẢNG VIÊN (P. TCCB-LĐ)",
+                        "",
+                        "1. Công thức tính:",
+                        "   - KPI G2.07 (Tỷ lệ GV có chứng chỉ ngoại ngữ) = Số GV đạt chuẩn ngoại ngữ / Tổng số GV × 100%",
+                        "   - Chu kỳ báo cáo: Năm học (SCHOOLYEAR_YYYY-YYYY).",
+                        "",
+                        "2. Có 2 cách nhập liệu trong file mẫu:",
+                        "   - Cách A (Sheet 1 'Tong hop theo nam hoc'): Điền Tổng số GV (Cột C) và Số GV đạt chuẩn NN (Cột D).",
+                        "   - Cách B (Sheet 2 'Danh sach giang vien'): Đánh dấu 'Đạt' (Cột G) cho GV đạt chuẩn Ngoại ngữ.",
+                        "     Nếu Cột C/D ở Sheet 1 để trống, hệ thống tự động tổng hợp từ Sheet 2.",
+                        "",
+                        "3. Quy tắc kỳ báo cáo: Mỗi tệp Excel chỉ khai báo cho đúng 1 năm học khớp với kỳ đang chọn trên thẻ KPI."
+                    }
+                    : new String[]{
+                        "HƯỚNG DẪN NHẬP LIỆU KPI G2.02 — CHỨNG CHỈ NVSP GIẢNG VIÊN (P. TCCB-LĐ)",
+                        "",
+                        "1. Công thức tính:",
+                        "   - KPI G2.02 (Tỷ lệ GV có chứng chỉ NVSP) = Số GV có chứng chỉ NVSP / Tổng số GV × 100%",
+                        "   - Chu kỳ báo cáo: Năm học (SCHOOLYEAR_YYYY-YYYY).",
+                        "",
+                        "2. Có 2 cách nhập liệu trong file mẫu:",
+                        "   - Cách A (Sheet 1 'Tong hop theo nam hoc'): Điền Tổng số GV (Cột C) và Số GV có CC NVSP (Cột D).",
+                        "   - Cách B (Sheet 2 'Danh sach giang vien'): Đánh dấu 'Có' (Cột G) cho GV có chứng chỉ NVSP.",
+                        "     Nếu Cột C/D ở Sheet 1 để trống, hệ thống tự động tổng hợp từ Sheet 2.",
+                        "",
+                        "3. Quy tắc kỳ báo cáo: Mỗi tệp Excel chỉ khai báo cho đúng 1 năm học khớp với kỳ đang chọn trên thẻ KPI."
+                    };
+            for (int i = 0; i < instructions.length; i++) {
+                Row r = ws3.createRow(i);
+                r.createCell(0).setCellValue(instructions[i]);
+            }
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            wb.write(out);
+            return out.toByteArray();
         }
     }
 
@@ -455,10 +795,13 @@ public class KpiG202Controller {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "kpi_code", defaultValue = "G2.02") String kpiCode,
+            @RequestParam(value = "separate", defaultValue = "false") boolean separate,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
 
         JSONObject result = new JSONObject();
         String activeKpi = normalizeKpiCode(kpiCode);
+        String expectedKpi = separate ? activeKpi : null;
+        String kpiLabel = separate ? activeKpi : "G2.02 & G2.07";
 
         if (file == null || file.isEmpty()) {
             result.put("status", "ERROR");
@@ -466,7 +809,10 @@ public class KpiG202Controller {
             return ResponseEntity.badRequest().body(result.toString());
         }
 
-        String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
+        String defaultFilename = separate
+                ? ("G2.07".equals(activeKpi) ? TEMPLATE_G207_FILENAME : TEMPLATE_G202_FILENAME)
+                : TEMPLATE_FILENAME;
+        String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : defaultFilename;
         String batchId = UUID.randomUUID().toString();
         String targetPeriod = normalizePeriod(period, null);
         String targetSchoolYear = normalizeSchoolYear(targetPeriod);
@@ -486,18 +832,19 @@ public class KpiG202Controller {
             // Parse optional Sheet 2: Danh sach giang vien
             Sheet detailSheet = findDetailSheet(workbook);
             List<LecturerCertRow> parsedLecturers = new ArrayList<>();
-            boolean detailSheetHasCertifications = false;
+            DetailParseResult detailResult = new DetailParseResult();
             if (detailSheet != null) {
-                detailSheetHasCertifications = parseDetailSheet(detailSheet, evaluator, targetSchoolYear, batchId, parsedLecturers);
+                detailResult = parseDetailSheet(detailSheet, evaluator, targetSchoolYear, batchId, parsedLecturers, expectedKpi);
             }
+            boolean detailSheetHasCertifications = detailResult.hasAnyCertInput;
 
             // Parse Sheet 1: Tong hop theo nam hoc
             int headerRowIdx = -1;
             int colStt = 0;
             int colYear = 1;
-            int colTotal = 2;
-            int colNvsp = 3;
-            int colFl = 4;
+            int colTotal = -1;
+            int colNvsp = -1;
+            int colFl = -1;
             int colNotes = -1;
 
             for (int r = 0; r <= Math.min(15, summarySheet.getLastRowNum()); r++) {
@@ -516,15 +863,31 @@ public class KpiG202Controller {
                         String val = getCellString(row.getCell(c), evaluator).toLowerCase();
                         if (val.contains("stt")) colStt = c;
                         else if (val.contains("tổng số gv") || val.contains("mẫu số")) colTotal = c;
-                        else if (val.contains("nvsp") && !val.contains("tỷ lệ") && !val.contains("%")) colNvsp = c;
-                        else if ((val.contains("ngoại ngữ") || val.contains("đạt chuẩn nn")) && !val.contains("tỷ lệ") && !val.contains("%")) colFl = c;
+                        else if ((val.contains("nvsp") || val.contains("g2.02")) && !val.contains("tỷ lệ") && !val.contains("%")) colNvsp = c;
+                        else if ((val.contains("ngoại ngữ") || val.contains("đạt chuẩn nn") || val.contains("g2.07")) && !val.contains("tỷ lệ") && !val.contains("%")) colFl = c;
                         else if (val.contains("ghi chú")) colNotes = c;
                     }
                     break;
                 }
             }
 
-            if (headerRowIdx < 0) headerRowIdx = 4;
+            if (headerRowIdx < 0) {
+                headerRowIdx = 4;
+                colTotal = 2;
+                colNvsp = 3;
+                colFl = 4;
+            }
+
+            if ("G2.02".equals(expectedKpi) && colNvsp < 0 && !detailResult.hasNvspColumn) {
+                result.put("status", "ERROR");
+                result.put("message", "Tệp Excel không chứa cột \"Số GV có CC NVSP (G2.02)\". Vui lòng sử dụng đúng file mẫu G2.02.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+            if ("G2.07".equals(expectedKpi) && colFl < 0 && !detailResult.hasFlColumn) {
+                result.put("status", "ERROR");
+                result.put("message", "Tệp Excel không chứa cột \"Số GV đạt chuẩn NN (G2.07)\". Vui lòng sử dụng đúng file mẫu G2.07.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
 
             List<CertSummaryRow> parsedSummaries = new ArrayList<>();
             List<String> validationErrors = new ArrayList<>();
@@ -544,18 +907,18 @@ public class KpiG202Controller {
                 if (schoolYear == null) continue;
 
                 boolean isTargetYear = schoolYear.equals(targetSchoolYear);
-                String totalStr = getCellString(row.getCell(colTotal), evaluator);
-                String nvspStr = getCellString(row.getCell(colNvsp), evaluator);
-                String flStr = getCellString(row.getCell(colFl), evaluator);
+                String totalStr = colTotal >= 0 ? getCellString(row.getCell(colTotal), evaluator) : "";
+                String nvspStr = (!"G2.07".equals(expectedKpi) && colNvsp >= 0) ? getCellString(row.getCell(colNvsp), evaluator) : "";
+                String flStr = (!"G2.02".equals(expectedKpi) && colFl >= 0) ? getCellString(row.getCell(colFl), evaluator) : "";
 
                 boolean allBlank = totalStr.isEmpty() && nvspStr.isEmpty() && flStr.isEmpty();
                 if (allBlank && !(isTargetYear && detailSheetHasCertifications)) {
                     continue;
                 }
 
-                Integer totalVal = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-                Integer nvspVal = parseNonNegativeInt(row.getCell(colNvsp), evaluator);
-                Integer flVal = parseNonNegativeInt(row.getCell(colFl), evaluator);
+                Integer totalVal = colTotal >= 0 ? parseNonNegativeInt(row.getCell(colTotal), evaluator) : null;
+                Integer nvspVal = (!"G2.07".equals(expectedKpi) && colNvsp >= 0) ? parseNonNegativeInt(row.getCell(colNvsp), evaluator) : null;
+                Integer flVal = (!"G2.02".equals(expectedKpi) && colFl >= 0) ? parseNonNegativeInt(row.getCell(colFl), evaluator) : null;
 
                 // Auto-aggregate from Sheet 2 for target school year if Sheet 1 cells are empty
                 if (isTargetYear && detailSheetHasCertifications && !parsedLecturers.isEmpty()) {
@@ -567,29 +930,40 @@ public class KpiG202Controller {
                         if (lr.hasFlCert) lecFl++;
                     }
                     if (totalVal == null || totalVal <= 0) totalVal = lecTotal;
-                    if (nvspVal == null) nvspVal = lecNvsp;
-                    if (flVal == null) flVal = lecFl;
+                    if (!"G2.07".equals(expectedKpi) && nvspVal == null) nvspVal = lecNvsp;
+                    if (!"G2.02".equals(expectedKpi) && flVal == null) flVal = lecFl;
                 }
 
                 if (totalVal == null || totalVal <= 0) {
-                    validationErrors.add("Năm học " + schoolYear + ": Tổng số GV (mẫu số chung) phải > 0.");
+                    validationErrors.add("Năm học " + schoolYear + ": Tổng số GV phải > 0.");
                     continue;
                 }
-                if (nvspVal == null || flVal == null) {
+                if ("G2.02".equals(expectedKpi)) {
+                    if (nvspVal == null) {
+                        validationErrors.add("Năm học " + schoolYear + ": Số GV có CC NVSP (G2.02) không hợp lệ.");
+                        continue;
+                    }
+                } else if ("G2.07".equals(expectedKpi)) {
+                    if (flVal == null) {
+                        validationErrors.add("Năm học " + schoolYear + ": Số GV đạt chuẩn ngoại ngữ (G2.07) không hợp lệ.");
+                        continue;
+                    }
+                } else if (nvspVal == null || flVal == null) {
                     validationErrors.add("Năm học " + schoolYear + ": Số GV có CC NVSP hoặc Đạt chuẩn ngoại ngữ không hợp lệ.");
                     continue;
                 }
-                if (nvspVal > totalVal) {
+
+                if (nvspVal != null && nvspVal > totalVal) {
                     validationErrors.add("Năm học " + schoolYear + ": Số GV có CC NVSP (" + nvspVal + ") vượt quá Tổng số GV (" + totalVal + ").");
                     continue;
                 }
-                if (flVal > totalVal) {
+                if (flVal != null && flVal > totalVal) {
                     validationErrors.add("Năm học " + schoolYear + ": Số GV đạt chuẩn ngoại ngữ (" + flVal + ") vượt quá Tổng số GV (" + totalVal + ").");
                     continue;
                 }
 
-                double nvspRate = Math.round(((double) nvspVal / totalVal) * 10000.0) / 100.0;
-                double flRate = Math.round(((double) flVal / totalVal) * 10000.0) / 100.0;
+                Double nvspRate = nvspVal != null ? (Math.round(((double) nvspVal / totalVal) * 10000.0) / 100.0) : null;
+                Double flRate = flVal != null ? (Math.round(((double) flVal / totalVal) * 10000.0) / 100.0) : null;
                 Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
 
                 CertSummaryRow sr = new CertSummaryRow();
@@ -625,10 +999,10 @@ public class KpiG202Controller {
                 sr.schoolYear = targetSchoolYear;
                 sr.periodCode = "SCHOOLYEAR_" + targetSchoolYear;
                 sr.totalLecturers = lecTotal;
-                sr.nvspCertifiedLecturers = lecNvsp;
-                sr.flCertifiedLecturers = lecFl;
-                sr.nvspRate = Math.round(((double) lecNvsp / lecTotal) * 10000.0) / 100.0;
-                sr.flRate = Math.round(((double) lecFl / lecTotal) * 10000.0) / 100.0;
+                sr.nvspCertifiedLecturers = "G2.07".equals(expectedKpi) ? null : lecNvsp;
+                sr.flCertifiedLecturers = "G2.02".equals(expectedKpi) ? null : lecFl;
+                sr.nvspRate = sr.nvspCertifiedLecturers != null ? (Math.round(((double) lecNvsp / lecTotal) * 10000.0) / 100.0) : null;
+                sr.flRate = sr.flCertifiedLecturers != null ? (Math.round(((double) lecFl / lecTotal) * 10000.0) / 100.0) : null;
                 sr.sourceMode = "EXCEL_ROSTER";
                 sr.validationStatus = "OK";
                 sr.notes = "Tổng hợp từ danh sách giảng viên (" + lecTotal + " GV)";
@@ -646,7 +1020,7 @@ public class KpiG202Controller {
 
             if (parsedSummaries.isEmpty()) {
                 result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel.");
+                result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel " + kpiLabel + ".");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -668,62 +1042,36 @@ public class KpiG202Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            // Persist summary rows (replace per school_year)
+            // Persist summary rows (partial upsert when separate=true, replace otherwise)
             for (CertSummaryRow sr : parsedSummaries) {
-                jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", sr.schoolYear);
+                upsertSummaryRow(sr, uploadedBy, separate);
             }
-
-            String insertSummarySql = "INSERT INTO dbo.kpi_g202_g207_summary " +
-                    "(period_code, school_year, row_order, total_lecturers, nvsp_certified_lecturers, fl_certified_lecturers, " +
-                    "nvsp_rate, fl_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
-            jdbcTemplate.batchUpdate(insertSummarySql, new BatchPreparedStatementSetter() {
-                @Override
-                public void setValues(PreparedStatement ps, int i) throws SQLException {
-                    CertSummaryRow sr = parsedSummaries.get(i);
-                    ps.setString(1, sr.periodCode);
-                    ps.setString(2, sr.schoolYear);
-                    ps.setInt(3, sr.rowOrder);
-                    ps.setInt(4, sr.totalLecturers);
-                    ps.setInt(5, sr.nvspCertifiedLecturers);
-                    ps.setInt(6, sr.flCertifiedLecturers);
-                    ps.setBigDecimal(7, BigDecimal.valueOf(sr.nvspRate));
-                    ps.setBigDecimal(8, BigDecimal.valueOf(sr.flRate));
-                    ps.setString(9, sr.sourceMode);
-                    ps.setString(10, sr.validationStatus);
-                    ps.setString(11, sr.notes);
-                    ps.setString(12, sr.fileName);
-                    if (uploadedBy != null) ps.setInt(13, uploadedBy);
-                    else ps.setNull(13, Types.INTEGER);
-                    ps.setString(14, sr.batchId);
-                }
-
-                @Override
-                public int getBatchSize() {
-                    return parsedSummaries.size();
-                }
-            });
 
             // Persist lecturer details if Sheet 2 was actively filled
             if (detailSheetHasCertifications && !parsedLecturers.isEmpty()) {
+                if (separate) {
+                    mergeOtherKpiLecturerDetails(targetSchoolYear, parsedLecturers, activeKpi);
+                }
                 jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_lecturer_details WHERE school_year = ?", targetSchoolYear);
                 insertLecturerDetailsBatch(parsedLecturers);
             }
 
-            // Sync BOTH G2.02 and G2.07 to kpi_data_points for each uploaded school year
+            // Sync KPI(s) to kpi_data_points
             for (CertSummaryRow sr : parsedSummaries) {
-                String g202Note = String.format(
-                    "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
-                    originalFilename, sr.schoolYear, sr.nvspCertifiedLecturers, sr.totalLecturers, sr.nvspRate
-                );
-                syncToKpiDataPoints("G2.02", sr.schoolYear, sr.periodCode, sr.nvspRate, g202Note, "EXCEL_UPLOAD");
-
-                String g207Note = String.format(
-                    "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
-                    originalFilename, sr.schoolYear, sr.flCertifiedLecturers, sr.totalLecturers, sr.flRate
-                );
-                syncToKpiDataPoints("G2.07", sr.schoolYear, sr.periodCode, sr.flRate, g207Note, "EXCEL_UPLOAD");
+                if (sr.nvspRate != null && sr.nvspCertifiedLecturers != null) {
+                    String g202Note = String.format(
+                        "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
+                        originalFilename, sr.schoolYear, sr.nvspCertifiedLecturers, sr.totalLecturers, sr.nvspRate
+                    );
+                    syncToKpiDataPoints("G2.02", sr.schoolYear, sr.periodCode, sr.nvspRate, g202Note, "EXCEL_UPLOAD");
+                }
+                if (sr.flRate != null && sr.flCertifiedLecturers != null) {
+                    String g207Note = String.format(
+                        "[Từ tệp \"%s\"]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
+                        originalFilename, sr.schoolYear, sr.flCertifiedLecturers, sr.totalLecturers, sr.flRate
+                    );
+                    syncToKpiDataPoints("G2.07", sr.schoolYear, sr.periodCode, sr.flRate, g207Note, "EXCEL_UPLOAD");
+                }
             }
 
             invalidateCacheSafely();
@@ -731,7 +1079,7 @@ public class KpiG202Controller {
             String finalPeriod = normalizePeriod(period, parsedSummaries.get(parsedSummaries.size() - 1).schoolYear);
             JSONObject responsePayload = buildDataResponse(finalPeriod, activeKpi);
             responsePayload.put("status", "SUCCESS");
-            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI G2.02 & G2.07 thành công (" + parsedSummaries.size() + " năm học).");
+            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI " + kpiLabel + " thành công (" + parsedSummaries.size() + " năm học).");
             responsePayload.put("uploaded_count", parsedSummaries.size());
             responsePayload.put("lecturer_detail_count", detailSheetHasCertifications ? parsedLecturers.size() : 0);
             responsePayload.put("batch_id", batchId);
@@ -782,61 +1130,98 @@ public class KpiG202Controller {
             if (schoolYear == null) schoolYear = "2025-2026";
             String periodCode = "SCHOOLYEAR_" + schoolYear;
             String activeKpi = normalizeKpiCode(req.optString("kpi_code", "G2.02"));
+            boolean separate = req.optBoolean("separate", false);
+            String kpiLabel = separate ? activeKpi : "G2.02 & G2.07";
 
             int totalLecturers = req.optInt("total_lecturers", 0);
-            int nvspCount = req.optInt("nvsp_certified_lecturers", 0);
-            int flCount = req.optInt("fl_certified_lecturers", 0);
+            Integer nvspCount = req.has("nvsp_certified_lecturers") && !req.isNull("nvsp_certified_lecturers") && !req.optString("nvsp_certified_lecturers").isBlank()
+                    ? req.optInt("nvsp_certified_lecturers", -1) : null;
+            Integer flCount = req.has("fl_certified_lecturers") && !req.isNull("fl_certified_lecturers") && !req.optString("fl_certified_lecturers").isBlank()
+                    ? req.optInt("fl_certified_lecturers", -1) : null;
             String notes = req.optString("notes", "");
             Integer uploadedBy = req.has("uploaded_by") && !req.isNull("uploaded_by") ? req.optInt("uploaded_by") : null;
 
+            if (separate) {
+                if ("G2.02".equals(activeKpi)) {
+                    flCount = null;
+                } else if ("G2.07".equals(activeKpi)) {
+                    nvspCount = null;
+                }
+            } else {
+                if (nvspCount == null) nvspCount = 0;
+                if (flCount == null) flCount = 0;
+            }
+
             if (totalLecturers <= 0) {
                 result.put("status", "ERROR");
-                result.put("message", "Tổng số GV (mẫu số chung) phải lớn hơn 0.");
+                result.put("message", "Tổng số GV phải lớn hơn 0.");
                 return ResponseEntity.badRequest().body(result.toString());
             }
-            if (nvspCount < 0 || nvspCount > totalLecturers) {
+            if (separate && "G2.02".equals(activeKpi) && nvspCount == null) {
+                result.put("status", "ERROR");
+                result.put("message", "Vui lòng nhập Số GV có CC NVSP (G2.02).");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+            if (separate && "G2.07".equals(activeKpi) && flCount == null) {
+                result.put("status", "ERROR");
+                result.put("message", "Vui lòng nhập Số GV đạt chuẩn ngoại ngữ (G2.07).");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+            if (nvspCount != null && (nvspCount < 0 || nvspCount > totalLecturers)) {
                 result.put("status", "ERROR");
                 result.put("message", "Số GV có CC NVSP phải từ 0 đến Tổng số GV (" + totalLecturers + ").");
                 return ResponseEntity.badRequest().body(result.toString());
             }
-            if (flCount < 0 || flCount > totalLecturers) {
+            if (flCount != null && (flCount < 0 || flCount > totalLecturers)) {
                 result.put("status", "ERROR");
                 result.put("message", "Số GV đạt chuẩn ngoại ngữ phải từ 0 đến Tổng số GV (" + totalLecturers + ").");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            double nvspRate = Math.round(((double) nvspCount / totalLecturers) * 10000.0) / 100.0;
-            double flRate = Math.round(((double) flCount / totalLecturers) * 10000.0) / 100.0;
+            Double nvspRate = nvspCount != null ? (Math.round(((double) nvspCount / totalLecturers) * 10000.0) / 100.0) : null;
+            Double flRate = flCount != null ? (Math.round(((double) flCount / totalLecturers) * 10000.0) / 100.0) : null;
             String batchId = UUID.randomUUID().toString();
 
-            jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", schoolYear);
-            jdbcTemplate.update(
-                "INSERT INTO dbo.kpi_g202_g207_summary " +
-                "(period_code, school_year, row_order, total_lecturers, nvsp_certified_lecturers, fl_certified_lecturers, " +
-                "nvsp_rate, fl_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id) " +
-                "VALUES (?, ?, 1, ?, ?, ?, ?, ?, N'MANUAL_SUMMARY', N'OK', ?, N'Nhập tổng hợp trực tiếp', ?, ?)",
-                periodCode, schoolYear, totalLecturers, nvspCount, flCount,
-                BigDecimal.valueOf(nvspRate), BigDecimal.valueOf(flRate),
-                notes, uploadedBy, batchId
-            );
+            CertSummaryRow sr = new CertSummaryRow();
+            sr.rowOrder = 1;
+            sr.schoolYear = schoolYear;
+            sr.periodCode = periodCode;
+            sr.totalLecturers = totalLecturers;
+            sr.nvspCertifiedLecturers = nvspCount;
+            sr.flCertifiedLecturers = flCount;
+            sr.nvspRate = nvspRate;
+            sr.flRate = flRate;
+            sr.sourceMode = "MANUAL_SUMMARY";
+            sr.validationStatus = "OK";
+            sr.notes = notes;
+            sr.fileName = "Nhập tổng hợp trực tiếp";
+            sr.batchId = batchId;
 
-            String g202Note = String.format(
-                "[Nhập trực tiếp G2.02 & G2.07]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
-                schoolYear, nvspCount, totalLecturers, nvspRate
-            );
-            syncToKpiDataPoints("G2.02", schoolYear, periodCode, nvspRate, g202Note, "MANUAL_ENTRY");
+            upsertSummaryRow(sr, uploadedBy, separate);
 
-            String g207Note = String.format(
-                "[Nhập trực tiếp G2.02 & G2.07]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
-                schoolYear, flCount, totalLecturers, flRate
-            );
-            syncToKpiDataPoints("G2.07", schoolYear, periodCode, flRate, g207Note, "MANUAL_ENTRY");
+            if (nvspRate != null && nvspCount != null) {
+                String g202Note = String.format(
+                    "[Nhập trực tiếp %s]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
+                    kpiLabel, schoolYear, nvspCount, totalLecturers, nvspRate
+                );
+                syncToKpiDataPoints("G2.02", schoolYear, periodCode, nvspRate, g202Note, "MANUAL_ENTRY");
+            }
+
+            if (flRate != null && flCount != null) {
+                String g207Note = String.format(
+                    "[Nhập trực tiếp %s]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
+                    kpiLabel, schoolYear, flCount, totalLecturers, flRate
+                );
+                syncToKpiDataPoints("G2.07", schoolYear, periodCode, flRate, g207Note, "MANUAL_ENTRY");
+            }
 
             invalidateCacheSafely();
 
             JSONObject resp = buildDataResponse(periodCode, activeKpi);
             resp.put("status", "SUCCESS");
-            resp.put("message", "Đã lưu và đồng bộ cả hai chỉ số G2.02 & G2.07 cho năm học " + schoolYear + ".");
+            resp.put("message", separate
+                    ? ("Đã lưu và đồng bộ chỉ số " + activeKpi + " cho năm học " + schoolYear + ".")
+                    : ("Đã lưu và đồng bộ cả hai chỉ số G2.02 & G2.07 cho năm học " + schoolYear + "."));
             return ResponseEntity.ok(resp.toString());
         } catch (Exception e) {
             log.error("Error saving G2.02/G2.07 manual summary", e);
@@ -848,7 +1233,7 @@ public class KpiG202Controller {
 
     // -------------------------------------------------------------------------
     // 5. POST /kpi/g202/save-roster & /kpi/g207/save-roster
-    //    Save interactive lecturer checklist from UI and sync both KPIs
+    //    Save interactive lecturer checklist from UI and sync KPI(s)
     // -------------------------------------------------------------------------
     @PostMapping(value = "/save-roster", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> saveRosterDetails(@RequestBody String body) {
@@ -860,6 +1245,8 @@ public class KpiG202Controller {
             if (schoolYear == null) schoolYear = "2025-2026";
             String periodCode = "SCHOOLYEAR_" + schoolYear;
             String activeKpi = normalizeKpiCode(req.optString("kpi_code", "G2.02"));
+            boolean separate = req.optBoolean("separate", false);
+            String kpiLabel = separate ? activeKpi : "G2.02 & G2.07";
             Integer uploadedBy = req.has("uploaded_by") && !req.isNull("uploaded_by") ? req.optInt("uploaded_by") : null;
             String notes = req.optString("notes", "");
 
@@ -905,46 +1292,67 @@ public class KpiG202Controller {
                     ? req.optInt("total_lecturers_override")
                     : rows.size();
 
-            if (nvspCount > totalLecturers || flCount > totalLecturers) {
+            if ((!separate || "G2.02".equals(activeKpi)) && nvspCount > totalLecturers) {
                 result.put("status", "ERROR");
-                result.put("message", "Số GV đạt chứng chỉ vượt quá Tổng số GV (" + totalLecturers + ").");
+                result.put("message", "Số GV đạt chứng chỉ NVSP vượt quá Tổng số GV (" + totalLecturers + ").");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+            if ((!separate || "G2.07".equals(activeKpi)) && flCount > totalLecturers) {
+                result.put("status", "ERROR");
+                result.put("message", "Số GV đạt chuẩn ngoại ngữ vượt quá Tổng số GV (" + totalLecturers + ").");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            double nvspRate = Math.round(((double) nvspCount / totalLecturers) * 10000.0) / 100.0;
-            double flRate = Math.round(((double) flCount / totalLecturers) * 10000.0) / 100.0;
+            if (separate) {
+                mergeOtherKpiLecturerDetails(schoolYear, rows, activeKpi);
+            }
+
+            Integer targetNvspCount = (separate && "G2.07".equals(activeKpi)) ? null : nvspCount;
+            Integer targetFlCount = (separate && "G2.02".equals(activeKpi)) ? null : flCount;
+            Double nvspRate = targetNvspCount != null ? (Math.round(((double) targetNvspCount / totalLecturers) * 10000.0) / 100.0) : null;
+            Double flRate = targetFlCount != null ? (Math.round(((double) targetFlCount / totalLecturers) * 10000.0) / 100.0) : null;
 
             jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_lecturer_details WHERE school_year = ?", schoolYear);
             insertLecturerDetailsBatch(rows);
 
-            jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", schoolYear);
-            jdbcTemplate.update(
-                "INSERT INTO dbo.kpi_g202_g207_summary " +
-                "(period_code, school_year, row_order, total_lecturers, nvsp_certified_lecturers, fl_certified_lecturers, " +
-                "nvsp_rate, fl_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id) " +
-                "VALUES (?, ?, 1, ?, ?, ?, ?, ?, N'ROSTER_SYNC', N'OK', ?, N'Đánh dấu trực tiếp theo GV', ?, ?)",
-                periodCode, schoolYear, totalLecturers, nvspCount, flCount,
-                BigDecimal.valueOf(nvspRate), BigDecimal.valueOf(flRate),
-                notes, uploadedBy, batchId
-            );
+            CertSummaryRow sr = new CertSummaryRow();
+            sr.rowOrder = 1;
+            sr.schoolYear = schoolYear;
+            sr.periodCode = periodCode;
+            sr.totalLecturers = totalLecturers;
+            sr.nvspCertifiedLecturers = targetNvspCount;
+            sr.flCertifiedLecturers = targetFlCount;
+            sr.nvspRate = nvspRate;
+            sr.flRate = flRate;
+            sr.sourceMode = "ROSTER_SYNC";
+            sr.validationStatus = "OK";
+            sr.notes = notes;
+            sr.fileName = "Đánh dấu trực tiếp theo GV";
+            sr.batchId = batchId;
 
-            String g202Note = String.format(
-                "[Danh sách GV G2.02 & G2.07]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
-                schoolYear, nvspCount, totalLecturers, nvspRate
-            );
-            syncToKpiDataPoints("G2.02", schoolYear, periodCode, nvspRate, g202Note, "MANUAL_ENTRY");
+            upsertSummaryRow(sr, uploadedBy, separate);
 
-            String g207Note = String.format(
-                "[Danh sách GV G2.02 & G2.07]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
-                schoolYear, flCount, totalLecturers, flRate
-            );
-            syncToKpiDataPoints("G2.07", schoolYear, periodCode, flRate, g207Note, "MANUAL_ENTRY");
+            if (nvspRate != null && targetNvspCount != null) {
+                String g202Note = String.format(
+                    "[Danh sách GV %s]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
+                    kpiLabel, schoolYear, targetNvspCount, totalLecturers, nvspRate
+                );
+                syncToKpiDataPoints("G2.02", schoolYear, periodCode, nvspRate, g202Note, "MANUAL_ENTRY");
+            }
+
+            if (flRate != null && targetFlCount != null) {
+                String g207Note = String.format(
+                    "[Danh sách GV %s]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
+                    kpiLabel, schoolYear, targetFlCount, totalLecturers, flRate
+                );
+                syncToKpiDataPoints("G2.07", schoolYear, periodCode, flRate, g207Note, "MANUAL_ENTRY");
+            }
 
             invalidateCacheSafely();
 
             JSONObject resp = buildDataResponse(periodCode, activeKpi);
             resp.put("status", "SUCCESS");
-            resp.put("message", "Đã lưu danh sách " + rows.size() + " giảng viên và đồng bộ G2.02 & G2.07.");
+            resp.put("message", "Đã lưu danh sách " + rows.size() + " giảng viên và đồng bộ " + kpiLabel + ".");
             return ResponseEntity.ok(resp.toString());
         } catch (Exception e) {
             log.error("Error saving G2.02/G2.07 lecturer roster", e);
@@ -995,8 +1403,140 @@ public class KpiG202Controller {
         return null;
     }
 
-    private boolean parseDetailSheet(Sheet sheet, FormulaEvaluator evaluator, String schoolYear,
-                                     String batchId, List<LecturerCertRow> outRows) {
+    private void upsertSummaryRow(CertSummaryRow sr, Integer uploadedBy, boolean separateMode) {
+        if (separateMode) {
+            List<Map<String, Object>> existing = jdbcTemplate.queryForList(
+                "SELECT TOP 1 id FROM dbo.kpi_g202_g207_summary WHERE school_year = ?",
+                sr.schoolYear
+            );
+            if (!existing.isEmpty()) {
+                long id = ((Number) existing.get(0).get("id")).longValue();
+                jdbcTemplate.update(
+                    "UPDATE dbo.kpi_g202_g207_summary SET " +
+                    "period_code = ?, row_order = ?, total_lecturers = ?, " +
+                    "nvsp_certified_lecturers = COALESCE(?, nvsp_certified_lecturers), " +
+                    "fl_certified_lecturers = COALESCE(?, fl_certified_lecturers), " +
+                    "nvsp_rate = COALESCE(?, nvsp_rate), " +
+                    "fl_rate = COALESCE(?, fl_rate), " +
+                    "source_mode = ?, validation_status = ?, notes = ?, file_name = ?, " +
+                    "uploaded_by = ?, updated_at = SYSDATETIME(), batch_id = ? " +
+                    "WHERE id = ?",
+                    ps -> {
+                        ps.setString(1, sr.periodCode);
+                        ps.setInt(2, sr.rowOrder);
+                        ps.setInt(3, sr.totalLecturers);
+                        if (sr.nvspCertifiedLecturers != null) ps.setInt(4, sr.nvspCertifiedLecturers);
+                        else ps.setNull(4, Types.INTEGER);
+                        if (sr.flCertifiedLecturers != null) ps.setInt(5, sr.flCertifiedLecturers);
+                        else ps.setNull(5, Types.INTEGER);
+                        if (sr.nvspRate != null) ps.setBigDecimal(6, BigDecimal.valueOf(sr.nvspRate));
+                        else ps.setNull(6, Types.DECIMAL);
+                        if (sr.flRate != null) ps.setBigDecimal(7, BigDecimal.valueOf(sr.flRate));
+                        else ps.setNull(7, Types.DECIMAL);
+                        ps.setString(8, sr.sourceMode);
+                        ps.setString(9, sr.validationStatus);
+                        ps.setString(10, sr.notes);
+                        ps.setString(11, sr.fileName);
+                        if (uploadedBy != null) ps.setInt(12, uploadedBy);
+                        else ps.setNull(12, Types.INTEGER);
+                        ps.setString(13, sr.batchId);
+                        ps.setLong(14, id);
+                    }
+                );
+                return;
+            }
+        } else {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", sr.schoolYear);
+        }
+
+        jdbcTemplate.update(
+            "INSERT INTO dbo.kpi_g202_g207_summary " +
+            "(period_code, school_year, row_order, total_lecturers, nvsp_certified_lecturers, fl_certified_lecturers, " +
+            "nvsp_rate, fl_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ps -> {
+                ps.setString(1, sr.periodCode);
+                ps.setString(2, sr.schoolYear);
+                ps.setInt(3, sr.rowOrder);
+                ps.setInt(4, sr.totalLecturers);
+                ps.setInt(5, sr.nvspCertifiedLecturers != null ? sr.nvspCertifiedLecturers : 0);
+                ps.setInt(6, sr.flCertifiedLecturers != null ? sr.flCertifiedLecturers : 0);
+                if (sr.nvspRate != null) ps.setBigDecimal(7, BigDecimal.valueOf(sr.nvspRate));
+                else ps.setNull(7, Types.DECIMAL);
+                if (sr.flRate != null) ps.setBigDecimal(8, BigDecimal.valueOf(sr.flRate));
+                else ps.setNull(8, Types.DECIMAL);
+                ps.setString(9, sr.sourceMode);
+                ps.setString(10, sr.validationStatus);
+                ps.setString(11, sr.notes);
+                ps.setString(12, sr.fileName);
+                if (uploadedBy != null) ps.setInt(13, uploadedBy);
+                else ps.setNull(13, Types.INTEGER);
+                ps.setString(14, sr.batchId);
+            }
+        );
+    }
+
+    private void mergeOtherKpiLecturerDetails(String schoolYear, List<LecturerCertRow> incoming, String activeKpi) {
+        List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(
+            "SELECT personnel_id, lecturer_code, lecturer_name, has_nvsp_cert, nvsp_cert_info, " +
+            "has_fl_cert, fl_cert_type, fl_cert_level, fl_cert_info " +
+            "FROM dbo.kpi_g202_g207_lecturer_details WHERE school_year = ?",
+            schoolYear
+        );
+        if (existingRows == null || existingRows.isEmpty()) {
+            return;
+        }
+        Map<String, Map<String, Object>> byPid = new HashMap<>();
+        Map<String, Map<String, Object>> byCode = new HashMap<>();
+        Map<String, Map<String, Object>> byName = new HashMap<>();
+        for (Map<String, Object> row : existingRows) {
+            String pid = Objects.toString(row.get("personnel_id"), "").trim();
+            String code = Objects.toString(row.get("lecturer_code"), "").trim().toLowerCase(Locale.ROOT);
+            String name = Objects.toString(row.get("lecturer_name"), "").trim().toLowerCase(Locale.ROOT);
+            if (!pid.isEmpty()) byPid.putIfAbsent(pid, row);
+            if (!code.isEmpty()) byCode.putIfAbsent(code, row);
+            if (!name.isEmpty()) byName.putIfAbsent(name, row);
+        }
+
+        for (LecturerCertRow lr : incoming) {
+            Map<String, Object> old = null;
+            if (lr.personnelId != null && !lr.personnelId.trim().isEmpty()) {
+                old = byPid.get(lr.personnelId.trim());
+            }
+            if (old == null && lr.lecturerCode != null && !lr.lecturerCode.trim().isEmpty()) {
+                old = byCode.get(lr.lecturerCode.trim().toLowerCase(Locale.ROOT));
+            }
+            if (old == null && lr.lecturerName != null && !lr.lecturerName.trim().isEmpty()) {
+                old = byName.get(lr.lecturerName.trim().toLowerCase(Locale.ROOT));
+            }
+
+            if ("G2.02".equals(activeKpi)) {
+                if (old != null) {
+                    lr.hasFlCert = Boolean.TRUE.equals(old.get("has_fl_cert")) || "1".equals(String.valueOf(old.get("has_fl_cert")));
+                    lr.flCertType = Objects.toString(old.get("fl_cert_type"), "");
+                    lr.flCertLevel = Objects.toString(old.get("fl_cert_level"), "");
+                    lr.flCertInfo = Objects.toString(old.get("fl_cert_info"), "");
+                } else {
+                    lr.hasFlCert = false;
+                    lr.flCertType = "";
+                    lr.flCertLevel = "";
+                    lr.flCertInfo = "";
+                }
+            } else if ("G2.07".equals(activeKpi)) {
+                if (old != null) {
+                    lr.hasNvspCert = Boolean.TRUE.equals(old.get("has_nvsp_cert")) || "1".equals(String.valueOf(old.get("has_nvsp_cert")));
+                    lr.nvspCertInfo = Objects.toString(old.get("nvsp_cert_info"), "");
+                } else {
+                    lr.hasNvspCert = false;
+                    lr.nvspCertInfo = "";
+                }
+            }
+        }
+    }
+
+    private DetailParseResult parseDetailSheet(Sheet sheet, FormulaEvaluator evaluator, String schoolYear,
+                                               String batchId, List<LecturerCertRow> outRows, String expectedKpi) {
+        DetailParseResult res = new DetailParseResult();
         int headerRowIdx = -1;
         int colStt = 0;
         int colCode = 1;
@@ -1004,14 +1544,14 @@ public class KpiG202Controller {
         int colUnit = 3;
         int colPos = 4;
         int colEmail = 5;
-        int colNvsp = 6;
-        int colNvspInfo = 7;
-        int colFl = 8;
-        int colFlType = 9;
-        int colFlLevel = 10;
-        int colFlInfo = 11;
+        int colNvsp = -1;
+        int colNvspInfo = -1;
+        int colFl = -1;
+        int colFlType = -1;
+        int colFlLevel = -1;
+        int colFlInfo = -1;
         int colNotes = -1;
-        int colPersonnelId = 12;
+        int colPersonnelId = -1;
 
         for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -1032,8 +1572,8 @@ public class KpiG202Controller {
                     else if (val.contains("đơn vị") || val.contains("khoa")) colUnit = c;
                     else if (val.contains("chức danh") || val.contains("chức vụ")) colPos = c;
                     else if (val.contains("email")) colEmail = c;
-                    else if (val.contains("có cc nvsp") || val.contains("chứng chỉ nvsp")) colNvsp = c;
                     else if (val.contains("thông tin cc nvsp")) colNvspInfo = c;
+                    else if (val.contains("có cc nvsp") || val.contains("chứng chỉ nvsp")) colNvsp = c;
                     else if (val.contains("đạt chuẩn nn") || val.contains("đạt chuẩn ngoại ngữ")) colFl = c;
                     else if (val.contains("loại cc")) colFlType = c;
                     else if (val.contains("trình độ") || val.contains("điểm số")) colFlLevel = c;
@@ -1045,7 +1585,21 @@ public class KpiG202Controller {
             }
         }
 
-        if (headerRowIdx < 0) headerRowIdx = 3;
+        if (headerRowIdx < 0) {
+            headerRowIdx = 3;
+            if (expectedKpi == null) {
+                colNvsp = 6;
+                colNvspInfo = 7;
+                colFl = 8;
+                colFlType = 9;
+                colFlLevel = 10;
+                colFlInfo = 11;
+                colPersonnelId = 12;
+            }
+        }
+
+        res.hasNvspColumn = colNvsp >= 0;
+        res.hasFlColumn = colFl >= 0;
 
         boolean hasAnyCertInput = false;
         String periodCode = "SCHOOLYEAR_" + schoolYear;
@@ -1058,14 +1612,22 @@ public class KpiG202Controller {
             String code = getCellString(row.getCell(colCode), evaluator);
             if (name.isEmpty() && code.isEmpty()) continue;
 
-            String nvspRaw = getCellString(row.getCell(colNvsp), evaluator);
-            String nvspInfo = getCellString(row.getCell(colNvspInfo), evaluator);
-            String flRaw = getCellString(row.getCell(colFl), evaluator);
-            String flType = getCellString(row.getCell(colFlType), evaluator);
-            String flLevel = getCellString(row.getCell(colFlLevel), evaluator);
-            String flInfo = getCellString(row.getCell(colFlInfo), evaluator);
+            String nvspRaw = (!"G2.07".equals(expectedKpi) && colNvsp >= 0) ? getCellString(row.getCell(colNvsp), evaluator) : "";
+            String nvspInfo = (!"G2.07".equals(expectedKpi) && colNvspInfo >= 0) ? getCellString(row.getCell(colNvspInfo), evaluator) : "";
+            String flRaw = (!"G2.02".equals(expectedKpi) && colFl >= 0) ? getCellString(row.getCell(colFl), evaluator) : "";
+            String flType = (!"G2.02".equals(expectedKpi) && colFlType >= 0) ? getCellString(row.getCell(colFlType), evaluator) : "";
+            String flLevel = (!"G2.02".equals(expectedKpi) && colFlLevel >= 0) ? getCellString(row.getCell(colFlLevel), evaluator) : "";
+            String flInfo = (!"G2.02".equals(expectedKpi) && colFlInfo >= 0) ? getCellString(row.getCell(colFlInfo), evaluator) : "";
 
-            if (!nvspRaw.isEmpty() || !nvspInfo.isEmpty() || !flRaw.isEmpty() || !flType.isEmpty() || !flLevel.isEmpty() || !flInfo.isEmpty()) {
+            if ("G2.02".equals(expectedKpi)) {
+                if (!nvspRaw.isEmpty() || !nvspInfo.isEmpty()) {
+                    hasAnyCertInput = true;
+                }
+            } else if ("G2.07".equals(expectedKpi)) {
+                if (!flRaw.isEmpty() || !flType.isEmpty() || !flLevel.isEmpty() || !flInfo.isEmpty()) {
+                    hasAnyCertInput = true;
+                }
+            } else if (!nvspRaw.isEmpty() || !nvspInfo.isEmpty() || !flRaw.isEmpty() || !flType.isEmpty() || !flLevel.isEmpty() || !flInfo.isEmpty()) {
                 hasAnyCertInput = true;
             }
 
@@ -1074,7 +1636,7 @@ public class KpiG202Controller {
             lr.rowOrder = sttVal != null ? sttVal : (outRows.size() + 1);
             lr.periodCode = periodCode;
             lr.schoolYear = schoolYear;
-            lr.personnelId = getCellString(row.getCell(colPersonnelId), evaluator);
+            lr.personnelId = colPersonnelId >= 0 ? getCellString(row.getCell(colPersonnelId), evaluator) : "";
             lr.lecturerCode = code;
             lr.lecturerName = name.isEmpty() ? code : name;
             lr.unitName = getCellString(row.getCell(colUnit), evaluator);
@@ -1091,7 +1653,8 @@ public class KpiG202Controller {
             outRows.add(lr);
         }
 
-        return hasAnyCertInput;
+        res.hasAnyCertInput = hasAnyCertInput;
+        return res;
     }
 
     private boolean isAffirmative(String raw) {
@@ -1165,20 +1728,22 @@ public class KpiG202Controller {
             String pCode = Objects.toString(row.get("period_code"), "");
             String sy = Objects.toString(row.get("school_year"), "");
             int total = row.get("total_lecturers") != null ? ((Number) row.get("total_lecturers")).intValue() : 0;
-            int nvsp = row.get("nvsp_certified_lecturers") != null ? ((Number) row.get("nvsp_certified_lecturers")).intValue() : 0;
-            int fl = row.get("fl_certified_lecturers") != null ? ((Number) row.get("fl_certified_lecturers")).intValue() : 0;
-            double nvspRate = row.get("nvsp_rate") != null ? ((Number) row.get("nvsp_rate")).doubleValue() : 0.0;
-            double flRate = row.get("fl_rate") != null ? ((Number) row.get("fl_rate")).doubleValue() : 0.0;
+            Double nvspRate = row.get("nvsp_rate") != null ? ((Number) row.get("nvsp_rate")).doubleValue() : null;
+            Double flRate = row.get("fl_rate") != null ? ((Number) row.get("fl_rate")).doubleValue() : null;
+            Integer nvsp = (nvspRate != null && row.get("nvsp_certified_lecturers") != null)
+                    ? ((Number) row.get("nvsp_certified_lecturers")).intValue() : null;
+            Integer fl = (flRate != null && row.get("fl_certified_lecturers") != null)
+                    ? ((Number) row.get("fl_certified_lecturers")).intValue() : null;
 
             jo.put("id", row.get("id"));
             jo.put("period_code", pCode);
             jo.put("school_year", sy);
             jo.put("row_order", row.get("row_order"));
             jo.put("total_lecturers", total);
-            jo.put("nvsp_certified_lecturers", nvsp);
-            jo.put("fl_certified_lecturers", fl);
-            jo.put("nvsp_rate", nvspRate);
-            jo.put("fl_rate", flRate);
+            jo.put("nvsp_certified_lecturers", nvsp != null ? nvsp : JSONObject.NULL);
+            jo.put("fl_certified_lecturers", fl != null ? fl : JSONObject.NULL);
+            jo.put("nvsp_rate", nvspRate != null ? nvspRate : JSONObject.NULL);
+            jo.put("fl_rate", flRate != null ? flRate : JSONObject.NULL);
             jo.put("source_mode", Objects.toString(row.get("source_mode"), "EXCEL_UPLOAD"));
             jo.put("validation_status", Objects.toString(row.get("validation_status"), "OK"));
             jo.put("notes", Objects.toString(row.get("notes"), ""));
@@ -1204,28 +1769,28 @@ public class KpiG202Controller {
                 : (normalizeSchoolYear(targetPeriod) != null ? normalizeSchoolYear(targetPeriod) : "2025-2026");
 
         if (selected != null) {
-            double g202Rate = selected.getDouble("nvsp_rate");
-            double g207Rate = selected.getDouble("fl_rate");
-            double activeRate = "G2.07".equals(activeKpi) ? g207Rate : g202Rate;
+            Double g202Rate = selected.isNull("nvsp_rate") ? null : selected.getDouble("nvsp_rate");
+            Double g207Rate = selected.isNull("fl_rate") ? null : selected.getDouble("fl_rate");
+            Double activeRate = "G2.07".equals(activeKpi) ? g207Rate : g202Rate;
 
             res.put("active_row", selected);
             res.put("active_school_year", selected.getString("school_year"));
-            res.put("active_g202_rate", g202Rate);
-            res.put("active_g207_rate", g207Rate);
-            res.put("active_rate", activeRate);
+            res.put("active_g202_rate", g202Rate != null ? g202Rate : JSONObject.NULL);
+            res.put("active_g207_rate", g207Rate != null ? g207Rate : JSONObject.NULL);
+            res.put("active_rate", activeRate != null ? activeRate : JSONObject.NULL);
 
-            if ("G2.07".equals(activeKpi)) {
+            if ("G2.07".equals(activeKpi) && g207Rate != null && !selected.isNull("fl_certified_lecturers")) {
                 res.put("calc_note", String.format(
-                    "[Từ dữ liệu G2.02 & G2.07 - \"%s\"]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
+                    "[Từ dữ liệu G2.07 - \"%s\"]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
                     selected.optString("file_name", "P. TCCB-LĐ"),
                     selected.getString("school_year"),
                     selected.getInt("fl_certified_lecturers"),
                     selected.getInt("total_lecturers"),
                     g207Rate
                 ));
-            } else {
+            } else if ("G2.02".equals(activeKpi) && g202Rate != null && !selected.isNull("nvsp_certified_lecturers")) {
                 res.put("calc_note", String.format(
-                    "[Từ dữ liệu G2.02 & G2.07 - \"%s\"]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
+                    "[Từ dữ liệu G2.02 - \"%s\"]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
                     selected.optString("file_name", "P. TCCB-LĐ"),
                     selected.getString("school_year"),
                     selected.getInt("nvsp_certified_lecturers"),
@@ -1427,15 +1992,21 @@ public class KpiG202Controller {
         }
     }
 
+    private static class DetailParseResult {
+        boolean hasAnyCertInput;
+        boolean hasNvspColumn;
+        boolean hasFlColumn;
+    }
+
     private static class CertSummaryRow {
         int rowOrder;
         String schoolYear;
         String periodCode;
         int totalLecturers;
-        int nvspCertifiedLecturers;
-        int flCertifiedLecturers;
-        double nvspRate;
-        double flRate;
+        Integer nvspCertifiedLecturers;
+        Integer flCertifiedLecturers;
+        Double nvspRate;
+        Double flRate;
         String sourceMode;
         String validationStatus;
         String notes;

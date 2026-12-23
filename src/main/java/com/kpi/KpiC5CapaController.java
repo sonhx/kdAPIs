@@ -50,6 +50,9 @@ public class KpiC5CapaController {
 
     private static final Logger log = LoggerFactory.getLogger(KpiC5CapaController.class);
     private static final String TEMPLATE_FILENAME = "mau_c501_c503_capa.xlsx";
+    private static final String TEMPLATE_C501_FILENAME = "mau_c501_so_capa_mo.xlsx";
+    private static final String TEMPLATE_C502_FILENAME = "mau_c502_capa_khep_vong_dung_han.xlsx";
+    private static final String TEMPLATE_C503_FILENAME = "mau_c503_de_xuat_cai_tien_phe_duyet.xlsx";
     private static final DateTimeFormatter DISPLAY_DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
         DateTimeFormatter.ofPattern("dd/MM/yyyy"),
@@ -92,6 +95,7 @@ public class KpiC5CapaController {
         String notes;
         String fileName;
         String batchId;
+        boolean explicitRow;
     }
 
     private static class DetailRow {
@@ -160,6 +164,21 @@ public class KpiC5CapaController {
         s.approvalRate = rate(s.approved, s.total);
     }
 
+    private String normalizeKpiCode(String raw) {
+        if (raw == null) return null;
+        String u = raw.trim().toUpperCase(Locale.ROOT);
+        if ("C5.01".equals(u) || "C501".equals(u)) return "C5.01";
+        if ("C5.02".equals(u) || "C502".equals(u)) return "C5.02";
+        if ("C5.03".equals(u) || "C503".equals(u)) return "C5.03";
+        return null;
+    }
+
+    private String separateTemplateFilename(String activeKpi) {
+        if ("C5.03".equals(activeKpi)) return TEMPLATE_C503_FILENAME;
+        if ("C5.02".equals(activeKpi)) return TEMPLATE_C502_FILENAME;
+        return TEMPLATE_C501_FILENAME;
+    }
+
     // ------------------------------------------------------------ 1. template
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate() {
@@ -189,6 +208,35 @@ public class KpiC5CapaController {
         }
     }
 
+    // ---------------------------------------------------- 1b. separate template
+    @GetMapping("/template/separate")
+    public ResponseEntity<byte[]> downloadSeparateTemplate(
+            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+        try {
+            String activeKpi = normalizeKpiCode(kpiCode);
+            String targetFilename = separateTemplateFilename(activeKpi);
+            String[] paths = {
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
+            };
+            for (String p : paths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    byte[] data = Files.readAllBytes(Paths.get(p));
+                    HttpHeaders headers = new HttpHeaders();
+                    headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+                    headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"");
+                    headers.setContentLength(data.length);
+                    return ResponseEntity.ok().headers(headers).body(data);
+                }
+            }
+            return ResponseEntity.notFound().build();
+        } catch (Exception e) {
+            log.error("Error downloading separate C5 CAPA template", e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
     private byte[] fallbackTemplate() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet ws = wb.createSheet("Danh sach CAPA");
@@ -210,10 +258,12 @@ public class KpiC5CapaController {
     }
 
     // -------------------------------------------------------------- 2. upload
-    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> upload(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode,
+            @RequestParam(value = "separate", defaultValue = "false") boolean separate,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
 
         JSONObject result = new JSONObject();
@@ -223,7 +273,10 @@ public class KpiC5CapaController {
             return ResponseEntity.badRequest().body(result.toString());
         }
 
-        String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
+        String activeKpi = normalizeKpiCode(kpiCode);
+        boolean isSeparate = separate && activeKpi != null;
+        String defaultFilename = isSeparate ? separateTemplateFilename(activeKpi) : TEMPLATE_FILENAME;
+        String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : defaultFilename;
         String batchId = UUID.randomUUID().toString();
         PeriodInfo defaultPeriod = normalizePeriod(period, null);
 
@@ -247,7 +300,15 @@ public class KpiC5CapaController {
 
             Map<String, SummaryRow> fromSheet = new LinkedHashMap<>();
             if (summarySheet != null) {
-                parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, fromSheet, periodMeta);
+                parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, fromSheet, periodMeta,
+                        isSeparate, activeKpi, errors);
+            } else if (isSeparate && detailSheet == null) {
+                errors.add("Không tìm thấy sheet dữ liệu hợp lệ cho KPI " + activeKpi + ". Vui lòng sử dụng đúng file mẫu " + activeKpi + ".");
+            }
+            if (!errors.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", String.join(" ", errors.subList(0, Math.min(3, errors.size()))));
+                return ResponseEntity.badRequest().body(result.toString());
             }
 
             Map<String, SummaryRow> finals = new LinkedHashMap<>();
@@ -296,7 +357,7 @@ public class KpiC5CapaController {
 
             for (Map.Entry<String, SummaryRow> e : fromSheet.entrySet()) {
                 SummaryRow c = e.getValue();
-                if (!finals.containsKey(e.getKey()) && (c.total > 0 || c.onTime > 0 || c.approved > 0)) {
+                if (!finals.containsKey(e.getKey()) && (c.explicitRow || c.total > 0 || c.onTime > 0 || c.approved > 0)) {
                     c.rowOrder = order++;
                     finals.put(e.getKey(), c);
                 }
@@ -304,7 +365,9 @@ public class KpiC5CapaController {
 
             if (finals.isEmpty()) {
                 result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ trong tệp Excel. Vui lòng điền ít nhất 1 hồ sơ CAPA ở sheet \"Danh sach CAPA\" hoặc số liệu > 0 ở sheet \"Tong hop\".");
+                result.put("message", isSeparate
+                        ? ("Không tìm thấy dòng dữ liệu hợp lệ trong tệp Excel " + activeKpi + ". Vui lòng nhập số liệu ở dòng kỳ báo cáo.")
+                        : "Không tìm thấy dòng dữ liệu hợp lệ trong tệp Excel. Vui lòng điền ít nhất 1 hồ sơ CAPA ở sheet \"Danh sach CAPA\" hoặc số liệu > 0 ở sheet \"Tong hop\".");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -323,8 +386,12 @@ public class KpiC5CapaController {
                 String pCode = entry.getKey();
                 SummaryRow s = entry.getValue();
 
-                jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pCode);
-                insertSummary(s, uploadedBy);
+                if (isSeparate) {
+                    upsertSummarySeparate(s, uploadedBy, activeKpi);
+                } else {
+                    jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pCode);
+                    insertSummary(s, uploadedBy);
+                }
 
                 List<DetailRow> list = detailsByPeriod.get(pCode);
                 if (list != null && !list.isEmpty()) {
@@ -333,18 +400,25 @@ public class KpiC5CapaController {
                     detailCount += list.size();
                 }
 
-                String srcNote = String.format(
-                    "[Từ tệp \"%s\"]: Kỳ %s có %d CAPA mở; %d/%d khép vòng đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
-                    originalFilename, s.label, s.total, s.onTime, s.total, s.onTimeRate, s.approved, s.total, s.approvalRate);
-                syncAll(s, srcNote, "EXCEL_UPLOAD");
+                if (isSeparate) {
+                    String srcNote = buildSeparateNote(activeKpi, "Từ tệp \"" + originalFilename + "\"", s);
+                    syncSeparate(s, activeKpi, srcNote, "EXCEL_UPLOAD");
+                } else {
+                    String srcNote = String.format(
+                        "[Từ tệp \"%s\"]: Kỳ %s có %d CAPA mở; %d/%d khép vòng đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
+                        originalFilename, s.label, s.total, s.onTime, s.total, s.onTimeRate, s.approved, s.total, s.approvalRate);
+                    syncAll(s, srcNote, "EXCEL_UPLOAD");
+                }
             }
 
             String target = defaultPeriod.periodCode;
             if (!finals.containsKey(target)) target = finals.keySet().iterator().next();
 
-            JSONObject res = buildDataResponse(target);
+            JSONObject res = buildDataResponse(target, isSeparate ? activeKpi : null);
             res.put("status", "SUCCESS");
-            res.put("message", String.format("Đã tải lên thành công %d kỳ báo cáo (%d hồ sơ CAPA chi tiết).", finals.size(), detailCount));
+            res.put("message", isSeparate
+                    ? String.format("Đã tải lên và đồng bộ dữ liệu %s thành công.", activeKpi)
+                    : String.format("Đã tải lên thành công %d kỳ báo cáo (%d hồ sơ CAPA chi tiết).", finals.size(), detailCount));
             res.put("parsed_period_count", finals.size());
             res.put("parsed_detail_count", detailCount);
             return ResponseEntity.ok(res.toString());
@@ -355,6 +429,60 @@ public class KpiC5CapaController {
             result.put("message", "Lỗi khi đọc tệp Excel CAPA: " + e.getMessage());
             return ResponseEntity.internalServerError().body(result.toString());
         }
+    }
+
+    private void upsertSummarySeparate(SummaryRow s, Integer uploadedBy, String activeKpi) {
+        List<Map<String, Object>> existing = jdbcTemplate.queryForList(
+            "SELECT TOP 1 id FROM dbo.kpi_c5_capa_summary WHERE period_code = ?",
+            s.periodCode);
+        if (existing.isEmpty()) {
+            insertSummary(s, uploadedBy);
+            return;
+        }
+        long id = ((Number) existing.get(0).get("id")).longValue();
+        if ("C5.01".equals(activeKpi)) {
+            jdbcTemplate.update(
+                "UPDATE dbo.kpi_c5_capa_summary SET report_period_label = ?, total_capa_opened = ?, " +
+                "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, uploaded_by = ?, " +
+                "updated_at = SYSDATETIME(), batch_id = ? WHERE id = ?",
+                s.label, s.total, s.sourceMode, s.notes, s.fileName, uploadedBy, s.batchId, id);
+        } else if ("C5.02".equals(activeKpi)) {
+            jdbcTemplate.update(
+                "UPDATE dbo.kpi_c5_capa_summary SET report_period_label = ?, total_capa_opened = ?, " +
+                "completed_on_time_count = ?, completed_late_count = ?, open_count = ?, on_time_rate = ?, " +
+                "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, uploaded_by = ?, " +
+                "updated_at = SYSDATETIME(), batch_id = ? WHERE id = ?",
+                s.label, s.total, s.onTime, s.late, s.open, s.onTimeRate,
+                s.sourceMode, s.notes, s.fileName, uploadedBy, s.batchId, id);
+        } else if ("C5.03".equals(activeKpi)) {
+            jdbcTemplate.update(
+                "UPDATE dbo.kpi_c5_capa_summary SET report_period_label = ?, total_capa_opened = ?, " +
+                "approved_count = ?, approval_rate = ?, " +
+                "source_mode = ?, validation_status = N'OK', notes = ?, file_name = ?, uploaded_by = ?, " +
+                "updated_at = SYSDATETIME(), batch_id = ? WHERE id = ?",
+                s.label, s.total, s.approved, s.approvalRate,
+                s.sourceMode, s.notes, s.fileName, uploadedBy, s.batchId, id);
+        } else {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", s.periodCode);
+            insertSummary(s, uploadedBy);
+        }
+    }
+
+    private String buildSeparateNote(String activeKpi, String prefix, SummaryRow s) {
+        if ("C5.01".equals(activeKpi)) {
+            return String.format("[%s]: Kỳ %s có %d hồ sơ CAPA mở (C5.01).", prefix, s.label, s.total);
+        }
+        if ("C5.02".equals(activeKpi)) {
+            return String.format("[%s]: Kỳ %s có %d/%d hồ sơ CAPA khép vòng đúng hạn (%.2f%%) (C5.02).",
+                    prefix, s.label, s.onTime, s.total, s.onTimeRate);
+        }
+        if ("C5.03".equals(activeKpi)) {
+            return String.format("[%s]: Kỳ %s có %d/%d đề xuất cải tiến được phê duyệt (%.2f%%) (C5.03).",
+                    prefix, s.label, s.approved, s.total, s.approvalRate);
+        }
+        return String.format(
+            "[%s]: Kỳ %s có %d CAPA mở; %d/%d khép vòng đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
+            prefix, s.label, s.total, s.onTime, s.total, s.onTimeRate, s.approved, s.total, s.approvalRate);
     }
 
     private void insertSummary(SummaryRow s, Integer uploadedBy) {
@@ -400,32 +528,62 @@ public class KpiC5CapaController {
     }
 
     // ----------------------------------------------------------------- 3. save
-    @PostMapping(value = "/save", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(value = "/save", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> saveManual(@RequestBody String body) {
         JSONObject result = new JSONObject();
         try {
             JSONObject p = new JSONObject(body);
             PeriodInfo pi = normalizePeriod(p.optString("period", null), null);
+            String activeKpi = normalizeKpiCode(p.optString("kpi_code", null));
+            boolean isSeparate = p.optBoolean("separate", false) && activeKpi != null;
 
             Integer total = optInt(p, "total_capa_opened");
             Integer onTime = optInt(p, "completed_on_time_count");
             Integer late = optInt(p, "completed_late_count");
             Integer approved = optInt(p, "approved_count");
 
-            if (total == null) {
-                return bad(result, "Vui lòng nhập Tổng số CAPA mở trong kỳ (C5.01).");
-            }
-            if (total < 0 || (onTime != null && onTime < 0) || (late != null && late < 0) || (approved != null && approved < 0)) {
-                return bad(result, "Số lượng CAPA không được nhỏ hơn 0.");
+            if (isSeparate) {
+                if ("C5.01".equals(activeKpi)) {
+                    onTime = null;
+                    late = null;
+                    approved = null;
+                    if (total == null || total < 0) {
+                        return bad(result, "Tổng số CAPA mở trong kỳ (C5.01) phải là số nguyên ≥ 0.");
+                    }
+                } else if ("C5.02".equals(activeKpi)) {
+                    approved = null;
+                    if (total == null || total <= 0) {
+                        return bad(result, "Tổng số CAPA mở trong kỳ phải là số nguyên > 0.");
+                    }
+                    if (onTime == null || onTime < 0 || (late != null && late < 0)) {
+                        return bad(result, "Số lượng CAPA hoàn thành phải là số nguyên ≥ 0.");
+                    }
+                } else if ("C5.03".equals(activeKpi)) {
+                    onTime = null;
+                    late = null;
+                    if (total == null || total <= 0) {
+                        return bad(result, "Tổng số đề xuất / CAPA phải là số nguyên > 0.");
+                    }
+                    if (approved == null || approved < 0) {
+                        return bad(result, "Số đề xuất được duyệt (C5.03) phải là số nguyên ≥ 0.");
+                    }
+                }
+            } else {
+                if (total == null) {
+                    return bad(result, "Vui lòng nhập Tổng số CAPA mở trong kỳ (C5.01).");
+                }
+                if (total < 0 || (onTime != null && onTime < 0) || (late != null && late < 0) || (approved != null && approved < 0)) {
+                    return bad(result, "Số lượng CAPA không được nhỏ hơn 0.");
+                }
             }
             int ot = onTime != null ? onTime : 0;
             int lt = late != null ? late : 0;
             int ap = approved != null ? approved : 0;
-            if (ot + lt > total) {
+            if ((!isSeparate || "C5.02".equals(activeKpi)) && ot + lt > total) {
                 return bad(result, "Tổng CAPA hoàn thành (đúng hạn + trễ hạn) không được lớn hơn tổng số CAPA mở.");
             }
-            if (ap > total) {
-                return bad(result, "Số CAPA được duyệt không được lớn hơn tổng số CAPA mở.");
+            if ((!isSeparate || "C5.03".equals(activeKpi)) && ap > total) {
+                return bad(result, "Số đề xuất / CAPA được duyệt không được lớn hơn tổng số đề xuất / CAPA.");
             }
 
             SummaryRow s = new SummaryRow();
@@ -435,32 +593,44 @@ public class KpiC5CapaController {
             s.total = total;
             s.onTime = ot;
             s.late = lt;
-            s.open = total - ot - lt;
+            s.open = Math.max(0, total - ot - lt);
             s.approved = ap;
             finalizeRates(s);
             s.sourceMode = "MANUAL_DIRECT";
             String notes = p.optString("notes", "").trim();
-            s.notes = notes.isEmpty()
-                    ? String.format("Nhập trực tiếp: %d CAPA mở; %d đúng hạn; %d được duyệt.", total, ot, ap)
-                    : notes;
+            if (!notes.isEmpty()) {
+                s.notes = notes;
+            } else if (isSeparate) {
+                s.notes = buildSeparateNote(activeKpi, "Nhập trực tiếp", s);
+            } else {
+                s.notes = String.format("Nhập trực tiếp: %d CAPA mở; %d đúng hạn; %d được duyệt.", total, ot, ap);
+            }
             s.fileName = "Nhập trực tiếp";
             s.batchId = UUID.randomUUID().toString();
             Integer uploadedBy = optInt(p, "uploaded_by");
 
-            jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pi.periodCode);
-            if (p.optBoolean("clear_details", false)) {
-                jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_details WHERE period_code = ?", pi.periodCode);
+            if (isSeparate) {
+                upsertSummarySeparate(s, uploadedBy, activeKpi);
+                String srcNote = buildSeparateNote(activeKpi, "Nhập trực tiếp", s);
+                syncSeparate(s, activeKpi, srcNote, "MANUAL");
+            } else {
+                jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pi.periodCode);
+                if (p.optBoolean("clear_details", false)) {
+                    jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_details WHERE period_code = ?", pi.periodCode);
+                }
+                insertSummary(s, uploadedBy);
+
+                String srcNote = String.format(
+                    "[Nhập trực tiếp]: Kỳ %s có %d CAPA mở; %d/%d khép vòng đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
+                    pi.label, total, ot, total, s.onTimeRate, ap, total, s.approvalRate);
+                syncAll(s, srcNote, "MANUAL");
             }
-            insertSummary(s, uploadedBy);
 
-            String srcNote = String.format(
-                "[Nhập trực tiếp]: Kỳ %s có %d CAPA mở; %d/%d khép vòng đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
-                pi.label, total, ot, total, s.onTimeRate, ap, total, s.approvalRate);
-            syncAll(s, srcNote, "MANUAL");
-
-            JSONObject res = buildDataResponse(pi.periodCode);
+            JSONObject res = buildDataResponse(pi.periodCode, isSeparate ? activeKpi : null);
             res.put("status", "SUCCESS");
-            res.put("message", "Đã lưu số liệu KPI C5.01 – C5.03 thành công.");
+            res.put("message", isSeparate
+                    ? String.format("Đã lưu số liệu KPI %s thành công.", activeKpi)
+                    : "Đã lưu số liệu KPI C5.01 – C5.03 thành công.");
             return ResponseEntity.ok(res.toString());
         } catch (Exception e) {
             log.error("Error saving C5.01-C5.03 manual data", e);
@@ -481,11 +651,15 @@ public class KpiC5CapaController {
     }
 
     // ------------------------------------------------------------------ 4. get
-    @GetMapping("/data")
-    public ResponseEntity<String> getData(@RequestParam(value = "period", required = false) String period) {
+    @GetMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> getData(
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode,
+            @RequestParam(value = "separate", defaultValue = "false") boolean separate) {
         try {
             PeriodInfo pi = normalizePeriod(period, null);
-            JSONObject res = buildDataResponse(pi.periodCode);
+            String activeKpi = separate ? normalizeKpiCode(kpiCode) : null;
+            JSONObject res = buildDataResponse(pi.periodCode, activeKpi);
             res.put("status", "SUCCESS");
             return ResponseEntity.ok(res.toString());
         } catch (Exception e) {
@@ -498,13 +672,47 @@ public class KpiC5CapaController {
     }
 
     // --------------------------------------------------------------- 5. delete
-    @DeleteMapping("/data")
-    public ResponseEntity<String> deleteData(@RequestParam("period") String period) {
+    @DeleteMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteData(
+            @RequestParam("period") String period,
+            @RequestParam(value = "kpi_code", required = false) String kpiCode,
+            @RequestParam(value = "separate", defaultValue = "false") boolean separate) {
         JSONObject res = new JSONObject();
         try {
             PeriodInfo pi = normalizePeriod(period, null);
-            int d = jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_details WHERE period_code = ?", pi.periodCode);
-            int s = jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pi.periodCode);
+            String activeKpi = separate ? normalizeKpiCode(kpiCode) : null;
+            int d = 0, s = 0;
+            if ("C5.02".equals(activeKpi) || "C5.03".equals(activeKpi)) {
+                List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 id, total_capa_opened, completed_on_time_count, completed_late_count, approved_count " +
+                    "FROM dbo.kpi_c5_capa_summary WHERE period_code = ?",
+                    pi.periodCode);
+                if (!rows.isEmpty()) {
+                    Map<String, Object> row = rows.get(0);
+                    long id = ((Number) row.get("id")).longValue();
+                    int total = num(row.get("total_capa_opened"));
+                    int onTime = num(row.get("completed_on_time_count"));
+                    int late = num(row.get("completed_late_count"));
+                    int approved = num(row.get("approved_count"));
+                    if ("C5.02".equals(activeKpi) && approved > 0) {
+                        s = jdbcTemplate.update(
+                            "UPDATE dbo.kpi_c5_capa_summary SET completed_on_time_count = 0, completed_late_count = 0, " +
+                            "open_count = ?, on_time_rate = 0, updated_at = SYSDATETIME() WHERE id = ?",
+                            total, id);
+                    } else if ("C5.03".equals(activeKpi) && (onTime > 0 || late > 0)) {
+                        s = jdbcTemplate.update(
+                            "UPDATE dbo.kpi_c5_capa_summary SET approved_count = 0, approval_rate = 0, " +
+                            "updated_at = SYSDATETIME() WHERE id = ?",
+                            id);
+                    } else {
+                        d = jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_details WHERE period_code = ?", pi.periodCode);
+                        s = jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pi.periodCode);
+                    }
+                }
+            } else {
+                d = jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_details WHERE period_code = ?", pi.periodCode);
+                s = jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pi.periodCode);
+            }
             res.put("status", "SUCCESS");
             res.put("period_code", pi.periodCode);
             res.put("deleted_summaries", s);
@@ -523,12 +731,8 @@ public class KpiC5CapaController {
         for (int i = 0; i < wb.getNumberOfSheets(); i++) {
             Sheet s = wb.getSheetAt(i);
             String n = normalizeText(s.getSheetName());
-            if (n.contains("huong dan") || n.contains("tong hop")) continue;
-            if (n.contains("capa") || n.contains("danh sach") || n.contains("chi tiet")) return s;
-        }
-        if (wb.getNumberOfSheets() > 0) {
-            Sheet first = wb.getSheetAt(0);
-            if (hasHeader(first, "ma capa", "han hoan thanh", "phe duyet")) return first;
+            if (n.contains("huong dan") || n.contains("huongdan") || n.contains("tong hop")) continue;
+            if (hasHeader(s, "ma capa", "han hoan thanh", "ngay hoan thanh")) return s;
         }
         return null;
     }
@@ -538,7 +742,17 @@ public class KpiC5CapaController {
             Sheet s = wb.getSheetAt(i);
             if (s == detail) continue;
             String n = normalizeText(s.getSheetName());
+            if (n.contains("huong dan") || n.contains("huongdan")) continue;
             if (n.contains("tong hop") || n.contains("summary")) return s;
+        }
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            Sheet s = wb.getSheetAt(i);
+            if (s == detail) continue;
+            String n = normalizeText(s.getSheetName());
+            if (n.contains("huong dan") || n.contains("huongdan")) continue;
+            if (hasHeader(s, "tong so capa", "tong so de xuat", "c5.01", "c5.02", "c5.03", "hoan thanh dung han", "duoc duyet")) {
+                return s;
+            }
         }
         return null;
     }
@@ -642,22 +856,34 @@ public class KpiC5CapaController {
     }
 
     private void parseSummarySheet(Sheet sheet, FormulaEvaluator ev, PeriodInfo defaultPeriod, String fileName, String batchId,
-                                   Map<String, SummaryRow> out, Map<String, PeriodInfo> meta) {
+                                   Map<String, SummaryRow> out, Map<String, PeriodInfo> meta,
+                                   boolean isSeparate, String activeKpi, List<String> errors) {
         int headerRow = -1;
-        int cPeriod = 1, cTotal = 2, cOnTime = 3, cLate = 4, cOpen = 5, cApproved = 7, cNote = -1;
+        int cPeriod = -1, cTotal = -1, cOnTime = -1, cLate = -1, cOpen = -1, cApproved = -1, cNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
+            boolean hasPeriodOrStt = false;
+            boolean hasMetricHeader = false;
             for (int c = 0; c < Math.min(14, Math.max(0, row.getLastCellNum())); c++) {
                 String t = normalizeText(cellString(row.getCell(c), ev));
-                if (t.contains("tong so capa") || t.contains("c5.01")) { headerRow = r; break; }
+                if (t.isEmpty() || t.startsWith("bieu mau nhap lieu")) continue;
+                if (t.equals("stt") || t.startsWith("nam") || t.startsWith("ky") || t.contains("chu ky")) {
+                    hasPeriodOrStt = true;
+                }
+                if (t.contains("tong so capa") || t.contains("tong so de xuat")
+                        || t.contains("hoan thanh dung han") || t.contains("duoc duyet")
+                        || (t.contains("tong") && t.contains("c5.01"))) {
+                    hasMetricHeader = true;
+                }
             }
-            if (headerRow >= 0) {
+            if (hasPeriodOrStt && hasMetricHeader) {
+                headerRow = r;
                 for (int c = 0; c < Math.min(14, Math.max(0, row.getLastCellNum())); c++) {
                     String h = normalizeText(cellString(row.getCell(c), ev));
                     if (h.contains("ty le")) continue;
-                    if (h.startsWith("nam") || h.startsWith("ky")) cPeriod = c;
+                    if (h.startsWith("nam") || h.startsWith("ky") || h.contains("chu ky")) cPeriod = c;
                     else if (h.contains("tong")) cTotal = c;
                     else if (h.contains("dung han")) cOnTime = c;
                     else if (h.contains("tre han")) cLate = c;
@@ -668,27 +894,99 @@ public class KpiC5CapaController {
                 break;
             }
         }
-        if (headerRow < 0) headerRow = 3;
+
+        if (headerRow < 0) {
+            if (isSeparate) {
+                errors.add("Không tìm thấy dòng tiêu đề hợp lệ cho KPI " + activeKpi + ". Vui lòng sử dụng đúng file mẫu " + activeKpi + ".");
+                return;
+            }
+            headerRow = 3;
+            cPeriod = 1; cTotal = 2; cOnTime = 3; cLate = 4; cOpen = 5; cApproved = 7;
+        } else if (!isSeparate) {
+            if (cPeriod < 0) cPeriod = 1;
+            if (cTotal < 0) cTotal = 2;
+        }
+
+        if (isSeparate) {
+            if (cPeriod < 0) cPeriod = 1;
+            if ("C5.01".equals(activeKpi) && (cTotal < 0 || cOnTime >= 0 || cApproved >= 0)) {
+                errors.add("Tệp Excel không khớp biểu mẫu riêng KPI C5.01. Vui lòng sử dụng đúng file mẫu C5.01.");
+                return;
+            }
+            if ("C5.02".equals(activeKpi) && (cTotal < 0 || cOnTime < 0 || cApproved >= 0)) {
+                errors.add("Tệp Excel không khớp biểu mẫu riêng KPI C5.02. Vui lòng sử dụng đúng file mẫu C5.02.");
+                return;
+            }
+            if ("C5.03".equals(activeKpi) && (cTotal < 0 || cApproved < 0 || cOnTime >= 0)) {
+                errors.add("Tệp Excel không khớp biểu mẫu riêng KPI C5.03. Vui lòng sử dụng đúng file mẫu C5.03.");
+                return;
+            }
+        }
 
         for (int r = headerRow + 1; r <= sheet.getLastRowNum(); r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
-            String rawPeriod = cellString(row.getCell(cPeriod), ev);
-            if (rawPeriod.isEmpty()) continue;
+            String firstCell = normalizeText(cellString(row.getCell(0), ev));
+            if (firstCell.startsWith("ghi chu") || firstCell.startsWith("luu y")) break;
 
-            Integer total = parseNonNegativeInt(row.getCell(cTotal), ev);
-            Integer onTime = parseNonNegativeInt(row.getCell(cOnTime), ev);
-            Integer late = parseNonNegativeInt(row.getCell(cLate), ev);
-            Integer open = parseNonNegativeInt(row.getCell(cOpen), ev);
-            Integer approved = parseNonNegativeInt(row.getCell(cApproved), ev);
+            String rawPeriod = cPeriod >= 0 ? cellString(row.getCell(cPeriod), ev) : "";
+            if (rawPeriod.isEmpty() || normalizeText(rawPeriod).startsWith("ghi chu")) continue;
+
+            Integer total = cTotal >= 0 ? parseNonNegativeInt(row.getCell(cTotal), ev) : null;
+            Integer onTime = cOnTime >= 0 ? parseNonNegativeInt(row.getCell(cOnTime), ev) : null;
+            Integer late = cLate >= 0 ? parseNonNegativeInt(row.getCell(cLate), ev) : null;
+            Integer open = cOpen >= 0 ? parseNonNegativeInt(row.getCell(cOpen), ev) : null;
+            Integer approved = cApproved >= 0 ? parseNonNegativeInt(row.getCell(cApproved), ev) : null;
+
+            if (isSeparate) {
+                if (total == null && onTime == null && late == null && approved == null) continue;
+                if ("C5.01".equals(activeKpi)) {
+                    if (total == null || total < 0) {
+                        errors.add("Dòng " + (r + 1) + ": Tổng số CAPA mở (C5.01) phải là số nguyên ≥ 0.");
+                        continue;
+                    }
+                    onTime = 0; late = 0; open = 0; approved = 0;
+                } else if ("C5.02".equals(activeKpi)) {
+                    if (total == null || total <= 0) {
+                        errors.add("Dòng " + (r + 1) + ": Tổng số CAPA mở phải là số nguyên > 0.");
+                        continue;
+                    }
+                    if (onTime == null || onTime < 0) {
+                        errors.add("Dòng " + (r + 1) + ": Vui lòng nhập số CAPA hoàn thành đúng hạn (C5.02) ≥ 0.");
+                        continue;
+                    }
+                    int ltVal = late != null ? late : 0;
+                    if (onTime + ltVal > total) {
+                        errors.add("Dòng " + (r + 1) + ": Tổng CAPA hoàn thành (đúng hạn + trễ hạn) không được lớn hơn tổng số CAPA mở.");
+                        continue;
+                    }
+                    approved = 0;
+                } else if ("C5.03".equals(activeKpi)) {
+                    if (total == null || total <= 0) {
+                        errors.add("Dòng " + (r + 1) + ": Tổng số đề xuất / CAPA phải là số nguyên > 0.");
+                        continue;
+                    }
+                    if (approved == null || approved < 0) {
+                        errors.add("Dòng " + (r + 1) + ": Vui lòng nhập số đề xuất được duyệt (C5.03) ≥ 0.");
+                        continue;
+                    }
+                    if (approved > total) {
+                        errors.add("Dòng " + (r + 1) + ": Số đề xuất được duyệt không được lớn hơn tổng số đề xuất / CAPA.");
+                        continue;
+                    }
+                    onTime = 0; late = 0; open = 0;
+                }
+            }
 
             int ot = onTime != null ? onTime : 0;
             int lt = late != null ? late : 0;
             int op = open != null ? open : 0;
             int ap = approved != null ? approved : 0;
-            int tot = total != null ? Math.max(total, ot + lt + op) : (ot + lt + op);
-            if (open == null) op = tot - ot - lt;
-            if (ap > tot) ap = tot;
+            int tot = isSeparate
+                    ? (total != null ? total : 0)
+                    : (total != null ? Math.max(total, ot + lt + op) : (ot + lt + op));
+            if (open == null) op = Math.max(0, tot - ot - lt);
+            if (!isSeparate && ap > tot) ap = tot;
 
             PeriodInfo pi = normalizePeriod(rawPeriod, defaultPeriod.periodCode);
             meta.putIfAbsent(pi.periodCode, pi);
@@ -701,6 +999,7 @@ public class KpiC5CapaController {
             s.late = lt;
             s.open = op;
             s.approved = ap;
+            s.explicitRow = isSeparate;
             finalizeRates(s);
             s.notes = cNote >= 0 ? cellString(row.getCell(cNote), ev) : "";
             s.fileName = fileName;
@@ -739,8 +1038,12 @@ public class KpiC5CapaController {
     }
 
     private JSONObject buildDataResponse(String targetPeriod) {
+        return buildDataResponse(targetPeriod, null);
+    }
+
+    private JSONObject buildDataResponse(String targetPeriod, String separateKpi) {
         JSONObject res = new JSONObject();
-        res.put("kpi_code", "C5.01-C5.03");
+        res.put("kpi_code", separateKpi != null ? separateKpi : "C5.01-C5.03");
         res.put("active_period", targetPeriod);
 
         List<Map<String, Object>> dbRows = jdbcTemplate.queryForList(
@@ -773,18 +1076,43 @@ public class KpiC5CapaController {
             res.put("active_value_c501", selected.getInt("total_capa_opened"));
             res.put("active_value_c502", selected.getDouble("on_time_rate"));
             res.put("active_value_c503", selected.getDouble("approval_rate"));
-            res.put("active_value", selected.getInt("total_capa_opened"));
+            if ("C5.02".equals(separateKpi)) {
+                res.put("active_value", selected.getDouble("on_time_rate"));
+            } else if ("C5.03".equals(separateKpi)) {
+                res.put("active_value", selected.getDouble("approval_rate"));
+            } else {
+                res.put("active_value", selected.getInt("total_capa_opened"));
+            }
 
             String srcMode = selected.optString("source_mode", "EXCEL_UPLOAD");
             String prefix = "MANUAL_DIRECT".equalsIgnoreCase(srcMode)
                     ? "Nhập trực tiếp"
                     : ("Từ tệp \"" + selected.optString("file_name", "Excel") + "\"");
-            res.put("calc_note", String.format(
-                "[%s]: Kỳ %s có %d CAPA mở; %d/%d khép vòng đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
-                prefix, selected.getString("report_period_label"),
-                selected.getInt("total_capa_opened"),
-                selected.getInt("completed_on_time_count"), selected.getInt("total_capa_opened"), selected.getDouble("on_time_rate"),
-                selected.getInt("approved_count"), selected.getInt("total_capa_opened"), selected.getDouble("approval_rate")));
+            if ("C5.01".equals(separateKpi)) {
+                res.put("calc_note", String.format(
+                    "[%s]: Kỳ %s có %d hồ sơ CAPA mở (C5.01).",
+                    prefix, selected.getString("report_period_label"),
+                    selected.getInt("total_capa_opened")));
+            } else if ("C5.02".equals(separateKpi)) {
+                res.put("calc_note", String.format(
+                    "[%s]: Kỳ %s có %d/%d hồ sơ CAPA khép vòng đúng hạn (%.2f%%) (C5.02).",
+                    prefix, selected.getString("report_period_label"),
+                    selected.getInt("completed_on_time_count"), selected.getInt("total_capa_opened"),
+                    selected.getDouble("on_time_rate")));
+            } else if ("C5.03".equals(separateKpi)) {
+                res.put("calc_note", String.format(
+                    "[%s]: Kỳ %s có %d/%d đề xuất cải tiến được phê duyệt (%.2f%%) (C5.03).",
+                    prefix, selected.getString("report_period_label"),
+                    selected.getInt("approved_count"), selected.getInt("total_capa_opened"),
+                    selected.getDouble("approval_rate")));
+            } else {
+                res.put("calc_note", String.format(
+                    "[%s]: Kỳ %s có %d CAPA mở; %d/%d khép vòng đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
+                    prefix, selected.getString("report_period_label"),
+                    selected.getInt("total_capa_opened"),
+                    selected.getInt("completed_on_time_count"), selected.getInt("total_capa_opened"), selected.getDouble("on_time_rate"),
+                    selected.getInt("approved_count"), selected.getInt("total_capa_opened"), selected.getDouble("approval_rate")));
+            }
 
             List<Map<String, Object>> detailRows = jdbcTemplate.queryForList(
                 "SELECT TOP 1000 id, period_code, report_period_label, row_order, capa_code, capa_title, owner_unit, " +
@@ -837,6 +1165,16 @@ public class KpiC5CapaController {
         syncToKpiDataPoints("C5.01", s.periodCode, s.label, s.total, notes, entrySource);
         syncToKpiDataPoints("C5.02", s.periodCode, s.label, s.onTimeRate, notes, entrySource);
         syncToKpiDataPoints("C5.03", s.periodCode, s.label, s.approvalRate, notes, entrySource);
+    }
+
+    private void syncSeparate(SummaryRow s, String activeKpi, String notes, String entrySource) {
+        if ("C5.01".equals(activeKpi)) {
+            syncToKpiDataPoints("C5.01", s.periodCode, s.label, s.total, notes, entrySource);
+        } else if ("C5.02".equals(activeKpi)) {
+            syncToKpiDataPoints("C5.02", s.periodCode, s.label, s.onTimeRate, notes, entrySource);
+        } else if ("C5.03".equals(activeKpi)) {
+            syncToKpiDataPoints("C5.03", s.periodCode, s.label, s.approvalRate, notes, entrySource);
+        }
     }
 
     private void syncToKpiDataPoints(String kpiCode, String periodCode, String label, double value, String notes, String entrySource) {
