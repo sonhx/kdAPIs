@@ -19,6 +19,10 @@ public final class KpiPeriodValidationHelper {
 
     private static final Pattern SCHOOL_YEAR_PATTERN = Pattern.compile("(\\d{4})\\s*[-–_]\\s*(\\d{4})");
     private static final Pattern TERM_PATTERN = Pattern.compile("(?:HK|SEMESTER|HOC\\s*KY|HỌC\\s*KỲ)[_\\s-]*([123])", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern QUARTER_YQ_PATTERN = Pattern.compile("(?:QUARTER(?:LY)?[_\\s-]*)?(20\\d{2}|19\\d{2})\\s*[-/_\\s]\\s*(?:QUÝ|QUY|QUARTER|Q)[_\\s-]*([1-4])\\b", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern QUARTER_QY_PATTERN = Pattern.compile("(?:QUARTER(?:LY)?[_\\s-]*|QUÝ\\s*|QUY\\s*|Q\\s*)([1-4])(?:\\s*[-/_]\\s*|\\s+(?:NĂM|NAM)\\s+|\\s+)(20\\d{2}|19\\d{2})\\b", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern MONTH_YMD_PATTERN = Pattern.compile("(?:MONTH(?:LY)?[_\\s-]*)?(20\\d{2}|19\\d{2})\\s*[-/_]\\s*(0?[1-9]|1[0-2])\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern MONTH_MY_PATTERN = Pattern.compile("(?:MONTH(?:LY)?[_\\s-]*|THANG\\s*|THÁNG\\s*)?(0?[1-9]|1[0-2])\\s*[-/_]\\s*(20\\d{2}|19\\d{2})\\b", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern SINGLE_YEAR_PATTERN = Pattern.compile("(20\\d{2}|19\\d{2})");
 
     private KpiPeriodValidationHelper() {
@@ -28,6 +32,8 @@ public final class KpiPeriodValidationHelper {
      * Converts any supported period representation into a canonical comparison key:
      * - Term:        "TERM:2025-2026:HK1"
      * - School year: "SY:2025-2026"
+     * - Quarter:     "QUARTER:2026:Q4"
+     * - Month:       "MONTH:2026-12"
      * - Calendar yr: "YEAR:2026"
      * - Fallback:    trimmed uppercase string
      */
@@ -50,6 +56,28 @@ public final class KpiPeriodValidationHelper {
         }
         if (hasSchoolYear) {
             return "SY:" + schoolYear;
+        }
+
+        Matcher quarterYqMatcher = QUARTER_YQ_PATTERN.matcher(clean);
+        if (quarterYqMatcher.find()) {
+            return "QUARTER:" + quarterYqMatcher.group(1) + ":Q" + quarterYqMatcher.group(2);
+        }
+
+        Matcher quarterQyMatcher = QUARTER_QY_PATTERN.matcher(clean);
+        if (quarterQyMatcher.find()) {
+            return "QUARTER:" + quarterQyMatcher.group(2) + ":Q" + quarterQyMatcher.group(1);
+        }
+
+        Matcher monthYmdMatcher = MONTH_YMD_PATTERN.matcher(clean);
+        if (monthYmdMatcher.find()) {
+            int m = Integer.parseInt(monthYmdMatcher.group(2));
+            return String.format("MONTH:%s-%02d", monthYmdMatcher.group(1), m);
+        }
+
+        Matcher monthMyMatcher = MONTH_MY_PATTERN.matcher(clean);
+        if (monthMyMatcher.find()) {
+            int m = Integer.parseInt(monthMyMatcher.group(1));
+            return String.format("MONTH:%s-%02d", monthMyMatcher.group(2), m);
         }
 
         Matcher yearMatcher = SINGLE_YEAR_PATTERN.matcher(clean);
@@ -75,6 +103,17 @@ public final class KpiPeriodValidationHelper {
             }
         } else if (key.startsWith("SY:")) {
             return "Năm học " + key.substring(3);
+        } else if (key.startsWith("QUARTER:")) {
+            String[] parts = key.split(":");
+            if (parts.length == 3) {
+                String qNum = parts[2].replaceAll("[^1-4]", "");
+                return "Quý " + qNum + "/" + parts[1];
+            }
+        } else if (key.startsWith("MONTH:")) {
+            String[] ym = key.substring(6).split("-");
+            if (ym.length == 2) {
+                return "Tháng " + ym[1] + "/" + ym[0];
+            }
         } else if (key.startsWith("YEAR:")) {
             return "Năm " + key.substring(5);
         }

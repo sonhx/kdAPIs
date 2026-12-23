@@ -73,4 +73,48 @@ class KpiPeriodValidationHelperTest {
         assertTrue(err.contains("HK2 2025-2026"));
         assertTrue(err.contains("HK1 2025-2026"));
     }
+
+    @Test
+    void matchesEquivalentMonthlyFormatsAndRejectsMonthMismatch() {
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("2026-12", List.of("12/2026")));
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("MONTH_12_2026", List.of("2026-12")));
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("2026-09", List.of("Tháng 9/2026")));
+
+        String err = KpiPeriodValidationHelper.validateSingleCycle("2026-12", List.of("2026-11"));
+        assertNotNull(err);
+        assertTrue(err.contains("Tháng 11/2026"));
+        assertTrue(err.contains("Tháng 12/2026"));
+        assertTrue(err.contains("không khớp"));
+    }
+
+    @Test
+    void matchesEquivalentQuarterlyFormatsAndRejectsQuarterOrYearMismatch() {
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("QUARTERLY_2026_Q4", List.of("2026-Q4")));
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("2026-Q4", List.of("Q4/2026")));
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("QUARTERLY_2026_Q2", List.of("Quý 2/2026")));
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("Quý 1 năm 2025", List.of("QUARTERLY_2025_Q1")));
+
+        String wrongQuarter = KpiPeriodValidationHelper.validateSingleCycle("QUARTERLY_2026_Q4", List.of("QUARTERLY_2026_Q3"));
+        assertNotNull(wrongQuarter);
+        assertTrue(wrongQuarter.contains("Quý 3/2026"));
+        assertTrue(wrongQuarter.contains("Quý 4/2026"));
+        assertTrue(wrongQuarter.contains("không khớp"));
+
+        String wrongYear = KpiPeriodValidationHelper.validateSingleCycle("QUARTERLY_2026_Q4", List.of("QUARTERLY_2025_Q4"));
+        assertNotNull(wrongYear);
+        assertTrue(wrongYear.contains("Quý 4/2025"));
+        assertTrue(wrongYear.contains("Quý 4/2026"));
+
+        String multiQuarter = KpiPeriodValidationHelper.validateSingleCycle(
+                "QUARTERLY_2026_Q4",
+                List.of("QUARTERLY_2026_Q3", "QUARTERLY_2026_Q4")
+        );
+        assertNotNull(multiQuarter);
+        assertTrue(multiQuarter.contains("nhiều kỳ"));
+
+        String crossCycle = KpiPeriodValidationHelper.validateSingleCycle("QUARTERLY_2026_Q4", List.of("ANNUAL_2026"));
+        assertNotNull(crossCycle);
+        assertTrue(crossCycle.contains("Năm 2026"));
+        assertTrue(crossCycle.contains("Quý 4/2026"));
+    }
 }
