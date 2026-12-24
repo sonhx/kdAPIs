@@ -50,6 +50,7 @@ public class KpiG210Controller {
     private static final Logger log = LoggerFactory.getLogger(KpiG210Controller.class);
     private static final String TEMPLATE_FILENAME = "mau_g210_gv_co_huu_sv_fte.xlsx";
     private static final Pattern SCHOOL_YEAR_PATTERN = Pattern.compile("(20\\d{2}|19\\d{2})\\s*[-–_/]\\s*(20\\d{2}|19\\d{2})");
+    private static final Pattern ANNUAL_YEAR_PATTERN = Pattern.compile("^(?:ANNUAL[_\\s-]*)?(20\\d{2}|19\\d{2})$", Pattern.CASE_INSENSITIVE);
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -76,11 +77,29 @@ public class KpiG210Controller {
         return y1 + "-" + y2;
     }
 
+    String normalizeAnnualYear(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        Matcher m = ANNUAL_YEAR_PATTERN.matcher(raw.trim());
+        if (!m.matches()) return null;
+        return m.group(1);
+    }
+
+    private String formatPeriodDisplay(String periodCode, String periodValue) {
+        if (periodCode != null && periodCode.toUpperCase(Locale.ROOT).startsWith("ANNUAL_")) {
+            return "Năm " + periodValue;
+        }
+        return "Năm học " + periodValue;
+    }
+
     private String normalizePeriod(String period, String fallbackPeriodCode) {
         if (period != null && !period.trim().isEmpty()) {
             String sy = normalizeSchoolYear(period);
             if (sy != null) {
                 return "SCHOOLYEAR_" + sy;
+            }
+            String yr = normalizeAnnualYear(period);
+            if (yr != null) {
+                return "ANNUAL_" + yr;
             }
             return period.trim().toUpperCase(Locale.ROOT);
         }
@@ -322,7 +341,7 @@ public class KpiG210Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colLecturers = 2, colStudents = 3, colNotes = -1;
+        int colStt = 0, colYear = 1, colLecturers = 2, colStudents = 3, colRatio = 4, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -332,7 +351,7 @@ public class KpiG210Controller {
             for (int c = 0; c < Math.max(row.getLastCellNum(), 0); c++) {
                 String text = normalizeText(getCellString(row.getCell(c), evaluator));
                 if (text.isEmpty() || text.length() > 90) continue;
-                if (text.contains("nam hoc")) {
+                if (text.contains("nam hoc") || text.equals("nam")) {
                     foundYearCol = c;
                 } else if (text.contains("gv") || text.contains("giang vien") || text.contains("sinh vien") || text.contains("sv")) {
                     foundMetricCol = c;
@@ -343,9 +362,10 @@ public class KpiG210Controller {
                 for (int c = 0; c < Math.max(row.getLastCellNum(), 0); c++) {
                     String h = normalizeText(getCellString(row.getCell(c), evaluator));
                     if (h.equals("stt")) colStt = c;
-                    else if (h.contains("nam hoc")) colYear = c;
+                    else if (h.contains("nam hoc") || h.equals("nam")) colYear = c;
                     else if ((h.contains("gv") || h.contains("giang vien")) && !h.contains("ty le") && !h.contains("sv") && !h.contains("sinh vien") && !h.contains("quy doi")) colLecturers = c;
                     else if ((h.contains("sv") || h.contains("sinh vien")) && !h.contains("ty le") && !h.contains("gv") && !h.contains("giang vien") && !h.contains("quy doi")) colStudents = c;
+                    else if (h.contains("ty le") || h.contains("g2.10")) colRatio = c;
                     else if (h.contains("ghi chu")) colNotes = c;
                 }
                 break;
@@ -368,26 +388,48 @@ public class KpiG210Controller {
             String yearRaw = getCellString(row.getCell(colYear), evaluator);
             String lecRaw = getCellString(row.getCell(colLecturers), evaluator);
             String stuRaw = getCellString(row.getCell(colStudents), evaluator);
+            Double directRatioVal = (colRatio >= 0) ? parsePositiveDouble(row.getCell(colRatio), evaluator) : null;
 
-            if (yearRaw.isEmpty() && lecRaw.isEmpty() && stuRaw.isEmpty()) {
+            if (yearRaw.isEmpty() && lecRaw.isEmpty() && stuRaw.isEmpty() && directRatioVal == null) {
                 continue;
             }
             // Skip pre-filled school-year rows with no values entered yet
-            if (lecRaw.isEmpty() && stuRaw.isEmpty()) {
+            if (lecRaw.isEmpty() && stuRaw.isEmpty() && directRatioVal == null) {
                 continue;
             }
 
             String sy = normalizeSchoolYear(yearRaw);
-            if (sy == null) {
-                errors.add("Dòng " + (r + 1) + ": Năm học \"" + yearRaw + "\" không hợp lệ (định dạng chuẩn YYYY-YYYY, vd: 2025-2026).");
+            String annualYr = (sy == null) ? normalizeAnnualYear(yearRaw) : null;
+            if (sy == null && annualYr == null) {
+                errors.add("Dòng " + (r + 1) + ": Năm học / Năm \"" + yearRaw + "\" không hợp lệ (định dạng chuẩn YYYY-YYYY, vd: 2025-2026 hoặc YYYY, vd: 2024).");
+                continue;
+            }
+
+            String periodValue = (sy != null) ? sy : annualYr;
+            String periodCode = (sy != null) ? ("SCHOOLYEAR_" + sy) : ("ANNUAL_" + annualYr);
+            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
+            String label = formatPeriodDisplay(periodCode, periodValue);
+
+            if (lecRaw.isEmpty() && stuRaw.isEmpty()) {
+                order++;
+                Integer stt = parseNonNegativeInt(row.getCell(colStt), evaluator);
+
+                SummaryRecord rec = new SummaryRecord();
+                rec.rowOrder = (stt != null && stt > 0) ? stt : order;
+                rec.periodCode = periodCode;
+                rec.schoolYear = periodValue;
+                rec.fteLecturers = null;
+                rec.fteStudents = null;
+                rec.fteRatio = round4(directRatioVal);
+                rec.studentsPerLecturer = (directRatioVal <= 1.0) ? round2(1.0 / directRatioVal) : null;
+                rec.notes = note;
+                parsedMap.put(periodCode, rec);
                 continue;
             }
 
             Double fteLecturers = parsePositiveDouble(row.getCell(colLecturers), evaluator);
             Double fteStudents = parsePositiveDouble(row.getCell(colStudents), evaluator);
-            String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
-            String label = "Năm học " + sy;
             if (fteLecturers == null || fteLecturers <= 0) {
                 errors.add(label + ": Vui lòng nhập Số GV cơ hữu (FTE GV) hợp lệ (> 0).");
                 continue;
@@ -399,12 +441,11 @@ public class KpiG210Controller {
 
             order++;
             Integer stt = parseNonNegativeInt(row.getCell(colStt), evaluator);
-            String periodCode = "SCHOOLYEAR_" + sy;
 
             SummaryRecord rec = new SummaryRecord();
             rec.rowOrder = (stt != null && stt > 0) ? stt : order;
             rec.periodCode = periodCode;
-            rec.schoolYear = sy;
+            rec.schoolYear = periodValue;
             rec.fteLecturers = round2(fteLecturers);
             rec.fteStudents = round2(fteStudents);
             rec.fteRatio = round4(fteLecturers / fteStudents);
@@ -425,19 +466,41 @@ public class KpiG210Controller {
             String periodParam = payload.optString("period", "").trim();
             String rawSchoolYear = payload.optString("school_year", "").trim();
 
-            String schoolYear = !rawSchoolYear.isEmpty()
-                    ? normalizeSchoolYear(rawSchoolYear)
-                    : normalizeSchoolYear(periodParam);
+            String periodCode = null;
+            String schoolYear = null;
+            if (!rawSchoolYear.isEmpty()) {
+                String sy = normalizeSchoolYear(rawSchoolYear);
+                if (sy != null) {
+                    schoolYear = sy;
+                    periodCode = "SCHOOLYEAR_" + sy;
+                } else {
+                    String yr = normalizeAnnualYear(rawSchoolYear);
+                    if (yr != null) {
+                        schoolYear = yr;
+                        periodCode = "ANNUAL_" + yr;
+                    }
+                }
+            } else {
+                String sy = normalizeSchoolYear(periodParam);
+                if (sy != null) {
+                    schoolYear = sy;
+                    periodCode = "SCHOOLYEAR_" + sy;
+                } else {
+                    String yr = normalizeAnnualYear(periodParam);
+                    if (yr != null) {
+                        schoolYear = yr;
+                        periodCode = "ANNUAL_" + yr;
+                    }
+                }
+            }
 
-            if (schoolYear == null) {
+            if (schoolYear == null || periodCode == null) {
                 res.put("status", "ERROR");
-                res.put("message", "Năm học không hợp lệ. Vui lòng nhập theo định dạng YYYY-YYYY (ví dụ: 2025-2026).");
+                res.put("message", "Kỳ báo cáo / Năm học không hợp lệ. Vui lòng nhập theo định dạng YYYY-YYYY (ví dụ: 2025-2026) hoặc YYYY (ví dụ: 2024).");
                 return jsonBadRequest(res);
             }
 
-            String periodCode = "SCHOOLYEAR_" + schoolYear;
-
-            // Policy 1A: ensure submitted school year matches selected KPI card period
+            // Policy 1A: ensure submitted school year / year matches selected KPI card period
             if (!periodParam.isEmpty()) {
                 String cycleError = KpiPeriodValidationHelper.validateSingleCycle(periodParam, List.of(periodCode));
                 if (cycleError != null) {
@@ -447,13 +510,15 @@ public class KpiG210Controller {
                 }
             }
 
+            boolean hasComponentFields =
+                (payload.has("fte_lecturers") && !payload.isNull("fte_lecturers") && !String.valueOf(payload.opt("fte_lecturers")).trim().isEmpty())
+                || (payload.has("fte_students") && !payload.isNull("fte_students") && !String.valueOf(payload.opt("fte_students")).trim().isEmpty());
+
             Double fteLecturers = parseJsonDouble(payload, "fte_lecturers");
             Double fteStudents = parseJsonDouble(payload, "fte_students");
-
-            if (fteLecturers == null || fteLecturers <= 0 || fteStudents == null || fteStudents <= 0) {
-                res.put("status", "ERROR");
-                res.put("message", "Số liệu G2.10 không hợp lệ: Số GV cơ hữu (FTE GV) > 0 và Tổng số SV (FTE SV) > 0.");
-                return jsonBadRequest(res);
+            Double directRatio = parseJsonDouble(payload, "fte_ratio");
+            if (directRatio == null) {
+                directRatio = parseJsonDouble(payload, "actual_value");
             }
 
             Integer uploadedBy = payload.has("uploaded_by") && !payload.isNull("uploaded_by") ? payload.optInt("uploaded_by") : null;
@@ -463,23 +528,53 @@ public class KpiG210Controller {
             rec.periodCode = periodCode;
             rec.schoolYear = schoolYear;
             rec.rowOrder = 1;
-            rec.fteLecturers = round2(fteLecturers);
-            rec.fteStudents = round2(fteStudents);
-            rec.fteRatio = round4(fteLecturers / fteStudents);
-            rec.studentsPerLecturer = round2(fteStudents / fteLecturers);
             rec.notes = payload.optString("notes", "");
             rec.fileName = null;
             rec.batchId = batchId;
 
-            upsertRecord(rec, "MANUAL_DIRECT", uploadedBy);
-            syncRecordToKpiDataPoints(rec, "MANUAL_DIRECT", null);
+            String sourceMode;
+            if (hasComponentFields) {
+                if (fteLecturers == null || fteLecturers <= 0 || fteStudents == null || fteStudents <= 0) {
+                    res.put("status", "ERROR");
+                    res.put("message", "Số liệu G2.10 không hợp lệ: Số GV cơ hữu (FTE GV) > 0 và Tổng số SV (FTE SV) > 0.");
+                    return jsonBadRequest(res);
+                }
+                rec.fteLecturers = round2(fteLecturers);
+                rec.fteStudents = round2(fteStudents);
+                rec.fteRatio = round4(fteLecturers / fteStudents);
+                rec.studentsPerLecturer = round2(fteStudents / fteLecturers);
+                sourceMode = "MANUAL_DIRECT";
+            } else if (directRatio != null) {
+                if (directRatio <= 0) {
+                    res.put("status", "ERROR");
+                    res.put("message", "Giá trị cuối KPI G2.10 không hợp lệ: Tỷ lệ G2.10 phải lớn hơn 0.");
+                    return jsonBadRequest(res);
+                }
+                rec.fteLecturers = null;
+                rec.fteStudents = null;
+                rec.fteRatio = round4(directRatio);
+                rec.studentsPerLecturer = (directRatio > 0 && directRatio <= 1.0) ? round2(1.0 / directRatio) : null;
+                sourceMode = "MANUAL_FINAL_VALUE";
+            } else {
+                res.put("status", "ERROR");
+                res.put("message", "Vui lòng nhập trực tiếp giá trị cuối (Tỷ lệ G2.10 > 0) hoặc nhập đủ Số GV cơ hữu (FTE GV) > 0 và Tổng số SV (FTE SV) > 0.");
+                return jsonBadRequest(res);
+            }
+
+            upsertRecord(rec, sourceMode, uploadedBy);
+            syncRecordToKpiDataPoints(rec, sourceMode, null);
             invalidateKpiCache();
+
+            String periodLabel = formatPeriodDisplay(rec.periodCode, rec.schoolYear).toLowerCase(Locale.ROOT);
+            String svPerGvSuffix = rec.studentsPerLecturer != null
+                    ? String.format(", ≈ 1 GV : %s SV", formatNumber(rec.studentsPerLecturer))
+                    : "";
 
             JSONObject responsePayload = buildDataResponse(periodCode, true);
             responsePayload.put("status", "SUCCESS");
             responsePayload.put("message", String.format(
-                    "Đã lưu và đồng bộ số liệu KPI G2.10 năm học %s (Tỷ lệ: %.4f, ≈ 1 GV : %s SV).",
-                    rec.schoolYear, rec.fteRatio, formatNumber(rec.studentsPerLecturer)
+                    "Đã lưu và đồng bộ số liệu KPI G2.10 %s (Tỷ lệ: %.4f%s).",
+                    periodLabel, rec.fteRatio, svPerGvSuffix
             ));
             return jsonOk(responsePayload);
         } catch (Exception e) {
@@ -613,16 +708,31 @@ public class KpiG210Controller {
     }
 
     private void syncRecordToKpiDataPoints(SummaryRecord rec, String entrySource, String fileName) {
-        if (rec.fteRatio == null || rec.fteLecturers == null || rec.fteStudents == null) return;
-        String prefix = (fileName != null && !fileName.trim().isEmpty())
-                ? String.format("[Từ tệp \"%s\"]: ", fileName.trim())
-                : "[Nhập trực tiếp]: ";
-        String note = String.format(
-            "%sNăm học %s: GV cơ hữu (FTE) = %s / Tổng SV (FTE) = %s → Tỷ lệ G2.10: %.4f (≈ 1 GV : %s SV).",
-            prefix, rec.schoolYear,
-            formatNumber(rec.fteLecturers), formatNumber(rec.fteStudents),
-            rec.fteRatio, formatNumber(rec.studentsPerLecturer != null ? rec.studentsPerLecturer : 0.0)
-        );
+        if (rec.fteRatio == null) return;
+        String periodDisplay = formatPeriodDisplay(rec.periodCode, rec.schoolYear);
+        String svPerGvSuffix = rec.studentsPerLecturer != null
+                ? String.format(" (≈ 1 GV : %s SV)", formatNumber(rec.studentsPerLecturer))
+                : "";
+        String note;
+        if (rec.fteLecturers == null || rec.fteStudents == null) {
+            String prefix = (fileName != null && !fileName.trim().isEmpty())
+                    ? String.format("[Từ tệp \"%s\"]: ", fileName.trim())
+                    : "[Nhập trực tiếp giá trị cuối]: ";
+            note = String.format(
+                "%s%s: Tỷ lệ G2.10 = %.4f%s.",
+                prefix, periodDisplay, rec.fteRatio, svPerGvSuffix
+            );
+        } else {
+            String prefix = (fileName != null && !fileName.trim().isEmpty())
+                    ? String.format("[Từ tệp \"%s\"]: ", fileName.trim())
+                    : "[Nhập trực tiếp]: ";
+            note = String.format(
+                "%s%s: GV cơ hữu (FTE) = %s / Tổng SV (FTE) = %s → Tỷ lệ G2.10: %.4f%s.",
+                prefix, periodDisplay,
+                formatNumber(rec.fteLecturers), formatNumber(rec.fteStudents),
+                rec.fteRatio, svPerGvSuffix
+            );
+        }
         syncToKpiDataPoints(rec.periodCode, rec.schoolYear, rec.fteRatio, note, entrySource);
     }
 
@@ -644,8 +754,12 @@ public class KpiG210Controller {
             Integer periodId = null;
             try {
                 periodId = jdbcTemplate.queryForObject(
-                    "SELECT TOP 1 period_id FROM dbo.period_instances WHERE cycle_id = 7 AND (period_code = ? OR period_code = ?)",
-                    Integer.class, periodCode, schoolYear
+                    "SELECT TOP 1 pi.period_id " +
+                    "FROM dbo.period_instances pi " +
+                    "LEFT JOIN dbo.kpi_definitions kd ON kd.kpi_id = ? " +
+                    "WHERE pi.period_code = ? OR pi.period_code = ? " +
+                    "ORDER BY CASE WHEN pi.cycle_id = kd.cycle_id THEN 0 ELSE 1 END, pi.period_id DESC",
+                    Integer.class, kpiId, periodCode, schoolYear
                 );
             } catch (Exception ignore) {}
 
@@ -737,17 +851,34 @@ public class KpiG210Controller {
             if (ratio != null && ratio != JSONObject.NULL) {
                 String srcMode = selected.optString("source_mode", "MANUAL_DIRECT");
                 String fileSrc = selected.optString("file_name", "");
-                String prefix = ("EXCEL_UPLOAD".equalsIgnoreCase(srcMode) && !fileSrc.isEmpty())
-                        ? String.format("[Từ \"%s\"]: ", fileSrc)
-                        : "[Nhập trực tiếp]: ";
-                res.put("calc_note", String.format(
-                    "%sNăm học %s có %s GV cơ hữu / %s SV → Tỷ lệ G2.10: %.4f (≈ 1 GV : %s SV).",
-                    prefix, selected.getString("school_year"),
-                    formatNumber(selected.optDouble("fte_lecturers", 0.0)),
-                    formatNumber(selected.optDouble("fte_students", 0.0)),
-                    selected.optDouble("fte_ratio", 0.0),
-                    formatNumber(selected.optDouble("students_per_lecturer", 0.0))
-                ));
+                String periodDisplay = formatPeriodDisplay(selected.getString("period_code"), selected.getString("school_year"));
+                String svPerGvSuffix = (!selected.isNull("students_per_lecturer"))
+                        ? String.format(" (≈ 1 GV : %s SV)", formatNumber(selected.optDouble("students_per_lecturer", 0.0)))
+                        : "";
+                boolean hasComponents = !selected.isNull("fte_lecturers") && !selected.isNull("fte_students");
+                if (hasComponents) {
+                    String prefix = ("EXCEL_UPLOAD".equalsIgnoreCase(srcMode) && !fileSrc.isEmpty())
+                            ? String.format("[Từ \"%s\"]: ", fileSrc)
+                            : "[Nhập trực tiếp]: ";
+                    res.put("calc_note", String.format(
+                        "%s%s có %s GV cơ hữu / %s SV → Tỷ lệ G2.10: %.4f%s.",
+                        prefix, periodDisplay,
+                        formatNumber(selected.optDouble("fte_lecturers", 0.0)),
+                        formatNumber(selected.optDouble("fte_students", 0.0)),
+                        selected.optDouble("fte_ratio", 0.0),
+                        svPerGvSuffix
+                    ));
+                } else {
+                    String prefix = ("EXCEL_UPLOAD".equalsIgnoreCase(srcMode) && !fileSrc.isEmpty())
+                            ? String.format("[Từ \"%s\"]: ", fileSrc)
+                            : "[Nhập trực tiếp giá trị cuối]: ";
+                    res.put("calc_note", String.format(
+                        "%s%s: Tỷ lệ G2.10 = %.4f%s.",
+                        prefix, periodDisplay,
+                        selected.optDouble("fte_ratio", 0.0),
+                        svPerGvSuffix
+                    ));
+                }
             }
         } else {
             res.put("active_row", JSONObject.NULL);

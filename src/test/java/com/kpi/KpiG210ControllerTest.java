@@ -49,8 +49,8 @@ class KpiG210ControllerTest {
         mockMvc = MockMvcBuilders.standaloneSetup(g210Controller).build();
     }
 
-    private Map<String, Object> sampleRow(String periodCode, String sy, double lec, double stu,
-                                          double ratio, double svPerGv, String sourceMode, String fileName) {
+    private Map<String, Object> sampleRow(String periodCode, String sy, Double lec, Double stu,
+                                          Double ratio, Double svPerGv, String sourceMode, String fileName) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", 1L);
         row.put("period_code", periodCode);
@@ -216,5 +216,102 @@ class KpiG210ControllerTest {
                 .andExpect(jsonPath("$.status").value("SUCCESS"))
                 .andExpect(jsonPath("$.deleted_count").value(1))
                 .andExpect(jsonPath("$.active_row", nullValue()));
+    }
+
+    @Test
+    void g210SaveDirectFinalValuePersistsWithoutComponents() throws Exception {
+        // Invalid zero or negative final ratio
+        mockMvc.perform(post("/kpi/g210/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"SCHOOLYEAR_2025-2026\",\"school_year\":\"2025-2026\",\"fte_ratio\":0}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        mockMvc.perform(post("/kpi/g210/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"SCHOOLYEAR_2025-2026\",\"school_year\":\"2025-2026\",\"fte_ratio\":-1}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // Valid direct final value
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_g210_fte_ratio_summary WHERE period_code = ?"), anyString()))
+                .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_g210_fte_ratio_summary ORDER BY")))
+                .thenReturn(List.of(sampleRow("SCHOOLYEAR_2025-2026", "2025-2026", null, null, 0.0334, 29.94, "MANUAL_FINAL_VALUE", "")));
+
+        mockMvc.perform(post("/kpi/g210/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"SCHOOLYEAR_2025-2026\",\"school_year\":\"2025-2026\",\"fte_ratio\":0.0334}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_rate").value(0.0334))
+                .andExpect(jsonPath("$.active_row.fte_lecturers", nullValue()))
+                .andExpect(jsonPath("$.active_row.fte_students", nullValue()))
+                .andExpect(jsonPath("$.active_row.students_per_lecturer").value(29.94))
+                .andExpect(jsonPath("$.active_row.source_mode").value("MANUAL_FINAL_VALUE"));
+
+        verify(jdbcTemplate, atLeastOnce()).update(contains("INSERT INTO dbo.kpi_g210_fte_ratio_summary"), any(PreparedStatementSetter.class));
+        verify(kpiExtendService, atLeastOnce()).invalidateKpisWithAssignmentsCache();
+    }
+
+    @Test
+    void g210SaveDirectFinalValueSupportsAnnualPeriod() throws Exception {
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_g210_fte_ratio_summary WHERE period_code = ?"), anyString()))
+                .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_g210_fte_ratio_summary ORDER BY")))
+                .thenReturn(List.of(sampleRow("ANNUAL_2024", "2024", null, null, 0.04, 25.0, "MANUAL_FINAL_VALUE", "")));
+
+        mockMvc.perform(post("/kpi/g210/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"ANNUAL_2024\",\"school_year\":\"2024\",\"fte_ratio\":0.04}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_period_code").value("ANNUAL_2024"))
+                .andExpect(jsonPath("$.active_rate").value(0.04));
+    }
+
+    @Test
+    void g210UploadAcceptsDirectFinalValueInRatioColumn() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/g210/template"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row row = sheet.getRow(4);
+            row.getCell(1).setCellValue("2025-2026");
+            if (row.getCell(2) != null) row.getCell(2).setBlank();
+            if (row.getCell(3) != null) row.getCell(3).setBlank();
+            if (row.getCell(4) != null) row.removeCell(row.getCell(4));
+            row.createCell(4).setCellValue(0.035);
+            wb.write(out);
+            filledBytes = out.toByteArray();
+        }
+
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_g210_fte_ratio_summary WHERE period_code = ?"), anyString()))
+                .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_g210_fte_ratio_summary ORDER BY")))
+                .thenReturn(List.of(sampleRow("SCHOOLYEAR_2025-2026", "2025-2026", null, null, 0.035, 28.57, "EXCEL_UPLOAD", "mau_g210_gv_co_huu_sv_fte.xlsx")));
+
+        MockMultipartFile file = new MockMultipartFile(
+                "file",
+                "mau_g210_gv_co_huu_sv_fte.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/g210/upload")
+                        .file(file)
+                        .param("period", "SCHOOLYEAR_2025-2026"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.uploaded_count").value(1))
+                .andExpect(jsonPath("$.active_rate").value(0.035))
+                .andExpect(jsonPath("$.active_row.fte_lecturers", nullValue()))
+                .andExpect(jsonPath("$.active_row.fte_students", nullValue()));
     }
 }
