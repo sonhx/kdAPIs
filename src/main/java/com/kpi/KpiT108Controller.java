@@ -2,6 +2,9 @@ package com.kpi;
 
 import jakarta.annotation.PostConstruct;
 import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -15,6 +18,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.math.BigDecimal;
@@ -23,6 +28,8 @@ import java.nio.file.Paths;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.text.Normalizer;
+import java.time.LocalDate;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -31,6 +38,12 @@ import java.util.regex.Pattern;
  * KpiT108Controller - REST endpoints for KPI T1.08
  * - T1.08: "Tỷ lệ SV được cảnh báo học tập đúng hạn" = Số SV được cảnh báo / Tổng SV vi phạm ngưỡng × 100%
  * Chu kỳ: Học kỳ (Semester, cycle_id = 6, e.g. TERM_2025-2026_HK1)
+ *
+ * Strictly enforces single-cycle behavior matching the KPI card:
+ * - Template download returns ONLY 1 data row stamped with the card's term/school year.
+ * - Upload validates BEFORE any DB write that the Excel contains ONLY the card's term
+ *   (rejecting other terms, multiple terms, extra blank cycle rows, duplicates, or invalid values).
+ * - Data lookup with exact_period=true (default) returns ONLY the requested card's term.
  */
 @RestController
 @RequestMapping({"/api/kpi/t108", "/kpi/t108"})
@@ -38,6 +51,8 @@ public class KpiT108Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiT108Controller.class);
     private static final String TEMPLATE_FILENAME = "mau_t108_canh_bao_hoc_tap.xlsx";
+    private static final String[] VALID_SEMESTERS = {"HK1", "HK2", "HK3"};
+    private static final Pattern SCHOOL_YEAR_PATTERN = Pattern.compile("(20\\d{2}|19\\d{2})\\s*[-_–/]\\s*(20\\d{2}|19\\d{2})");
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -50,40 +65,56 @@ public class KpiT108Controller {
         // Table dbo.kpi_t108_academic_warning_data is managed via migration V52.
     }
 
-    private String normalizeSchoolYear(String raw) {
-        if (raw == null) return null;
-        String clean = raw.trim();
-        Matcher m = Pattern.compile("(\\d{4})\\s*[-_–]\\s*(\\d{4})").matcher(clean);
-        if (m.find()) {
-            return m.group(1) + "-" + m.group(2);
-        }
-        return null;
+    static String stripAccentsUpper(String raw) {
+        if (raw == null) return "";
+        return Normalizer.normalize(raw, Normalizer.Form.NFD)
+                .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('Đ', 'D')
+                .replace('đ', 'd')
+                .trim()
+                .replaceAll("\\s+", " ")
+                .toUpperCase(Locale.ROOT);
     }
 
-    private String normalizeSemester(String raw) {
+    String normalizeSchoolYear(String raw) {
         if (raw == null) return null;
-        String clean = raw.trim().toUpperCase();
-        if (clean.isEmpty()) return null;
-        if (clean.matches("^(HK)?1$") || clean.contains("SEMESTER_1") || clean.contains("HỌC KỲ 1") || clean.contains("HOC KY 1")) {
-            return "HK1";
-        }
-        if (clean.matches("^(HK)?2$") || clean.contains("SEMESTER_2") || clean.contains("HỌC KỲ 2") || clean.contains("HOC KY 2")) {
-            return "HK2";
-        }
-        if (clean.matches("^(HK)?3$") || clean.contains("SEMESTER_3") || clean.contains("HỌC KỲ 3") || clean.contains("HOC KY 3")
-                || clean.contains("HÈ") || clean.contains("HE") || clean.contains("SUMMER")) {
+        Matcher m = SCHOOL_YEAR_PATTERN.matcher(raw.trim());
+        if (!m.find()) return null;
+        int y1 = Integer.parseInt(m.group(1));
+        int y2 = Integer.parseInt(m.group(2));
+        if (y2 != y1 + 1) return null;
+        return y1 + "-" + y2;
+    }
+
+    String normalizeSemester(String raw) {
+        if (raw == null) return null;
+        String ascii = stripAccentsUpper(raw);
+        if (ascii.isEmpty()) return null;
+
+        String stripped = ascii
+                .replaceAll("(?:NAM(?:\\s*HOC)?\\s*)?(?:20\\d{2}|19\\d{2})\\s*[-_–/]\\s*(?:20\\d{2}|19\\d{2})", " ")
+                .replaceAll("^TERM[_\\s-]*", "")
+                .replaceAll("[_\\-]+", " ")
+                .trim()
+                .replaceAll("\\s+", " ");
+
+        if (stripped.isEmpty()) return null;
+
+        if (stripped.matches("^(?:(?:HOC\\s*KY|HOC\\s*KI|KY|KI|HK|SEMESTER|SEM)\\s*)?(?:3|III|HE|SUMMER)$")) {
             return "HK3";
         }
-        Matcher m = Pattern.compile("HK\\s*([123])").matcher(clean);
-        if (m.find()) {
-            return "HK" + m.group(1);
+        if (stripped.matches("^(?:(?:HOC\\s*KY|HOC\\s*KI|KY|KI|HK|SEMESTER|SEM)\\s*)?(?:2|II)$")) {
+            return "HK2";
+        }
+        if (stripped.matches("^(?:(?:HOC\\s*KY|HOC\\s*KI|KY|KI|HK|SEMESTER|SEM)\\s*)?(?:1|I)$")) {
+            return "HK1";
         }
         return null;
     }
 
-    private String normalizePeriod(String period, String fallbackPeriodCode) {
+    String normalizePeriod(String period, String fallbackPeriodCode) {
         if (period != null && !period.trim().isEmpty()) {
-            String clean = period.trim().toUpperCase();
+            String clean = period.trim().toUpperCase(Locale.ROOT);
             String sy = normalizeSchoolYear(clean);
             String sem = normalizeSemester(clean);
             if (sy != null && sem != null) {
@@ -97,35 +128,258 @@ public class KpiT108Controller {
             }
             return clean;
         }
-        if (fallbackPeriodCode != null && !fallbackPeriodCode.isEmpty()) {
-            return fallbackPeriodCode;
+        if (fallbackPeriodCode != null && !fallbackPeriodCode.trim().isEmpty()) {
+            return fallbackPeriodCode.trim();
         }
-        return "TERM_2025-2026_HK1";
+        return null;
+    }
+
+    String[] resolveDefaultPtitTermAndYear() {
+        LocalDate now = LocalDate.now();
+        int year = now.getYear();
+        int month = now.getMonthValue();
+        String schoolYear = month >= 9 ? (year + "-" + (year + 1)) : ((year - 1) + "-" + year);
+        String term;
+        if (month >= 2 && month <= 6) {
+            term = "HK2";
+        } else if (month == 7 || month == 8) {
+            term = "HK3";
+        } else {
+            term = "HK1";
+        }
+        return new String[]{term, schoolYear};
+    }
+
+    private String[] resolveTargetTermAndYear(String period) {
+        String[] defaults = resolveDefaultPtitTermAndYear();
+        if (period == null || period.trim().isEmpty()) {
+            return defaults;
+        }
+        String term = normalizeSemester(period);
+        String sy = normalizeSchoolYear(period);
+        return new String[]{
+                term != null ? term : defaults[0],
+                sy != null ? sy : defaults[1]
+        };
+    }
+
+    private boolean isGuideSheet(String name) {
+        if (name == null) return false;
+        String ascii = stripAccentsUpper(name);
+        return ascii.contains("HUONG DAN") || ascii.contains("HUONGDAN") || ascii.contains("GUIDE");
+    }
+
+    private Sheet findDataSheet(Workbook wb) {
+        if (wb == null || wb.getNumberOfSheets() == 0) return null;
+        // 1. Prefer sheets explicitly matching T1.08 / Cảnh báo / Nhập liệu
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String name = wb.getSheetName(i);
+            if (isGuideSheet(name)) continue;
+            String ascii = stripAccentsUpper(name);
+            if (ascii.contains("T1.08") || ascii.contains("T108") || ascii.contains("CANH BAO") || ascii.contains("NHAP LIEU")) {
+                return wb.getSheetAt(i);
+            }
+        }
+        // 2. Fallback to first non-guide sheet
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String name = wb.getSheetName(i);
+            if (!isGuideSheet(name)) {
+                return wb.getSheetAt(i);
+            }
+        }
+        return wb.getSheetAt(0);
+    }
+
+    private boolean isFooterText(String text) {
+        String ascii = stripAccentsUpper(text);
+        return ascii.startsWith("GHI CHU")
+                || ascii.startsWith("LUU Y")
+                || ascii.startsWith("HUONG DAN")
+                || ascii.startsWith("TONG");
+    }
+
+    private int findHeaderRowIndex(Sheet sheet, FormulaEvaluator evaluator) {
+        for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            int lastCell = Math.max(row.getLastCellNum(), 0);
+            for (int c = 0; c < lastCell; c++) {
+                String ascii = stripAccentsUpper(getCellString(row.getCell(c), evaluator));
+                if (ascii.contains("HOC KY") || ascii.contains("HOC KI") || ascii.contains("NAM HOC")) {
+                    return r;
+                }
+            }
+        }
+        return 4; // Standard Row 5 (0-based 4)
+    }
+
+    private byte[] adaptTemplateToSingleTerm(byte[] rawBytes, String targetTerm, String targetSchoolYear) throws Exception {
+        try (InputStream is = new ByteArrayInputStream(rawBytes);
+             Workbook workbook = WorkbookFactory.create(is);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+            Sheet sheet = findDataSheet(workbook);
+            if (sheet != null) {
+                int headerRowIdx = findHeaderRowIndex(sheet, evaluator);
+                int colStt = 0;
+                int colSemester = 1;
+                int colYear = 2;
+                int colViolating = 3;
+                int colWarned = 4;
+
+                Row headerRow = sheet.getRow(headerRowIdx);
+                if (headerRow != null) {
+                    int lastCell = Math.max(headerRow.getLastCellNum(), 0);
+                    for (int c = 0; c < lastCell; c++) {
+                        String val = stripAccentsUpper(getCellString(headerRow.getCell(c), evaluator));
+                        if (val.contains("STT")) colStt = c;
+                        else if (val.contains("HOC KY") || val.contains("HOC KI")) colSemester = c;
+                        else if (val.contains("NAM HOC")) colYear = c;
+                        else if (val.contains("VI PHAM") || val.contains("NGUONG")) colViolating = c;
+                        else if ((val.contains("DUOC CANH BAO") || val.contains("CANH BAO DUNG HAN")) && !val.contains("TY LE") && !val.contains("%")) colWarned = c;
+                    }
+                }
+
+                int firstDataRowIdx = headerRowIdx + 1;
+                Row dataRow = sheet.getRow(firstDataRowIdx);
+                if (dataRow == null) {
+                    dataRow = sheet.createRow(firstDataRowIdx);
+                }
+
+                Cell sttCell = dataRow.getCell(colStt) != null ? dataRow.getCell(colStt) : dataRow.createCell(colStt);
+                sttCell.setCellValue(1);
+
+                Cell semCell = dataRow.getCell(colSemester) != null ? dataRow.getCell(colSemester) : dataRow.createCell(colSemester);
+                semCell.setCellValue(targetTerm);
+
+                Cell yearCell = dataRow.getCell(colYear) != null ? dataRow.getCell(colYear) : dataRow.createCell(colYear);
+                yearCell.setCellValue(targetSchoolYear);
+
+                Cell violatingCell = dataRow.getCell(colViolating);
+                if (violatingCell != null) violatingCell.setBlank();
+
+                Cell warnedCell = dataRow.getCell(colWarned);
+                if (warnedCell != null) warnedCell.setBlank();
+
+                // Remove any merged regions located below firstDataRowIdx
+                for (int i = sheet.getNumMergedRegions() - 1; i >= 0; i--) {
+                    CellRangeAddress region = sheet.getMergedRegion(i);
+                    if (region.getFirstRow() > firstDataRowIdx) {
+                        sheet.removeMergedRegion(i);
+                    }
+                }
+
+                // Strictly remove all rows below firstDataRowIdx
+                for (int r = sheet.getLastRowNum(); r > firstDataRowIdx; r--) {
+                    Row extra = sheet.getRow(r);
+                    if (extra != null) {
+                        sheet.removeRow(extra);
+                    }
+                }
+            }
+
+            workbook.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private byte[] buildFallbackWorkbook(String targetTerm, String targetSchoolYear) throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet ws = wb.createSheet("Nhập liệu T1.08");
+            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
+            ws.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            ws.addMergedRegion(new CellRangeAddress(1, 1, 0, 6));
+            ws.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI T1.08 — TỶ LỆ SINH VIÊN ĐƯỢC CẢNH BÁO HỌC TẬP ĐÚNG HẠN");
+            ws.addMergedRegion(new CellRangeAddress(2, 2, 0, 6));
+            ws.createRow(2).createCell(0).setCellValue("Công thức: T1.08 = (Số SV được cảnh báo đúng hạn / Tổng SV vi phạm ngưỡng) × 100%");
+
+            Row hdr = ws.createRow(4);
+            String[] headers = {
+                    "STT", "Học kỳ", "Năm học",
+                    "Tổng SV vi phạm ngưỡng\n(người)",
+                    "Số SV được cảnh báo đúng hạn\n(người)",
+                    "Tỷ lệ T1.08 (%)",
+                    "Kiểm tra"
+            };
+            for (int i = 0; i < headers.length; i++) {
+                hdr.createCell(i).setCellValue(headers[i]);
+            }
+
+            Row row = ws.createRow(5);
+            row.createCell(0).setCellValue(1);
+            row.createCell(1).setCellValue(targetTerm);
+            row.createCell(2).setCellValue(targetSchoolYear);
+            row.createCell(3);
+            row.createCell(4);
+            row.createCell(5).setCellFormula(
+                    "IF(OR(D6=\"\",E6=\"\"),\"\",IF(OR(NOT(ISNUMBER(D6)),NOT(ISNUMBER(E6)),D6<0,E6<0,D6<>INT(D6),E6<>INT(E6),E6>D6),\"\",IF(D6=0,100,ROUND(E6/D6*100,2))))"
+            );
+            row.createCell(6).setCellFormula(
+                    "IF(AND(D6=\"\",E6=\"\"),\"\",IF(OR(D6=\"\",E6=\"\"),\"Lỗi: Thiếu số liệu\",IF(OR(NOT(ISNUMBER(D6)),NOT(ISNUMBER(E6)),D6<0,E6<0,D6<>INT(D6),E6<>INT(E6)),\"Lỗi: Phải là số nguyên >= 0\",IF(E6>D6,\"Lỗi: E > D (vượt tổng SV vi phạm)\",\"OK\"))))"
+            );
+
+            DataValidationHelper dvHelper = ws.getDataValidationHelper();
+            DataValidationConstraint semConstraint = dvHelper.createExplicitListConstraint(VALID_SEMESTERS);
+            CellRangeAddressList semRange = new CellRangeAddressList(5, 5, 1, 1);
+            DataValidation semValidation = dvHelper.createValidation(semConstraint, semRange);
+            semValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+            semValidation.setShowErrorBox(true);
+            semValidation.createErrorBox("Học kỳ không hợp lệ", "Vui lòng chọn đúng Học kỳ trong danh sách: HK1, HK2 hoặc HK3.");
+            ws.addValidationData(semValidation);
+
+            Sheet guide = wb.createSheet("Huongdan");
+            guide.setColumnWidth(0, 22000);
+            String[] guideLines = {
+                    "HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG",
+                    "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.08",
+                    "Quy tắc kỳ báo cáo: Mỗi tệp Excel chỉ được khai báo duy nhất 1 dòng dữ liệu khớp với học kỳ đang chọn trên thẻ KPI.",
+                    "Hệ thống sẽ từ chối tải lên nếu tệp chứa học kỳ khác, nhiều học kỳ, dòng thừa của học kỳ khác hoặc dữ liệu trùng lặp."
+            };
+            for (int i = 0; i < guideLines.length; i++) {
+                guide.createRow(i).createCell(0).setCellValue(guideLines[i]);
+            }
+
+            wb.write(out);
+            return out.toByteArray();
+        }
     }
 
     // -------------------------------------------------------------------------
     // 1. GET /kpi/t108/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "period", required = false) String period) {
         try {
+            String[] target = resolveTargetTermAndYear(period);
+            String targetTerm = target[0];
+            String targetSchoolYear = target[1];
+
+            byte[] rawBytes = null;
             String[] possiblePaths = {
                 "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
+                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + TEMPLATE_FILENAME,
                 "public/templates/" + TEMPLATE_FILENAME
             };
 
             for (String p : possiblePaths) {
                 File f = new File(p);
                 if (f.exists() && f.canRead()) {
-                    byte[] data = Files.readAllBytes(Paths.get(p));
-                    HttpHeaders headers = new HttpHeaders();
-                    headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-                    headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
-                    headers.setContentLength(data.length);
-                    return ResponseEntity.ok().headers(headers).body(data);
+                    rawBytes = Files.readAllBytes(Paths.get(p));
+                    break;
                 }
             }
-            return ResponseEntity.notFound().build();
+
+            byte[] outputBytes = rawBytes != null
+                    ? adaptTemplateToSingleTerm(rawBytes, targetTerm, targetSchoolYear)
+                    : buildFallbackWorkbook(targetTerm, targetSchoolYear);
+
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.setContentLength(outputBytes.length);
+            return ResponseEntity.ok().headers(headers).body(outputBytes);
         } catch (Exception e) {
             log.error("Error downloading T1.08 template", e);
             return ResponseEntity.internalServerError().build();
@@ -139,6 +393,7 @@ public class KpiT108Controller {
     public ResponseEntity<String> uploadAcademicWarningData(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "period_code", required = false) String periodCodeParam,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
 
         JSONObject result = new JSONObject();
@@ -150,12 +405,20 @@ public class KpiT108Controller {
         }
 
         String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
+        String lowerName = originalFilename.toLowerCase(Locale.ROOT);
+        if (!lowerName.endsWith(".xlsx") && !lowerName.endsWith(".xls")) {
+            result.put("status", "ERROR");
+            result.put("message", "Chỉ hỗ trợ định dạng tệp Excel (.xlsx hoặc .xls).");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        String effectivePeriodParam = (period != null && !period.isBlank()) ? period : periodCodeParam;
 
         try (InputStream is = file.getInputStream();
              Workbook workbook = WorkbookFactory.create(is)) {
 
             FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
-            Sheet sheet = workbook.getNumberOfSheets() > 0 ? workbook.getSheetAt(0) : null;
+            Sheet sheet = findDataSheet(workbook);
 
             if (sheet == null) {
                 result.put("status", "ERROR");
@@ -164,47 +427,32 @@ public class KpiT108Controller {
             }
 
             // Locate header row (contains "Học kỳ" or "Năm học")
-            int headerRowIdx = -1;
+            int headerRowIdx = findHeaderRowIndex(sheet, evaluator);
             int colStt = 0;
             int colSemester = 1;
             int colYear = 2;
             int colViolating = 3;
             int colWarned = 4;
-            int colDeadline = 7;
+            int colDeadline = -1;
             int colNotes = -1;
 
-            for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
-                Row row = sheet.getRow(r);
-                if (row == null) continue;
-                boolean foundHeader = false;
-                for (int c = 0; c < row.getLastCellNum(); c++) {
-                    String val = getCellString(row.getCell(c), evaluator).toLowerCase();
-                    if (val.contains("học kỳ") || val.contains("hoc ky") || val.contains("năm học")) {
-                        headerRowIdx = r;
-                        foundHeader = true;
-                        break;
-                    }
-                }
-                if (foundHeader) {
-                    for (int c = 0; c < row.getLastCellNum(); c++) {
-                        String val = getCellString(row.getCell(c), evaluator).toLowerCase();
-                        if (val.contains("stt")) colStt = c;
-                        else if (val.contains("học kỳ") || val.contains("hoc ky")) colSemester = c;
-                        else if (val.contains("năm học") || val.contains("nam hoc")) colYear = c;
-                        else if (val.contains("vi phạm") || val.contains("ngưỡng")) colViolating = c;
-                        else if ((val.contains("được cảnh báo") || val.contains("cảnh báo đúng hạn")) && !val.contains("tỷ lệ") && !val.contains("%")) colWarned = c;
-                        else if (val.contains("đợt") || val.contains("ngày ban hành")) colDeadline = c;
-                        else if (val.contains("ghi chú") || val.contains("minh chứng")) colNotes = c;
-                    }
-                    break;
+            Row hdrRow = sheet.getRow(headerRowIdx);
+            if (hdrRow != null) {
+                int lastCell = Math.max(hdrRow.getLastCellNum(), 0);
+                for (int c = 0; c < lastCell; c++) {
+                    String val = stripAccentsUpper(getCellString(hdrRow.getCell(c), evaluator));
+                    if (val.contains("STT")) colStt = c;
+                    else if (val.contains("HOC KY") || val.contains("HOC KI")) colSemester = c;
+                    else if (val.contains("NAM HOC")) colYear = c;
+                    else if (val.contains("VI PHAM") || val.contains("NGUONG")) colViolating = c;
+                    else if ((val.contains("DUOC CANH BAO") || val.contains("CANH BAO DUNG HAN")) && !val.contains("TY LE") && !val.contains("%")) colWarned = c;
+                    else if (val.contains("DOT") || val.contains("NGAY BAN HANH")) colDeadline = c;
+                    else if (val.contains("GHI CHU") || val.contains("MINH CHUNG")) colNotes = c;
                 }
             }
 
-            if (headerRowIdx < 0) {
-                headerRowIdx = 4; // Fallback to row 5 (0-based 4)
-            }
-
-            List<WarningRow> parsedRows = new ArrayList<>();
+            Set<String> allDeclaredPeriods = new LinkedHashSet<>();
+            Map<String, WarningRow> parsedByPeriod = new LinkedHashMap<>();
             List<String> validationErrors = new ArrayList<>();
             String batchId = UUID.randomUUID().toString();
 
@@ -212,40 +460,68 @@ public class KpiT108Controller {
                 Row row = sheet.getRow(r);
                 if (row == null) continue;
 
+                int excelRowNum = r + 1;
                 String sttRaw = getCellString(row.getCell(colStt), evaluator);
                 String semRaw = getCellString(row.getCell(colSemester), evaluator);
                 String yearRaw = getCellString(row.getCell(colYear), evaluator);
 
-                if (sttRaw.toLowerCase().startsWith("ghi chú") || semRaw.toLowerCase().startsWith("ghi chú")) {
+                if (isFooterText(sttRaw) || isFooterText(semRaw)) {
                     break;
-                }
-
-                String semester = normalizeSemester(semRaw);
-                String schoolYear = normalizeSchoolYear(yearRaw);
-                if (semester == null || schoolYear == null) {
-                    continue;
                 }
 
                 String violatingStr = getCellString(row.getCell(colViolating), evaluator);
                 String warnedStr = getCellString(row.getCell(colWarned), evaluator);
 
-                // Skip rows where both numeric inputs are blank
-                if (violatingStr.isEmpty() && warnedStr.isEmpty()) {
+                // Skip completely blank rows
+                if (semRaw.isEmpty() && yearRaw.isEmpty() && violatingStr.isEmpty() && warnedStr.isEmpty()) {
+                    continue;
+                }
+
+                boolean hasNumericInput = !violatingStr.isEmpty() || !warnedStr.isEmpty();
+                String semester = normalizeSemester(semRaw);
+                String schoolYear = normalizeSchoolYear(yearRaw);
+
+                if (semester == null || schoolYear == null) {
+                    if (semester == null) {
+                        validationErrors.add("Dòng " + excelRowNum + ": Học kỳ \"" + (semRaw.isEmpty() ? "(trống)" : semRaw)
+                                + "\" không hợp lệ (chỉ chấp nhận HK1, HK2 hoặc HK3).");
+                    }
+                    if (schoolYear == null) {
+                        validationErrors.add("Dòng " + excelRowNum + ": Năm học \"" + (yearRaw.isEmpty() ? "(trống)" : yearRaw)
+                                + "\" không hợp lệ (định dạng chuẩn YYYY-YYYY, ví dụ: 2025-2026).");
+                    }
+                    continue;
+                }
+
+                String periodCode = "TERM_" + schoolYear + "_" + semester;
+                allDeclaredPeriods.add(periodCode);
+
+                // Extra blank rows with a valid cycle are still recorded in allDeclaredPeriods
+                // so Policy 1A rejects files containing other school terms.
+                if (!hasNumericInput) {
+                    continue;
+                }
+
+                if (parsedByPeriod.containsKey(periodCode)) {
+                    validationErrors.add("Dòng " + excelRowNum + ": Học kỳ " + semester + " (" + schoolYear
+                            + ") bị trùng lặp trong tệp Excel.");
                     continue;
                 }
 
                 Integer violatingVal = parseNonNegativeInt(row.getCell(colViolating), evaluator);
                 Integer warnedVal = parseNonNegativeInt(row.getCell(colWarned), evaluator);
                 Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
-                String deadlineNote = getCellString(row.getCell(colDeadline), evaluator);
+                String deadlineNote = colDeadline >= 0 ? getCellString(row.getCell(colDeadline), evaluator) : "";
                 String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
                 if (violatingVal == null || warnedVal == null) {
-                    validationErrors.add(semester + " (" + schoolYear + "): Số liệu SV vi phạm ngưỡng hoặc SV được cảnh báo không hợp lệ.");
+                    validationErrors.add("Dòng " + excelRowNum + " (" + semester + " " + schoolYear
+                            + "): Số liệu SV vi phạm ngưỡng hoặc SV được cảnh báo phải là số nguyên không âm.");
                     continue;
                 }
                 if (warnedVal > violatingVal) {
-                    validationErrors.add(semester + " (" + schoolYear + "): Số SV được cảnh báo (" + warnedVal + ") không được vượt quá Tổng SV vi phạm ngưỡng (" + violatingVal + ").");
+                    validationErrors.add("Dòng " + excelRowNum + " (" + semester + " " + schoolYear
+                            + "): Số SV được cảnh báo (" + warnedVal + ") không được vượt quá Tổng SV vi phạm ngưỡng (" + violatingVal + ").");
                     continue;
                 }
 
@@ -254,10 +530,10 @@ public class KpiT108Controller {
                         : Math.round(((double) warnedVal / violatingVal) * 10000.0) / 100.0;
 
                 WarningRow wr = new WarningRow();
-                wr.rowOrder = sttVal != null ? sttVal : (parsedRows.size() + 1);
+                wr.rowOrder = sttVal != null ? sttVal : (parsedByPeriod.size() + 1);
                 wr.semester = semester;
                 wr.schoolYear = schoolYear;
-                wr.periodCode = "TERM_" + schoolYear + "_" + semester;
+                wr.periodCode = periodCode;
                 wr.thresholdViolatingStudents = violatingVal;
                 wr.warnedStudents = warnedVal;
                 wr.warningRate = warningRate;
@@ -266,9 +542,10 @@ public class KpiT108Controller {
                 wr.notes = notes;
                 wr.fileName = originalFilename;
                 wr.batchId = batchId;
-                parsedRows.add(wr);
+                parsedByPeriod.put(periodCode, wr);
             }
 
+            // Validation order strictly BEFORE any database write:
             if (!validationErrors.isEmpty()) {
                 result.put("status", "ERROR");
                 result.put("message", String.join(" ", validationErrors));
@@ -276,22 +553,20 @@ public class KpiT108Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            if (parsedRows.isEmpty()) {
-                result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel.");
-                return ResponseEntity.badRequest().body(result.toString());
-            }
-
-            Set<String> filePeriods = new LinkedHashSet<>();
-            for (WarningRow wr : parsedRows) {
-                filePeriods.add(wr.periodCode);
-            }
-            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, filePeriods);
+            String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(effectivePeriodParam, allDeclaredPeriods);
             if (periodMismatchErr != null) {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
             }
+
+            if (parsedByPeriod.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            List<WarningRow> parsedRows = new ArrayList<>(parsedByPeriod.values());
 
             for (WarningRow wr : parsedRows) {
                 jdbcTemplate.update("DELETE FROM dbo.kpi_t108_academic_warning_data WHERE period_code = ?", wr.periodCode);
@@ -328,7 +603,7 @@ public class KpiT108Controller {
                 }
             });
 
-            // Sync each uploaded semester to kpi_data_points
+            // Sync uploaded semester to kpi_data_points
             for (WarningRow wr : parsedRows) {
                 String t108Note = String.format(
                     "[Từ tệp \"%s\"]: %s (%s) có %,d / %,d SV vi phạm ngưỡng được cảnh báo đúng hạn → Tỷ lệ T1.08: %.2f%%.",
@@ -343,8 +618,8 @@ public class KpiT108Controller {
                 } catch (Exception ignore) {}
             }
 
-            String targetPeriod = normalizePeriod(period, parsedRows.get(parsedRows.size() - 1).periodCode);
-            JSONObject responsePayload = buildDataResponse(targetPeriod);
+            String targetPeriod = normalizePeriod(effectivePeriodParam, parsedRows.get(parsedRows.size() - 1).periodCode);
+            JSONObject responsePayload = buildDataResponse(targetPeriod, true);
             responsePayload.put("status", "SUCCESS");
             responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI T1.08 thành công (" + parsedRows.size() + " học kỳ).");
             responsePayload.put("uploaded_count", parsedRows.size());
@@ -364,12 +639,13 @@ public class KpiT108Controller {
     // -------------------------------------------------------------------------
     // 3. GET /kpi/t108/data
     // -------------------------------------------------------------------------
-    @GetMapping("/data")
+    @GetMapping(value = "/data", produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> getAcademicWarningData(
-            @RequestParam(value = "period", required = false) String period) {
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "exact_period", required = false, defaultValue = "true") boolean exactPeriod) {
         try {
-            String normalizedPeriod = normalizePeriod(period, null);
-            JSONObject response = buildDataResponse(normalizedPeriod);
+            String targetPeriod = normalizePeriod(period, null);
+            JSONObject response = buildDataResponse(targetPeriod, exactPeriod && targetPeriod != null);
             response.put("status", "SUCCESS");
             return ResponseEntity.ok(response.toString());
         } catch (Exception e) {
@@ -381,16 +657,18 @@ public class KpiT108Controller {
         }
     }
 
-    private JSONObject buildDataResponse(String targetPeriod) {
+    private JSONObject buildDataResponse(String targetPeriod, boolean exactOnly) {
         JSONObject res = new JSONObject();
         res.put("kpi_code", "T1.08");
-        res.put("active_period", targetPeriod);
+        res.put("active_period", targetPeriod != null ? targetPeriod : JSONObject.NULL);
 
         List<Map<String, Object>> dbRows = jdbcTemplate.queryForList(
             "SELECT id, period_code, semester, school_year, row_order, threshold_violating_students, warned_students, " +
             "warning_rate, warning_deadline_note, validation_status, notes, file_name, batch_id, uploaded_at " +
             "FROM dbo.kpi_t108_academic_warning_data ORDER BY school_year ASC, semester ASC"
         );
+
+        String targetCanonical = targetPeriod != null ? KpiPeriodValidationHelper.canonicalKey(targetPeriod) : "";
 
         JSONArray rowsArr = new JSONArray();
         JSONObject activeRow = null;
@@ -400,10 +678,19 @@ public class KpiT108Controller {
         String latestBatchId = null;
 
         for (Map<String, Object> row : dbRows) {
-            JSONObject jo = new JSONObject();
             String pCode = Objects.toString(row.get("period_code"), "");
             String sem = Objects.toString(row.get("semester"), "");
             String sy = Objects.toString(row.get("school_year"), "");
+            boolean isMatch = targetPeriod != null && (
+                    pCode.equalsIgnoreCase(targetPeriod)
+                    || (!targetCanonical.isEmpty() && targetCanonical.equals(KpiPeriodValidationHelper.canonicalKey(pCode)))
+            );
+
+            if (exactOnly && !isMatch) {
+                continue;
+            }
+
+            JSONObject jo = new JSONObject();
             int violating = row.get("threshold_violating_students") != null ? ((Number) row.get("threshold_violating_students")).intValue() : 0;
             int warned = row.get("warned_students") != null ? ((Number) row.get("warned_students")).intValue() : 0;
             double rate = row.get("warning_rate") != null ? ((Number) row.get("warning_rate")).doubleValue() : 0.0;
@@ -424,7 +711,7 @@ public class KpiT108Controller {
             jo.put("uploaded_at", row.get("uploaded_at") != null ? row.get("uploaded_at").toString() : "");
             rowsArr.put(jo);
 
-            if (pCode.equalsIgnoreCase(targetPeriod)) {
+            if (isMatch) {
                 activeRow = jo;
             }
             latestRow = jo;
@@ -433,7 +720,7 @@ public class KpiT108Controller {
             latestBatchId = jo.optString("batch_id", null);
         }
 
-        JSONObject selected = activeRow != null ? activeRow : latestRow;
+        JSONObject selected = activeRow != null ? activeRow : (exactOnly ? null : latestRow);
         res.put("rows", rowsArr);
         if (selected != null) {
             double activeRate = selected.getDouble("warning_rate");
@@ -449,13 +736,22 @@ public class KpiT108Controller {
                 selected.getInt("threshold_violating_students"),
                 activeRate
             ));
+            String selectedFileName = selected.optString("file_name", "");
+            String selectedUploadedAt = selected.optString("uploaded_at", "");
+            String selectedBatchId = selected.optString("batch_id", "");
+            if (!selectedFileName.isEmpty()) res.put("file_name", selectedFileName);
+            if (!selectedUploadedAt.isEmpty()) res.put("uploaded_at", selectedUploadedAt);
+            if (!selectedBatchId.isEmpty()) res.put("batch_id", selectedBatchId);
         } else {
+            res.put("active_row", JSONObject.NULL);
+            res.put("active_period_code", targetPeriod != null ? targetPeriod : JSONObject.NULL);
             res.put("active_rate", JSONObject.NULL);
+            if (!exactOnly) {
+                if (latestFileName != null && !latestFileName.isEmpty()) res.put("file_name", latestFileName);
+                if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
+                if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
+            }
         }
-
-        if (latestFileName != null && !latestFileName.isEmpty()) res.put("file_name", latestFileName);
-        if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
-        if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
 
         return res;
     }
@@ -531,8 +827,8 @@ public class KpiT108Controller {
             if (cv == null) return null;
             if (cv.getCellType() == CellType.NUMERIC) {
                 double d = cv.getNumberValue();
-                if (d < 0) return null;
-                return (int) Math.round(d);
+                if (d < 0 || d != Math.floor(d)) return null;
+                return (int) d;
             }
             if (cv.getCellType() == CellType.STRING) {
                 String s = cv.getStringValue().replaceAll("[,\\s]", "").trim();

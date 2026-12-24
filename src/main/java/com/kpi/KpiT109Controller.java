@@ -16,6 +16,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -26,6 +27,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.text.Normalizer;
+import java.time.LocalDate;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -59,6 +61,16 @@ public class KpiT109Controller {
         return m.find() ? (m.group(1) + "-" + m.group(2)) : null;
     }
 
+    private String resolveTemplateSchoolYear(String period) {
+        String sy = normalizeSchoolYear(period);
+        if (sy != null) {
+            return sy;
+        }
+        LocalDate now = LocalDate.now();
+        int y = now.getYear();
+        return now.getMonthValue() >= 9 ? (y + "-" + (y + 1)) : ((y - 1) + "-" + y);
+    }
+
     private String normalizePeriod(String period, String fallbackPeriodCode) {
         if (period != null && !period.trim().isEmpty()) {
             String sy = normalizeSchoolYear(period);
@@ -70,7 +82,7 @@ public class KpiT109Controller {
         if (fallbackPeriodCode != null && !fallbackPeriodCode.isEmpty()) {
             return fallbackPeriodCode;
         }
-        return "SCHOOLYEAR_2025-2026";
+        return "SCHOOLYEAR_" + resolveTemplateSchoolYear(null);
     }
 
     private String normalizeText(String s) {
@@ -87,24 +99,93 @@ public class KpiT109Controller {
     // 1. GET /kpi/t109/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(@RequestParam(value = "period", required = false) String period) {
         try {
+            String targetSchoolYear = resolveTemplateSchoolYear(period);
             String[] possiblePaths = {
                 "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
+                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + TEMPLATE_FILENAME,
                 "public/templates/" + TEMPLATE_FILENAME
             };
             for (String p : possiblePaths) {
                 File f = new File(p);
                 if (f.exists() && f.canRead()) {
                     byte[] data = Files.readAllBytes(Paths.get(p));
-                    return buildXlsxDownloadResponse(data);
+                    byte[] adapted = adaptTemplateBytesToSingleSchoolYear(data, targetSchoolYear);
+                    return buildXlsxDownloadResponse(adapted);
                 }
             }
-            byte[] dynamicData = buildFallbackWorkbook();
+            byte[] dynamicData = buildFallbackWorkbook(targetSchoolYear);
             return buildXlsxDownloadResponse(dynamicData);
         } catch (Exception e) {
             log.error("Error downloading T1.09 template", e);
             return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] adaptTemplateBytesToSingleSchoolYear(byte[] rawBytes, String targetSchoolYear) throws Exception {
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(rawBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            FormulaEvaluator evaluator = wb.getCreationHelper().createFormulaEvaluator();
+            Sheet dataSheet = findDataSheet(wb);
+            if (dataSheet != null) {
+                int headerRowIdx = -1;
+                int colStt = 0;
+                int colYear = 1;
+                for (int r = 0; r <= Math.min(12, dataSheet.getLastRowNum()); r++) {
+                    Row row = dataSheet.getRow(r);
+                    if (row == null) continue;
+                    int foundYearCol = -1;
+                    int foundMetricCol = -1;
+                    for (int c = 0; c < row.getLastCellNum(); c++) {
+                        String text = normalizeText(getCellString(row.getCell(c), evaluator));
+                        if (text.isEmpty() || text.length() > 80) continue;
+                        if (text.contains("nam hoc")) {
+                            foundYearCol = c;
+                        } else if (text.contains("de tai") || text.contains("cong trinh") || text.contains("nckh") || text.contains("tong")) {
+                            foundMetricCol = c;
+                        }
+                    }
+                    if (foundYearCol >= 0 && foundMetricCol >= 0) {
+                        headerRowIdx = r;
+                        for (int c = 0; c < row.getLastCellNum(); c++) {
+                            String h = normalizeText(getCellString(row.getCell(c), evaluator));
+                            if (h.equals("stt")) colStt = c;
+                            else if (h.contains("nam hoc")) colYear = c;
+                        }
+                        break;
+                    }
+                }
+                if (headerRowIdx < 0) headerRowIdx = 3;
+
+                int dataRowIdx = headerRowIdx + 1;
+                Row dataRow = dataSheet.getRow(dataRowIdx);
+                if (dataRow == null) dataRow = dataSheet.createRow(dataRowIdx);
+
+                Cell sttCell = dataRow.getCell(colStt);
+                if (sttCell == null) sttCell = dataRow.createCell(colStt);
+                sttCell.setCellValue(1);
+
+                Cell yearCell = dataRow.getCell(colYear);
+                if (yearCell == null) yearCell = dataRow.createCell(colYear);
+                yearCell.setCellValue(targetSchoolYear);
+
+                for (int i = dataSheet.getNumMergedRegions() - 1; i >= 0; i--) {
+                    CellRangeAddress region = dataSheet.getMergedRegion(i);
+                    if (region != null && region.getFirstRow() > dataRowIdx) {
+                        dataSheet.removeMergedRegion(i);
+                    }
+                }
+
+                for (int r = dataSheet.getLastRowNum(); r > dataRowIdx; r--) {
+                    Row extra = dataSheet.getRow(r);
+                    if (extra != null) {
+                        dataSheet.removeRow(extra);
+                    }
+                }
+            }
+            wb.write(out);
+            return out.toByteArray();
         }
     }
 
@@ -116,13 +197,13 @@ public class KpiT109Controller {
         return ResponseEntity.ok().headers(headers).body(data);
     }
 
-    private byte[] buildFallbackWorkbook() throws Exception {
+    private byte[] buildFallbackWorkbook(String targetSchoolYear) throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
-
             XSSFSheet sheet = wb.createSheet("T1.09 - SV tham gia NCKH");
             sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
-            sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI T1.09 - TY LE SV THAM GIA NCKH");
+            sheet.createRow(0).createCell(0).setCellValue("HOC VIEN CONG NGHE BUU CHINH VIEN THONG");
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
+            sheet.createRow(1).createCell(0).setCellValue("Bieu mau nhap lieu KPI T1.09 - TY LE SV THAM GIA NCKH");
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT", "Nam hoc (*)", "So SV co de tai hoac cong trinh NCKH (*)",
@@ -131,23 +212,21 @@ public class KpiT109Controller {
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
             }
-            for (int i = 0; i < years.length; i++) {
-                int rIdx = 4 + i;
-                Row r = sheet.createRow(rIdx);
-                r.createCell(0).setCellValue(i + 1);
-                r.createCell(1).setCellValue(years[i]);
-                int excelRow = rIdx + 1;
-                r.createCell(4).setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
-                );
-            }
 
-            XSSFSheet info = wb.createSheet("Huong dan");
+            Row r = sheet.createRow(4);
+            r.createCell(0).setCellValue(1);
+            r.createCell(1).setCellValue(targetSchoolYear);
+            r.createCell(4).setCellFormula(
+                "IF(AND(ISNUMBER(D5),D5>0,ISNUMBER(C5)),ROUND(C5/D5*100,2),\"\")"
+            );
+
+            XSSFSheet info = wb.createSheet("Huongdan");
             info.setColumnWidth(0, 24000);
             String[] lines = {
                 "HUONG DAN SU DUNG BIEU MAU KPI T1.09 (P. QLKHCN & HTQT - CHU KY NAM HOC)",
-                "1. Nhap day du So SV co de tai hoac cong trinh NCKH va Tong so SV (> 0) theo tung nam hoc.",
-                "2. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI T1.09."
+                "1. Moi tep Excel chi khai bao dung 1 nam hoc khop voi the KPI dang chon.",
+                "2. Nhap day du So SV co de tai hoac cong trinh NCKH (>= 0) va Tong so SV (> 0) cho nam hoc do.",
+                "3. Tai len file Excel de he thong tu dong tinh ty le % va dong bo KPI T1.09."
             };
             for (int i = 0; i < lines.length; i++) {
                 info.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -158,10 +237,28 @@ public class KpiT109Controller {
         }
     }
 
+    private ResponseEntity<String> jsonOk(JSONObject body) {
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(body.toString());
+    }
+
+    private ResponseEntity<String> jsonBadRequest(JSONObject body) {
+        return ResponseEntity.badRequest()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(body.toString());
+    }
+
+    private ResponseEntity<String> jsonServerError(JSONObject body) {
+        return ResponseEntity.internalServerError()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(body.toString());
+    }
+
     // -------------------------------------------------------------------------
     // 2. POST /kpi/t109/upload
     // -------------------------------------------------------------------------
-    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> uploadExcel(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
@@ -171,7 +268,7 @@ public class KpiT109Controller {
             if (file == null || file.isEmpty()) {
                 result.put("status", "ERROR");
                 result.put("message", "Vui lòng chọn tệp Excel (.xlsx) hợp lệ.");
-                return ResponseEntity.badRequest().body(result.toString());
+                return jsonBadRequest(result);
             }
 
             String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
@@ -186,7 +283,7 @@ public class KpiT109Controller {
                 if (dataSheet == null) {
                     result.put("status", "ERROR");
                     result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho KPI T1.09.");
-                    return ResponseEntity.badRequest().body(result.toString());
+                    return jsonBadRequest(result);
                 }
                 parseSheet(dataSheet, evaluator, parsedMap, validationErrors);
             }
@@ -195,20 +292,20 @@ public class KpiT109Controller {
                 result.put("status", "ERROR");
                 result.put("message", String.join(" ", validationErrors));
                 result.put("errors", new JSONArray(validationErrors));
-                return ResponseEntity.badRequest().body(result.toString());
+                return jsonBadRequest(result);
             }
 
             if (parsedMap.isEmpty()) {
                 result.put("status", "ERROR");
                 result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong tệp Excel KPI T1.09.");
-                return ResponseEntity.badRequest().body(result.toString());
+                return jsonBadRequest(result);
             }
 
             String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(period, parsedMap.keySet());
             if (periodMismatchErr != null) {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
-                return ResponseEntity.badRequest().body(result.toString());
+                return jsonBadRequest(result);
             }
 
             String lastPeriodCode = null;
@@ -230,12 +327,12 @@ public class KpiT109Controller {
             responsePayload.put("batch_id", batchId);
             responsePayload.put("file_name", originalFilename);
 
-            return ResponseEntity.ok(responsePayload.toString());
+            return jsonOk(responsePayload);
         } catch (Exception e) {
             log.error("Error processing T1.09 Excel upload", e);
             result.put("status", "ERROR");
             result.put("message", "Lỗi đọc tệp Excel: " + e.getMessage());
-            return ResponseEntity.badRequest().body(result.toString());
+            return jsonBadRequest(result);
         }
     }
 
@@ -340,14 +437,14 @@ public class KpiT109Controller {
     // -------------------------------------------------------------------------
     // 3. POST /kpi/t109/save (Quick Manual Entry)
     // -------------------------------------------------------------------------
-    @PostMapping("/save")
+    @PostMapping(value = "/save", produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> saveManual(@RequestBody String body) {
         JSONObject res = new JSONObject();
         try {
             JSONObject payload = new JSONObject(body);
             String periodCode = normalizePeriod(payload.optString("period", ""), null);
             String sy = normalizeSchoolYear(periodCode);
-            String schoolYear = sy != null ? sy : "2025-2026";
+            String schoolYear = sy != null ? sy : resolveTemplateSchoolYear(null);
 
             Integer totalStudents = payload.has("total_students") && !payload.isNull("total_students") && !payload.optString("total_students").isBlank()
                     ? payload.optInt("total_students", -1) : null;
@@ -357,7 +454,7 @@ public class KpiT109Controller {
             if (totalStudents == null || totalStudents <= 0 || researchStudents == null || researchStudents < 0 || researchStudents > totalStudents) {
                 res.put("status", "ERROR");
                 res.put("message", "Số liệu T1.09 không hợp lệ: Tổng số SV > 0 và 0 ≤ Số SV có đề tài hoặc công trình NCKH ≤ Tổng số SV.");
-                return ResponseEntity.badRequest().body(res.toString());
+                return jsonBadRequest(res);
             }
 
             Integer uploadedBy = payload.has("uploaded_by") && !payload.isNull("uploaded_by") ? payload.optInt("uploaded_by") : null;
@@ -381,38 +478,40 @@ public class KpiT109Controller {
             JSONObject responsePayload = buildDataResponse(periodCode);
             responsePayload.put("status", "SUCCESS");
             responsePayload.put("message", "Đã lưu và đồng bộ số liệu KPI T1.09 thành công.");
-            return ResponseEntity.ok(responsePayload.toString());
+            return jsonOk(responsePayload);
         } catch (Exception e) {
             log.error("Error saving manual T1.09 data", e);
             res.put("status", "ERROR");
             res.put("message", "Lỗi lưu số liệu T1.09: " + e.getMessage());
-            return ResponseEntity.badRequest().body(res.toString());
+            return jsonBadRequest(res);
         }
     }
 
     // -------------------------------------------------------------------------
     // 4. GET /kpi/t109/data
     // -------------------------------------------------------------------------
-    @GetMapping("/data")
-    public ResponseEntity<String> getData(@RequestParam(value = "period", required = false) String period) {
+    @GetMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> getData(
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "exact_period", required = false) Boolean exactPeriod) {
         try {
             String normalizedPeriod = normalizePeriod(period, null);
             JSONObject response = buildDataResponse(normalizedPeriod);
             response.put("status", "SUCCESS");
-            return ResponseEntity.ok(response.toString());
+            return jsonOk(response);
         } catch (Exception e) {
             log.error("Error fetching T1.09 data", e);
             JSONObject err = new JSONObject();
             err.put("status", "ERROR");
             err.put("message", "Lỗi tải dữ liệu T1.09: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(err.toString());
+            return jsonServerError(err);
         }
     }
 
     // -------------------------------------------------------------------------
     // 5. DELETE /kpi/t109/data
     // -------------------------------------------------------------------------
-    @DeleteMapping("/data")
+    @DeleteMapping(value = "/data", produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> deleteData(@RequestParam(value = "period", required = false) String period) {
         JSONObject res = new JSONObject();
         try {
@@ -421,12 +520,12 @@ public class KpiT109Controller {
             res.put("status", "SUCCESS");
             res.put("deleted", deleted);
             res.put("period_code", normalizedPeriod);
-            return ResponseEntity.ok(res.toString());
+            return jsonOk(res);
         } catch (Exception e) {
             log.error("Error deleting T1.09 data", e);
             res.put("status", "ERROR");
             res.put("message", "Lỗi xóa dữ liệu T1.09: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(res.toString());
+            return jsonServerError(res);
         }
     }
 
@@ -543,27 +642,41 @@ public class KpiT109Controller {
         JSONObject res = new JSONObject();
         res.put("kpi_code", "T1.09");
         res.put("active_period", targetPeriod);
+        res.put("active_period_code", targetPeriod);
 
-        List<Map<String, Object>> dbRows = jdbcTemplate.queryForList(
-            "SELECT id, period_code, school_year, row_order, research_students, total_students, research_rate, " +
-            "source_mode, validation_status, notes, file_name, batch_id, uploaded_at " +
-            "FROM dbo.kpi_t109_student_research_summary ORDER BY school_year ASC"
-        );
+        String targetSchoolYear = normalizeSchoolYear(targetPeriod);
+        List<Map<String, Object>> dbRows;
+        if (targetSchoolYear != null) {
+            dbRows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 id, period_code, school_year, row_order, research_students, total_students, research_rate, " +
+                "source_mode, validation_status, notes, file_name, batch_id, uploaded_at " +
+                "FROM dbo.kpi_t109_student_research_summary " +
+                "WHERE period_code = ? OR school_year = ? " +
+                "ORDER BY updated_at DESC, id DESC",
+                targetPeriod, targetSchoolYear
+            );
+        } else {
+            dbRows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 id, period_code, school_year, row_order, research_students, total_students, research_rate, " +
+                "source_mode, validation_status, notes, file_name, batch_id, uploaded_at " +
+                "FROM dbo.kpi_t109_student_research_summary " +
+                "WHERE period_code = ? " +
+                "ORDER BY updated_at DESC, id DESC",
+                targetPeriod
+            );
+        }
 
         JSONArray rowsArr = new JSONArray();
         JSONObject activeRow = null;
-        JSONObject latestRow = null;
-        String latestFileName = null;
-        String latestUploadedAt = null;
-        String latestBatchId = null;
 
-        for (Map<String, Object> row : dbRows) {
+        if (!dbRows.isEmpty()) {
+            Map<String, Object> row = dbRows.get(0);
             JSONObject jo = new JSONObject();
-            String pCode = Objects.toString(row.get("period_code"), "");
+            String pCode = Objects.toString(row.get("period_code"), targetPeriod);
             jo.put("id", row.get("id"));
             jo.put("period_code", pCode);
-            jo.put("school_year", Objects.toString(row.get("school_year"), ""));
-            jo.put("row_order", row.get("row_order"));
+            jo.put("school_year", Objects.toString(row.get("school_year"), targetSchoolYear != null ? targetSchoolYear : ""));
+            jo.put("row_order", 1);
 
             putNullableInt(jo, "research_students", row.get("research_students"));
             putNullableInt(jo, "total_students", row.get("total_students"));
@@ -576,41 +689,37 @@ public class KpiT109Controller {
             jo.put("batch_id", Objects.toString(row.get("batch_id"), ""));
             jo.put("uploaded_at", row.get("uploaded_at") != null ? row.get("uploaded_at").toString() : "");
             rowsArr.put(jo);
-
-            if (pCode.equalsIgnoreCase(targetPeriod)) {
-                activeRow = jo;
-            }
-            latestRow = jo;
-            latestFileName = jo.optString("file_name", null);
-            latestUploadedAt = jo.optString("uploaded_at", null);
-            latestBatchId = jo.optString("batch_id", null);
+            activeRow = jo;
         }
 
-        JSONObject selected = activeRow != null ? activeRow : latestRow;
         res.put("rows", rowsArr);
 
-        if (selected != null) {
-            Object rate = selected.opt("research_rate");
-            res.put("active_row", selected);
-            res.put("active_period_code", selected.getString("period_code"));
+        if (activeRow != null) {
+            Object rate = activeRow.opt("research_rate");
+            res.put("active_row", activeRow);
+            res.put("active_period_code", activeRow.getString("period_code"));
             res.put("active_rate", rate != null ? rate : JSONObject.NULL);
 
             if (rate != null && rate != JSONObject.NULL) {
-                String fileSrc = selected.optString("file_name", "Excel");
+                String fileSrc = activeRow.optString("file_name", "Excel");
                 res.put("calc_note", String.format(
                     "[Từ \"%s\"]: Năm học %s có %,d / %,d SV có đề tài hoặc công trình NCKH → Tỷ lệ T1.09: %.2f%%.",
-                    fileSrc, selected.getString("school_year"),
-                    selected.optInt("research_students", 0), selected.optInt("total_students", 0),
-                    selected.optDouble("research_rate", 0.0)
+                    fileSrc, activeRow.getString("school_year"),
+                    activeRow.optInt("research_students", 0), activeRow.optInt("total_students", 0),
+                    activeRow.optDouble("research_rate", 0.0)
                 ));
             }
+
+            String fileName = activeRow.optString("file_name", null);
+            String uploadedAt = activeRow.optString("uploaded_at", null);
+            String batchId = activeRow.optString("batch_id", null);
+            if (fileName != null && !fileName.isEmpty()) res.put("file_name", fileName);
+            if (uploadedAt != null && !uploadedAt.isEmpty()) res.put("uploaded_at", uploadedAt);
+            if (batchId != null && !batchId.isEmpty()) res.put("batch_id", batchId);
         } else {
+            res.put("active_row", JSONObject.NULL);
             res.put("active_rate", JSONObject.NULL);
         }
-
-        if (latestFileName != null && !latestFileName.isEmpty()) res.put("file_name", latestFileName);
-        if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
-        if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
 
         return res;
     }

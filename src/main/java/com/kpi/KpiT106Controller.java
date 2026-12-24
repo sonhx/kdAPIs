@@ -2,6 +2,8 @@ package com.kpi;
 
 import jakarta.annotation.PostConstruct;
 import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -17,10 +19,14 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -28,14 +34,28 @@ import java.util.regex.Pattern;
 /**
  * KpiT106Controller - REST endpoints for KPI T1.06
  * "Tỷ lệ học phần được đánh giá CLO đầy đủ"
- * Chu kỳ: Học kỳ (Semester, e.g. SEMESTER_1_2025-2026, SEMESTER_2_2024-2025)
+ *
+ * Short form (default, LONG_FORM = false):
+ *   - Single school-wide value per semester: Học kỳ, Năm học, Số học phần có CLO đánh giá, Tổng học phần
+ *   - Template: mau_t106_danh_gia_clo.xlsx (sheets: "T1.06 - Danh gia CLO", "Huongdan")
+ *   - Table: dbo.kpi_t106_clo_summary
+ *   - Chu kỳ: Học kỳ (Semester, cycle_id = 6, e.g. TERM_2025-2026_HK1)
+ *
+ * Long form (flag long_form=true or LONG_FORM = true):
+ *   - Preserved per-course CLO assessment form using dbo.kpi_t106_clo_assessment_data
  */
 @RestController
 @RequestMapping({"/api/kpi/t106", "/kpi/t106"})
+@CrossOrigin(origins = "*")
 public class KpiT106Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiT106Controller.class);
 
+    // Feature flag: set to true to re-enable the detailed per-course T1.06 long form by default
+    private static final boolean LONG_FORM = false;
+
+    private static final String T106_TEMPLATE_FILENAME = "mau_t106_danh_gia_clo.xlsx";
+    private static final String[] VALID_SEMESTERS = { "HK1", "HK2", "HK3" };
     private static final String[] VALID_ASSESSMENT_STATUSES = {
         "Day du", "Chua day du"
     };
@@ -43,14 +63,100 @@ public class KpiT106Controller {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired(required = false)
+    private kpiExtend kpiExtendService;
+
     @PostConstruct
     public void initTable() {
-        // Table dbo.kpi_t106_clo_assessment_data and course codes are managed via migrations.
-        // Startup DDL execution bypassed to prevent database lock contention.
+        // Tables dbo.kpi_t106_clo_summary (V105) and dbo.kpi_t106_clo_assessment_data (V25)
+        // are managed via SQL migrations. Startup DDL bypassed to prevent lock contention.
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers: Vietnamese normalization & period parsing
+    // -------------------------------------------------------------------------
+    private static String stripAccentsUpper(String raw) {
+        if (raw == null) return "";
+        String normalized = Normalizer.normalize(raw, Normalizer.Form.NFD)
+                .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('Đ', 'D')
+                .replace('đ', 'd');
+        return normalized.trim().replaceAll("\\s+", " ").toUpperCase(Locale.ROOT);
+    }
+
+    String normalizeSchoolYear(String raw) {
+        if (raw == null) return null;
+        Matcher m = Pattern.compile("(20\\d{2}|19\\d{2})\\s*[-_–/]\\s*(20\\d{2}|19\\d{2})").matcher(raw.trim());
+        if (!m.find()) return null;
+        int y1 = Integer.parseInt(m.group(1));
+        int y2 = Integer.parseInt(m.group(2));
+        if (y2 != y1 + 1) return null;
+        return y1 + "-" + y2;
+    }
+
+    String normalizeSemester(String raw) {
+        if (raw == null) return null;
+        String ascii = stripAccentsUpper(raw);
+        if (ascii.isEmpty()) return null;
+
+        String stripped = ascii
+                .replaceAll("(?:NAM(?:\\s*HOC)?\\s*)?(?:20\\d{2}|19\\d{2})\\s*[-_–/]\\s*(?:20\\d{2}|19\\d{2})", " ")
+                .replaceAll("^TERM[_\\s-]*", "")
+                .replaceAll("[_\\-]+", " ")
+                .trim()
+                .replaceAll("\\s+", " ");
+
+        if (stripped.isEmpty()) return null;
+
+        if (stripped.matches("^(?:(?:HOC\\s*KY|HOC\\s*KI|KY|KI|HK|SEMESTER|SEM)\\s*)?(?:3|III|HE|SUMMER)$")) {
+            return "HK3";
+        }
+        if (stripped.matches("^(?:(?:HOC\\s*KY|HOC\\s*KI|KY|KI|HK|SEMESTER|SEM)\\s*)?(?:2|II)$")) {
+            return "HK2";
+        }
+        if (stripped.matches("^(?:(?:HOC\\s*KY|HOC\\s*KI|KY|KI|HK|SEMESTER|SEM)\\s*)?(?:1|I)$")) {
+            return "HK1";
+        }
+
+        return null;
+    }
+
+    private String normalizeTermPeriod(String period, String fallbackPeriodCode) {
+        if (period != null && !period.trim().isEmpty()) {
+            String clean = period.trim().toUpperCase(Locale.ROOT);
+            String sy = normalizeSchoolYear(clean);
+            String sem = normalizeSemester(clean);
+            if (sy != null && sem != null) {
+                return "TERM_" + sy + "_" + sem;
+            }
+            if (clean.startsWith("TERM_") || clean.startsWith("SEMESTER_")) {
+                return clean;
+            }
+            if (sy != null) {
+                return "TERM_" + sy + "_HK1";
+            }
+            return clean;
+        }
+        if (fallbackPeriodCode != null && !fallbackPeriodCode.isEmpty()) {
+            return fallbackPeriodCode;
+        }
+        return "TERM_2025-2026_HK1";
+    }
+
+    private String[] extractSemesterAndYear(String periodCode) {
+        String sem = normalizeSemester(periodCode);
+        String sy = normalizeSchoolYear(periodCode);
+        return new String[] { sem != null ? sem : "HK1", sy != null ? sy : "2025-2026" };
+    }
+
+    private String toLegacySemesterCode(String termPeriodCode) {
+        String[] parts = extractSemesterAndYear(termPeriodCode);
+        String semNum = parts[0].replace("HK", "");
+        return "SEMESTER_" + semNum + "_" + parts[1];
     }
 
     /**
-     * Standardize period string to SEMESTER_X_YYYY-YYYY or similar
+     * Standardize period string to SEMESTER_X_YYYY-YYYY (used by preserved long form)
      */
     private String normalizePeriod(String period) {
         if (period == null || period.trim().isEmpty()) {
@@ -58,20 +164,17 @@ public class KpiT106Controller {
         }
         String clean = period.trim();
 
-        // 1. Check format: TERM_2025-2026_HK3 or TERM_2025-2026_HK1
         Matcher mTermHk = Pattern.compile("(?i)TERM[\\s_]*(20\\d\\d)[-_](20\\d\\d)[\\s_]*HK([123]|he|summer)").matcher(clean);
         if (mTermHk.find()) {
             return "SEMESTER_" + mTermHk.group(3).toUpperCase() + "_" + mTermHk.group(1) + "-" + mTermHk.group(2);
         }
 
-        // 2. Check format: SEMESTER_1_2024-2025 or HK1_2024-2025 or HocKy_1_2024-2025
         Matcher mSem = Pattern.compile("(?i)(?:SEMESTER|HK|Hoc[\\s_]*Ky)[\\s_]*([123]|he|summer)[\\s_]*[-_]?\\s*(20\\d\\d)[-_](20\\d\\d)").matcher(clean);
         if (mSem.find()) {
             String semNum = mSem.group(1).toUpperCase();
             return "SEMESTER_" + semNum + "_" + mSem.group(2) + "-" + mSem.group(3);
         }
 
-        // 3. Vietnamese: Hoc ky 3 nam 2025-2026
         Matcher mVn = Pattern.compile("(?i)H[ọo]c\\s*k[ỳy]\\s*([123]|h[èe])\\s*(?:n[ăa]m\\s*)?(20\\d\\d)(?:[-_](20\\d\\d))?").matcher(clean);
         if (mVn.find()) {
             String semNum = mVn.group(1).toUpperCase();
@@ -80,13 +183,11 @@ public class KpiT106Controller {
             return "SEMESTER_" + semNum + "_" + y1 + "-" + y2;
         }
 
-        // Check format with school year only: 2024-2025
         Matcher mSy = Pattern.compile("(20\\d\\d)[-_](20\\d\\d)").matcher(clean);
         if (mSy.find()) {
             return "SEMESTER_1_" + mSy.group(1) + "-" + mSy.group(2);
         }
 
-        // Single year format: 2025
         Matcher mYr = Pattern.compile("(20\\d\\d)").matcher(clean);
         if (mYr.find()) {
             int y = Integer.parseInt(mYr.group(1));
@@ -96,14 +197,116 @@ public class KpiT106Controller {
         return clean;
     }
 
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] data, String filename) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
+        headers.setContentLength(data.length);
+        return ResponseEntity.ok().headers(headers).body(data);
+    }
+
     // -------------------------------------------------------------------------
     // 1. GET /kpi/t106/template
-    //    Build and return an Excel file pre-filled with all active courses from training_programs.
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
+        boolean useLongForm = LONG_FORM || longForm;
+        if (useLongForm) {
+            return downloadLongFormTemplate();
+        }
+        return downloadShortFormTemplate();
+    }
+
+    private ResponseEntity<byte[]> downloadShortFormTemplate() {
         try {
-            // Get latest list of courses joined with training_programs, ensuring course_code is never null
+            String[] possiblePaths = {
+                    "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + T106_TEMPLATE_FILENAME,
+                    "public/templates/" + T106_TEMPLATE_FILENAME
+            };
+            for (String p : possiblePaths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    byte[] data = Files.readAllBytes(Paths.get(p));
+                    return buildXlsxDownloadResponse(data, T106_TEMPLATE_FILENAME);
+                }
+            }
+            byte[] fallback = buildShortFallbackWorkbook();
+            return buildXlsxDownloadResponse(fallback, T106_TEMPLATE_FILENAME);
+        } catch (Exception e) {
+            log.error("Error generating T1.06 short-form template", e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] buildShortFallbackWorkbook() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            String[][] semesters = {
+                    { "1", "HK1", "2024-2025" }, { "2", "HK2", "2024-2025" },
+                    { "3", "HK1", "2025-2026" }, { "4", "HK2", "2025-2026" }, { "5", "HK3", "2025-2026" },
+                    { "6", "HK1", "2026-2027" }, { "7", "HK2", "2026-2027" }, { "8", "HK3", "2026-2027" }
+            };
+
+            XSSFSheet sheet = wb.createSheet("T1.06 - Danh gia CLO");
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI T1.06 — TỶ LỆ HỌC PHẦN ĐƯỢC ĐÁNH GIÁ CLO ĐẦY ĐỦ");
+
+            Row hdr = sheet.createRow(3);
+            String[] headers = {
+                    "STT", "Học kỳ (*)", "Năm học (*)",
+                    "Số học phần có CLO đánh giá (*)", "Tổng học phần (*)", "Tỷ lệ T1.06 (%)"
+            };
+            for (int i = 0; i < headers.length; i++) {
+                hdr.createCell(i).setCellValue(headers[i]);
+            }
+
+            for (int i = 0; i < semesters.length; i++) {
+                int rIdx = 4 + i;
+                Row r = sheet.createRow(rIdx);
+                r.createCell(0).setCellValue(Integer.parseInt(semesters[i][0]));
+                r.createCell(1).setCellValue(semesters[i][1]);
+                r.createCell(2).setCellValue(semesters[i][2]);
+                int excelRow = rIdx + 1;
+                r.createCell(5).setCellFormula(
+                        "IF(AND(ISNUMBER(E" + excelRow + "),E" + excelRow + ">0,ISNUMBER(D" + excelRow + ")),ROUND(D" + excelRow + "/E" + excelRow + "*100,2),\"\")"
+                );
+            }
+
+            // Strict dropdown validation on Học kỳ (*) column (Col B, rows 5..12)
+            DataValidationHelper dvHelper = sheet.getDataValidationHelper();
+            DataValidationConstraint semConstraint = dvHelper.createExplicitListConstraint(VALID_SEMESTERS);
+            CellRangeAddressList semRange = new CellRangeAddressList(4, 4 + semesters.length - 1, 1, 1);
+            DataValidation semValidation = dvHelper.createValidation(semConstraint, semRange);
+            semValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+            semValidation.setShowErrorBox(true);
+            semValidation.createErrorBox("Học kỳ không hợp lệ", "Vui lòng chọn đúng Học kỳ trong danh sách: HK1, HK2 hoặc HK3.");
+            semValidation.setShowPromptBox(true);
+            semValidation.createPromptBox("Chọn Học kỳ", "Chỉ chọn HK1, HK2 hoặc HK3.");
+            sheet.addValidationData(semValidation);
+
+            XSSFSheet info = wb.createSheet("Huongdan");
+            info.setColumnWidth(0, 24000);
+            String[] lines = {
+                    "HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG",
+                    "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.06 — TỶ LỆ HỌC PHẦN ĐƯỢC ĐÁNH GIÁ CLO ĐẦY ĐỦ",
+                    "1. Nhập Số học phần có CLO đánh giá và Tổng học phần theo Học kỳ (HK1, HK2, HK3) và Năm học (YYYY-YYYY) tại sheet 'T1.06 - Danh gia CLO'.",
+                    "2. Mỗi tệp Excel chỉ được khai báo dữ liệu cho đúng 1 học kỳ khớp với kỳ đang chọn trên thẻ KPI.",
+                    "3. Công thức: T1.06 (%) = (Số học phần có CLO đánh giá / Tổng học phần) × 100%."
+            };
+            for (int i = 0; i < lines.length; i++) {
+                info.createRow(i).createCell(0).setCellValue(lines[i]);
+            }
+
+            wb.setActiveSheet(0);
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private ResponseEntity<byte[]> downloadLongFormTemplate() {
+        try {
             List<Map<String, Object>> courses = jdbcTemplate.queryForList(
                 "SELECT c.id AS course_id, " +
                 "       COALESCE(NULLIF(RTRIM(LTRIM(c.course_code)), ''), CONCAT('HP', RIGHT(CONCAT('0000', c.id), 5))) AS course_code, " +
@@ -116,8 +319,118 @@ public class KpiT106Controller {
 
             try (XSSFWorkbook workbook = new XSSFWorkbook()) {
 
-                // Instructions sheet
-                XSSFSheet infoSheet = workbook.createSheet("Huong dan");
+                // Data sheet (first / active sheet)
+                XSSFSheet dataSheet = workbook.createSheet("Danh sach CLO Hoc phan");
+                dataSheet.setColumnWidth(0, 3500);
+                dataSheet.setColumnWidth(1, 4500);
+                dataSheet.setColumnWidth(2, 14000);
+                dataSheet.setColumnWidth(3, 3000);
+                dataSheet.setColumnWidth(4, 12000);
+                dataSheet.setColumnWidth(5, 7000);
+                dataSheet.setColumnWidth(6, 4000);
+                dataSheet.setColumnWidth(7, 5000);
+                dataSheet.setColumnWidth(8, 7000);
+                dataSheet.setColumnWidth(9, 8000);
+
+                XSSFCellStyle headerStyle = workbook.createCellStyle();
+                XSSFFont headerFont = workbook.createFont();
+                headerFont.setBold(true);
+                headerFont.setFontHeightInPoints((short) 11);
+                headerFont.setColor(IndexedColors.WHITE.getIndex());
+                headerStyle.setFont(headerFont);
+                headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 16, (byte) 100, (byte) 190}, null));
+                headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+                headerStyle.setAlignment(HorizontalAlignment.CENTER);
+                headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+                headerStyle.setBorderBottom(BorderStyle.THIN);
+                headerStyle.setBorderRight(BorderStyle.THIN);
+
+                XSSFCellStyle lockedStyle = workbook.createCellStyle();
+                lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 245, (byte) 247, (byte) 250}, null));
+                lockedStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+                lockedStyle.setBorderBottom(BorderStyle.THIN);
+                lockedStyle.setBorderRight(BorderStyle.THIN);
+
+                XSSFCellStyle lockedCenterStyle = workbook.createCellStyle();
+                lockedCenterStyle.cloneStyleFrom(lockedStyle);
+                lockedCenterStyle.setAlignment(HorizontalAlignment.CENTER);
+
+                XSSFCellStyle editStyle = workbook.createCellStyle();
+                editStyle.setBorderBottom(BorderStyle.THIN);
+                editStyle.setBorderRight(BorderStyle.THIN);
+
+                XSSFCellStyle editCenterStyle = workbook.createCellStyle();
+                editCenterStyle.cloneStyleFrom(editStyle);
+                editCenterStyle.setAlignment(HorizontalAlignment.CENTER);
+
+                Row headerRow = dataSheet.createRow(0);
+                headerRow.setHeightInPoints(26);
+                String[] headers = {
+                    "ID HP", "Ma hoc phan", "Ten hoc phan", "So TC", "Chuong trinh dao tao",
+                    "Danh gia CLO day du?", "Tong so CLO", "So CLO da danh gia", "Hinh thuc danh gia",
+                    "Giang vien / Bo mon"
+                };
+                for (int col = 0; col < headers.length; col++) {
+                    Cell cell = headerRow.createCell(col);
+                    cell.setCellValue(headers[col]);
+                    cell.setCellStyle(headerStyle);
+                }
+
+                for (int i = 0; i < courses.size(); i++) {
+                    Map<String, Object> crs = courses.get(i);
+                    Row row = dataSheet.createRow(i + 1);
+                    row.setHeightInPoints(20);
+
+                    Cell idCell = row.createCell(0);
+                    idCell.setCellValue(crs.get("course_id") != null ? Long.parseLong(crs.get("course_id").toString()) : 0L);
+                    idCell.setCellStyle(lockedCenterStyle);
+
+                    Cell codeCell = row.createCell(1);
+                    codeCell.setCellValue(crs.get("course_code") != null ? crs.get("course_code").toString() : "");
+                    codeCell.setCellStyle(lockedCenterStyle);
+
+                    Cell nameCell = row.createCell(2);
+                    nameCell.setCellValue(crs.get("course_name") != null ? crs.get("course_name").toString() : "");
+                    nameCell.setCellStyle(lockedStyle);
+
+                    Cell credCell = row.createCell(3);
+                    credCell.setCellValue(crs.get("credits") != null ? crs.get("credits").toString() : "");
+                    credCell.setCellStyle(lockedCenterStyle);
+
+                    Cell progCell = row.createCell(4);
+                    String progName = crs.get("program_name") != null ? crs.get("program_name").toString() : "";
+                    String progCode = crs.get("program_code") != null ? "[" + crs.get("program_code") + "] " : "";
+                    progCell.setCellValue(progCode + progName);
+                    progCell.setCellStyle(lockedStyle);
+
+                    for (int col = 5; col <= 7; col++) {
+                        Cell c = row.createCell(col);
+                        c.setCellValue("");
+                        c.setCellStyle(editCenterStyle);
+                    }
+                    for (int col = 8; col <= 9; col++) {
+                        Cell c = row.createCell(col);
+                        c.setCellValue("");
+                        c.setCellStyle(editStyle);
+                    }
+                }
+
+                if (!courses.isEmpty()) {
+                    XSSFDataValidationHelper dvHelper = new XSSFDataValidationHelper(dataSheet);
+                    XSSFDataValidationConstraint dvConstraint = (XSSFDataValidationConstraint)
+                        dvHelper.createExplicitListConstraint(VALID_ASSESSMENT_STATUSES);
+                    org.apache.poi.ss.util.CellRangeAddressList addressList =
+                        new org.apache.poi.ss.util.CellRangeAddressList(1, courses.size(), 5, 5);
+                    XSSFDataValidation validation = (XSSFDataValidation)
+                        dvHelper.createValidation(dvConstraint, addressList);
+                    validation.setShowErrorBox(false);
+                    dataSheet.addValidationData(validation);
+                }
+
+                dataSheet.createFreezePane(0, 1);
+
+                // Instructions sheet (last sheet)
+                XSSFSheet infoSheet = workbook.createSheet("Huongdan");
                 infoSheet.setColumnWidth(0, 16000);
                 String[] instructions = {
                     "HUONG DAN SU DUNG FILE MAU T1.06 - TY LE HOC PHAN DUOC DANH GIA CLO DAY DU",
@@ -140,164 +453,21 @@ public class KpiT106Controller {
                     c.setCellValue(instructions[i]);
                 }
 
-                // Data sheet
-                XSSFSheet dataSheet = workbook.createSheet("Danh sach CLO Hoc phan");
-                dataSheet.setColumnWidth(0, 3500);  // ID
-                dataSheet.setColumnWidth(1, 4500);  // Ma HP
-                dataSheet.setColumnWidth(2, 14000); // Ten HP
-                dataSheet.setColumnWidth(3, 3000);  // Tin chi
-                dataSheet.setColumnWidth(4, 12000); // CTDT
-                dataSheet.setColumnWidth(5, 7000);  // Danh gia day du?
-                dataSheet.setColumnWidth(6, 4000);  // Tong so CLO
-                dataSheet.setColumnWidth(7, 5000);  // So CLO da danh gia
-                dataSheet.setColumnWidth(8, 7000);  // Hinh thuc
-                dataSheet.setColumnWidth(9, 8000);  // Giang vien / Bo mon
-
-                // Header styles
-                XSSFCellStyle headerStyle = workbook.createCellStyle();
-                XSSFFont headerFont = workbook.createFont();
-                headerFont.setBold(true);
-                headerFont.setFontHeightInPoints((short) 11);
-                headerFont.setColor(IndexedColors.WHITE.getIndex());
-                headerStyle.setFont(headerFont);
-                headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 16, (byte) 100, (byte) 190}, null));
-                headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-                headerStyle.setAlignment(HorizontalAlignment.CENTER);
-                headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
-                headerStyle.setBorderBottom(BorderStyle.THIN);
-                headerStyle.setBorderRight(BorderStyle.THIN);
-
-                // Locked column style (read-only indicator)
-                XSSFCellStyle lockedStyle = workbook.createCellStyle();
-                lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 245, (byte) 247, (byte) 250}, null));
-                lockedStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-                lockedStyle.setBorderBottom(BorderStyle.THIN);
-                lockedStyle.setBorderRight(BorderStyle.THIN);
-
-                // Center locked style
-                XSSFCellStyle lockedCenterStyle = workbook.createCellStyle();
-                lockedCenterStyle.cloneStyleFrom(lockedStyle);
-                lockedCenterStyle.setAlignment(HorizontalAlignment.CENTER);
-
-                // Editable column style
-                XSSFCellStyle editStyle = workbook.createCellStyle();
-                editStyle.setBorderBottom(BorderStyle.THIN);
-                editStyle.setBorderRight(BorderStyle.THIN);
-
-                XSSFCellStyle editCenterStyle = workbook.createCellStyle();
-                editCenterStyle.cloneStyleFrom(editStyle);
-                editCenterStyle.setAlignment(HorizontalAlignment.CENTER);
-
-                // Header row
-                Row headerRow = dataSheet.createRow(0);
-                headerRow.setHeightInPoints(26);
-                String[] headers = {
-                    "ID HP", "Ma hoc phan", "Ten hoc phan", "So TC", "Chuong trinh dao tao",
-                    "Danh gia CLO day du?", "Tong so CLO", "So CLO da danh gia", "Hinh thuc danh gia",
-                    "Giang vien / Bo mon"
-                };
-                for (int col = 0; col < headers.length; col++) {
-                    Cell cell = headerRow.createCell(col);
-                    cell.setCellValue(headers[col]);
-                    cell.setCellStyle(headerStyle);
-                }
-
-                // Data rows
-                for (int i = 0; i < courses.size(); i++) {
-                    Map<String, Object> crs = courses.get(i);
-                    Row row = dataSheet.createRow(i + 1);
-                    row.setHeightInPoints(20);
-
-                    // ID
-                    Cell idCell = row.createCell(0);
-                    idCell.setCellValue(crs.get("course_id") != null ? Long.parseLong(crs.get("course_id").toString()) : 0L);
-                    idCell.setCellStyle(lockedCenterStyle);
-
-                    // Course code
-                    Cell codeCell = row.createCell(1);
-                    codeCell.setCellValue(crs.get("course_code") != null ? crs.get("course_code").toString() : "");
-                    codeCell.setCellStyle(lockedCenterStyle);
-
-                    // Course name
-                    Cell nameCell = row.createCell(2);
-                    nameCell.setCellValue(crs.get("course_name") != null ? crs.get("course_name").toString() : "");
-                    nameCell.setCellStyle(lockedStyle);
-
-                    // Credits
-                    Cell credCell = row.createCell(3);
-                    credCell.setCellValue(crs.get("credits") != null ? crs.get("credits").toString() : "");
-                    credCell.setCellStyle(lockedCenterStyle);
-
-                    // Program name
-                    Cell progCell = row.createCell(4);
-                    String progName = crs.get("program_name") != null ? crs.get("program_name").toString() : "";
-                    String progCode = crs.get("program_code") != null ? "[" + crs.get("program_code") + "] " : "";
-                    progCell.setCellValue(progCode + progName);
-                    progCell.setCellStyle(lockedStyle);
-
-                    // Is fully assessed (default empty or "Chua day du")
-                    Cell assessCell = row.createCell(5);
-                    assessCell.setCellValue("");
-                    assessCell.setCellStyle(editCenterStyle);
-
-                    // Total CLOs
-                    Cell totalCloCell = row.createCell(6);
-                    totalCloCell.setCellValue("");
-                    totalCloCell.setCellStyle(editCenterStyle);
-
-                    // Assessed CLOs
-                    Cell assessedCloCell = row.createCell(7);
-                    assessedCloCell.setCellValue("");
-                    assessedCloCell.setCellStyle(editCenterStyle);
-
-                    // Method
-                    Cell methodCell = row.createCell(8);
-                    methodCell.setCellValue("");
-                    methodCell.setCellStyle(editStyle);
-
-                    // Evaluated by
-                    Cell evalCell = row.createCell(9);
-                    evalCell.setCellValue("");
-                    evalCell.setCellStyle(editStyle);
-                }
-
-                // Dropdown validation on column F (Danh gia CLO day du?)
-                if (!courses.isEmpty()) {
-                    XSSFDataValidationHelper dvHelper = new XSSFDataValidationHelper(dataSheet);
-                    XSSFDataValidationConstraint dvConstraint = (XSSFDataValidationConstraint)
-                        dvHelper.createExplicitListConstraint(VALID_ASSESSMENT_STATUSES);
-                    org.apache.poi.ss.util.CellRangeAddressList addressList =
-                        new org.apache.poi.ss.util.CellRangeAddressList(1, courses.size(), 5, 5);
-                    XSSFDataValidation validation = (XSSFDataValidation)
-                        dvHelper.createValidation(dvConstraint, addressList);
-                    validation.setShowErrorBox(false);
-                    dataSheet.addValidationData(validation);
-                }
-
-                dataSheet.createFreezePane(0, 1);
+                workbook.setActiveSheet(0);
 
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 workbook.write(baos);
-                byte[] bytes = baos.toByteArray();
-
-                String fileName = "mau_t106_danh_gia_clo.xlsx";
-                HttpHeaders responseHeaders = new HttpHeaders();
-                responseHeaders.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-                responseHeaders.set("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
-                responseHeaders.setContentLength(bytes.length);
-
-                return ResponseEntity.ok().headers(responseHeaders).body(bytes);
+                return buildXlsxDownloadResponse(baos.toByteArray(), T106_TEMPLATE_FILENAME);
             }
 
         } catch (Exception e) {
-            log.error("Error generating T1.06 template", e);
+            log.error("Error generating T1.06 long-form template", e);
             return ResponseEntity.internalServerError().build();
         }
     }
 
     // -------------------------------------------------------------------------
-    // 2. GET /kpi/t106/courses
-    //    Get latest list of courses with training_programs info for UI picker / autocomplete
+    // 2. GET /kpi/t106/courses (used by preserved long form)
     // -------------------------------------------------------------------------
     @GetMapping("/courses")
     public ResponseEntity<String> getCatalogCourses() {
@@ -340,13 +510,283 @@ public class KpiT106Controller {
 
     // -------------------------------------------------------------------------
     // 3. POST /kpi/t106/upload
-    //    Parse uploaded Excel, stores into dbo.kpi_t106_clo_assessment_data
     // -------------------------------------------------------------------------
-    @PostMapping("/upload")
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> uploadCloAssessmentData(
             @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "period_code", defaultValue = "SEMESTER_1_2025-2026") String periodCode,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "period_code", required = false) String periodCodeParam,
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
+
+        boolean useLongForm = LONG_FORM || longForm;
+        if (useLongForm) {
+            String effective = (periodCodeParam != null && !periodCodeParam.isBlank())
+                    ? periodCodeParam
+                    : (period != null && !period.isBlank() ? period : "SEMESTER_1_2025-2026");
+            return uploadLongFormExcel(file, effective, uploadedBy);
+        }
+        return uploadShortFormExcel(file, period, periodCodeParam, uploadedBy);
+    }
+
+    private ResponseEntity<String> uploadShortFormExcel(
+            MultipartFile file,
+            String period,
+            String periodCodeParam,
+            Integer uploadedBy) {
+
+        JSONObject result = new JSONObject();
+
+        if (file == null || file.isEmpty()) {
+            result.put("status", "ERROR");
+            result.put("message", "Vui lòng chọn tệp Excel (.xlsx) hợp lệ.");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        String effectivePeriodParam = (period != null && !period.isBlank()) ? period : periodCodeParam;
+        String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : T106_TEMPLATE_FILENAME;
+        String batchId = UUID.randomUUID().toString();
+
+        Map<String, CloSummaryRecord> parsedMap = new LinkedHashMap<>();
+        List<String> validationErrors = new ArrayList<>();
+
+        try (InputStream is = file.getInputStream();
+             Workbook workbook = WorkbookFactory.create(is)) {
+
+            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+            Sheet targetSheet = findShortTargetSheet(workbook);
+            if (targetSheet == null) {
+                result.put("status", "ERROR");
+                result.put("message", "Không tìm thấy sheet dữ liệu hợp lệ cho KPI T1.06. Vui lòng sử dụng tệp mẫu KPI T1.06.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            parseShortSummarySheet(targetSheet, evaluator, parsedMap, validationErrors);
+
+        } catch (Exception e) {
+            log.error("Error reading T1.06 Excel upload", e);
+            result.put("status", "ERROR");
+            result.put("message", "Lỗi đọc tệp Excel T1.06: " + e.getMessage());
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        if (!validationErrors.isEmpty()) {
+            result.put("status", "ERROR");
+            result.put("message", String.join(" ", validationErrors));
+            result.put("errors", new JSONArray(validationErrors));
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        if (parsedMap.isEmpty()) {
+            result.put("status", "ERROR");
+            result.put("message", "Không tìm thấy dòng số liệu hợp lệ nào trong tệp Excel KPI T1.06. Vui lòng nhập Số học phần có CLO đánh giá và Tổng học phần.");
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        // Policy 1A: strict single-cycle match against the KPI card's selected period
+        String periodMismatchErr = KpiPeriodValidationHelper.validateSingleCycle(effectivePeriodParam, parsedMap.keySet());
+        if (periodMismatchErr != null) {
+            result.put("status", "ERROR");
+            result.put("message", periodMismatchErr);
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        try {
+            String lastPeriodCode = null;
+            for (CloSummaryRecord rec : parsedMap.values()) {
+                String calcNote = buildShortCalcNote(rec, originalFilename);
+                upsertShortSummaryRecord(rec, "EXCEL_UPLOAD", calcNote, uploadedBy);
+                syncToKpiDataPoints(rec.periodCode, rec.ratio, calcNote, "EXCEL_UPLOAD");
+                lastPeriodCode = rec.periodCode;
+            }
+
+            invalidateKpiCache();
+
+            String targetPeriod = normalizeTermPeriod(effectivePeriodParam, lastPeriodCode);
+            JSONObject responsePayload = buildShortDataResponse(targetPeriod);
+            responsePayload.put("status", "SUCCESS");
+            responsePayload.put("message", "Tải lên và đồng bộ dữ liệu KPI T1.06 thành công (" + parsedMap.size() + " học kỳ).");
+            responsePayload.put("uploaded_count", parsedMap.size());
+            responsePayload.put("batch_id", batchId);
+            responsePayload.put("file_name", originalFilename);
+
+            return ResponseEntity.ok(responsePayload.toString());
+        } catch (Exception e) {
+            log.error("Error persisting T1.06 short-form upload", e);
+            result.put("status", "ERROR");
+            result.put("message", "Lỗi lưu dữ liệu KPI T1.06: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(result.toString());
+        }
+    }
+
+    private Sheet findShortTargetSheet(Workbook wb) {
+        String[] preferredKeywords = { "t1.06", "t106", "danh gia clo", "đánh giá clo" };
+
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String name = wb.getSheetName(i).toLowerCase(Locale.ROOT);
+            if (isGuideSheet(name)) continue;
+            for (String kw : preferredKeywords) {
+                if (name.contains(kw)) {
+                    return wb.getSheetAt(i);
+                }
+            }
+        }
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) {
+            String name = wb.getSheetName(i).toLowerCase(Locale.ROOT);
+            if (!isGuideSheet(name)) {
+                return wb.getSheetAt(i);
+            }
+        }
+        return null;
+    }
+
+    private boolean isGuideSheet(String lowerName) {
+        return lowerName.contains("huong dan") || lowerName.contains("hướng dẫn") || lowerName.contains("huongdan");
+    }
+
+    private void parseShortSummarySheet(Sheet sheet, FormulaEvaluator evaluator,
+                                        Map<String, CloSummaryRecord> parsedMap,
+                                        List<String> validationErrors) {
+        int headerRowIdx = -1;
+        int colStt = 0;
+        int colSem = 1;
+        int colYear = -1;
+        int colAssessed = 3;
+        int colTotal = 4;
+        int colNotes = -1;
+
+        for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            boolean foundSem = false;
+            boolean foundNumericHeader = false;
+            for (int c = 0; c < row.getLastCellNum(); c++) {
+                String val = stripAccentsUpper(getCellString(row.getCell(c), evaluator));
+                if (val.contains("HOC KY") || val.contains("HOC KI") || val.equals("KY")) {
+                    foundSem = true;
+                }
+                if (val.contains("CO CLO") || val.contains("CLO DANH GIA") || val.contains("DANH GIA CLO")
+                        || val.contains("TONG HOC PHAN") || val.contains("TONG SO HOC PHAN") || val.contains("TONG HP")) {
+                    foundNumericHeader = true;
+                }
+            }
+            if (foundSem && foundNumericHeader) {
+                headerRowIdx = r;
+                for (int c = 0; c < row.getLastCellNum(); c++) {
+                    String val = stripAccentsUpper(getCellString(row.getCell(c), evaluator));
+                    if (val.contains("STT")) {
+                        colStt = c;
+                    } else if (val.contains("HOC KY") || val.contains("HOC KI") || val.equals("KY")) {
+                        colSem = c;
+                    } else if (val.contains("NAM HOC") || val.equals("NAM")) {
+                        colYear = c;
+                    } else if ((val.contains("CLO") || val.contains("DANH GIA"))
+                            && !val.contains("TY LE") && !val.contains("%") && !val.contains("TONG")) {
+                        colAssessed = c;
+                    } else if (val.contains("TONG") && !val.contains("TY LE") && !val.contains("%")) {
+                        colTotal = c;
+                    } else if (val.contains("GHI CHU") || val.contains("NOTES")) {
+                        colNotes = c;
+                    }
+                }
+                break;
+            }
+        }
+
+        if (headerRowIdx < 0) {
+            headerRowIdx = 3;
+            colYear = 2;
+        }
+
+        for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+
+            int excelRowNum = r + 1;
+            String sttRaw = getCellString(row.getCell(colStt), evaluator);
+            String semRaw = getCellString(row.getCell(colSem), evaluator);
+            String yearRaw = colYear >= 0 ? getCellString(row.getCell(colYear), evaluator) : "";
+
+            String sttUpper = stripAccentsUpper(sttRaw);
+            String semUpper = stripAccentsUpper(semRaw);
+            if (sttUpper.startsWith("GHI CHU") || sttUpper.startsWith("LUU Y") || sttUpper.startsWith("TONG CONG")
+                    || semUpper.startsWith("GHI CHU") || semUpper.startsWith("LUU Y")) {
+                break;
+            }
+
+            String assessedStr = getCellString(row.getCell(colAssessed), evaluator);
+            String totalStr = getCellString(row.getCell(colTotal), evaluator);
+            String rowNote = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
+
+            if (assessedStr.isEmpty() && totalStr.isEmpty()) {
+                continue;
+            }
+
+            String semester = normalizeSemester(semRaw);
+            String schoolYear = colYear >= 0 ? normalizeSchoolYear(yearRaw) : null;
+            if (schoolYear == null) {
+                schoolYear = normalizeSchoolYear(semRaw);
+            }
+
+            boolean periodInvalid = false;
+            if (semester == null) {
+                validationErrors.add("Dòng " + excelRowNum + ": Học kỳ \"" + semRaw
+                        + "\" không hợp lệ. Vui lòng chọn hoặc nhập đúng định dạng HK1, HK2 hoặc HK3.");
+                periodInvalid = true;
+            }
+            if (schoolYear == null) {
+                String shownYear = colYear >= 0 ? yearRaw : semRaw;
+                validationErrors.add("Dòng " + excelRowNum + ": Năm học \"" + shownYear
+                        + "\" không hợp lệ. Vui lòng nhập theo định dạng YYYY-YYYY (ví dụ: 2025-2026).");
+                periodInvalid = true;
+            }
+            if (periodInvalid) {
+                continue;
+            }
+
+            Integer assessedVal = parseNonNegativeInt(row.getCell(colAssessed), evaluator);
+            Integer totalVal = parseNonNegativeInt(row.getCell(colTotal), evaluator);
+
+            if (assessedVal == null || totalVal == null) {
+                validationErrors.add("Dòng " + excelRowNum + " (" + semester + " " + schoolYear
+                        + "): Số học phần có CLO đánh giá và Tổng học phần phải là số nguyên không âm.");
+                continue;
+            }
+            if (totalVal <= 0) {
+                validationErrors.add("Dòng " + excelRowNum + " (" + semester + " " + schoolYear
+                        + "): Tổng học phần phải lớn hơn 0.");
+                continue;
+            }
+            if (assessedVal > totalVal) {
+                validationErrors.add("Dòng " + excelRowNum + " (" + semester + " " + schoolYear
+                        + "): Số học phần có CLO đánh giá (" + assessedVal + ") không được vượt quá Tổng học phần (" + totalVal + ").");
+                continue;
+            }
+
+            String periodCode = "TERM_" + schoolYear + "_" + semester;
+            if (parsedMap.containsKey(periodCode)) {
+                validationErrors.add("Dòng " + excelRowNum + ": Học kỳ " + semester + " (" + schoolYear
+                        + ") bị trùng lặp trong tệp Excel.");
+                continue;
+            }
+
+            double ratio = Math.round(((double) assessedVal / totalVal) * 10000.0) / 100.0;
+            CloSummaryRecord rec = new CloSummaryRecord();
+            rec.periodCode = periodCode;
+            rec.semester = semester;
+            rec.schoolYear = schoolYear;
+            rec.assessedCourses = assessedVal;
+            rec.totalCourses = totalVal;
+            rec.ratio = ratio;
+            rec.notes = rowNote;
+            parsedMap.put(periodCode, rec);
+        }
+    }
+
+    private ResponseEntity<String> uploadLongFormExcel(
+            MultipartFile file,
+            String periodCode,
+            Integer uploadedBy) {
 
         JSONObject result = new JSONObject();
 
@@ -366,7 +806,6 @@ public class KpiT106Controller {
             UUID batchId = UUID.randomUUID();
             String normalizedPeriod = normalizePeriod(periodCode);
 
-            // Fetch course map (by id and by course_code) to ensure fast and accurate FK resolution
             Map<Long, Long> existingCourseIdMap = new HashMap<>();
             Map<String, Long> codeToCourseIdMap = new HashMap<>();
             List<Map<String, Object>> dbCourses = jdbcTemplate.queryForList("SELECT id, course_code FROM dbo.courses");
@@ -378,10 +817,8 @@ public class KpiT106Controller {
                 }
             }
 
-            // Total courses in curriculum as standard baseline denominator
             int totalCurriculumCourses = dbCourses.size();
 
-            // Clear previous records for this period
             jdbcTemplate.update(
                 "DELETE FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? OR period_code = ?",
                 normalizedPeriod, periodCode
@@ -408,15 +845,15 @@ public class KpiT106Controller {
                 Row row = sheet.getRow(rowIdx);
                 if (row == null) continue;
 
-                String rawId          = formatter.formatCellValue(row.getCell(0)).trim();
-                String courseCode     = formatter.formatCellValue(row.getCell(1)).trim();
-                String courseName     = formatter.formatCellValue(row.getCell(2)).trim();
-                String rawStatus      = formatter.formatCellValue(row.getCell(5)).trim();
-                String rawTotalClos   = formatter.formatCellValue(row.getCell(6)).trim();
-                String rawAssessedClos= formatter.formatCellValue(row.getCell(7)).trim();
-                String method         = formatter.formatCellValue(row.getCell(8)).trim();
-                String evaluatedBy    = formatter.formatCellValue(row.getCell(9)).trim();
-                String notes          = colNotes >= 0 ? formatter.formatCellValue(row.getCell(colNotes)).trim() : "";
+                String rawId           = formatter.formatCellValue(row.getCell(0)).trim();
+                String courseCode      = formatter.formatCellValue(row.getCell(1)).trim();
+                String courseName      = formatter.formatCellValue(row.getCell(2)).trim();
+                String rawStatus       = formatter.formatCellValue(row.getCell(5)).trim();
+                String rawTotalClos    = formatter.formatCellValue(row.getCell(6)).trim();
+                String rawAssessedClos = formatter.formatCellValue(row.getCell(7)).trim();
+                String method          = formatter.formatCellValue(row.getCell(8)).trim();
+                String evaluatedBy     = formatter.formatCellValue(row.getCell(9)).trim();
+                String notes           = colNotes >= 0 ? formatter.formatCellValue(row.getCell(colNotes)).trim() : "";
 
                 if (rawId.isEmpty() && courseCode.isEmpty() && courseName.isEmpty()) continue;
 
@@ -434,7 +871,6 @@ public class KpiT106Controller {
                     resolvedCourseId = codeToCourseIdMap.get(courseCode.toUpperCase());
                 }
 
-                // If still not resolved, try lookup by name
                 if (resolvedCourseId == null && !courseName.isEmpty()) {
                     List<Long> matched = jdbcTemplate.queryForList(
                         "SELECT TOP 1 id FROM dbo.courses WHERE course_name = ?", Long.class, courseName
@@ -443,7 +879,7 @@ public class KpiT106Controller {
                 }
 
                 if (resolvedCourseId == null) {
-                    continue; // Skip unrecognized course rows
+                    continue;
                 }
 
                 Integer totalClos = null;
@@ -498,7 +934,6 @@ public class KpiT106Controller {
                 }
             }
 
-            // Batch insert into dbo.kpi_t106_clo_assessment_data
             if (!rowsToInsert.isEmpty()) {
                 String insertSql = "INSERT INTO dbo.kpi_t106_clo_assessment_data " +
                     "(period_code, course_id, is_fully_assessed, total_clos, assessed_clos, assessment_method, evaluated_by, notes, uploaded_by, batch_id) " +
@@ -540,7 +975,6 @@ public class KpiT106Controller {
                 });
             }
 
-            // Denominator: use total curriculum courses if greater than rows uploaded, or rowsToInsert.size()
             int denominator = Math.max(totalCurriculumCourses, rowsToInsert.size());
             double ratio = denominator > 0
                 ? Math.round((fullyAssessedCount * 100.0 / denominator) * 100.0) / 100.0
@@ -562,7 +996,7 @@ public class KpiT106Controller {
             return ResponseEntity.ok(result.toString());
 
         } catch (Exception e) {
-            log.error("Error processing T1.06 Excel upload", e);
+            log.error("Error processing T1.06 long-form Excel upload", e);
             result.put("status", "ERROR");
             result.put("message", "Loi xu ly file Excel: " + e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
@@ -570,17 +1004,86 @@ public class KpiT106Controller {
     }
 
     // -------------------------------------------------------------------------
-    // 4. POST /kpi/t106/save
-    //    Save or update CLO assessment list directly via JSON (from web UI form / table)
+    // 4. POST /kpi/t106/save & POST /kpi/t106/manual-summary
     // -------------------------------------------------------------------------
-    @PostMapping("/save")
-    public ResponseEntity<String> saveCloAssessmentData(@RequestBody String payload) {
+    @PostMapping({ "/save", "/manual-summary" })
+    public ResponseEntity<String> saveCloData(
+            @RequestBody String payload,
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
+        try {
+            JSONObject body = new JSONObject(payload != null && !payload.isBlank() ? payload : "{}");
+            boolean useLongForm = LONG_FORM || longForm || body.optBoolean("long_form", false);
+            if (useLongForm) {
+                if (body.has("items")) {
+                    return saveLongFormItems(body);
+                }
+                return saveLongFormManualSummary(body);
+            }
+            return saveShortSummary(body);
+        } catch (Exception e) {
+            log.error("Error saving T1.06 data", e);
+            JSONObject res = new JSONObject();
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi lưu số liệu T1.06: " + e.getMessage());
+            return ResponseEntity.badRequest().body(res.toString());
+        }
+    }
+
+    private ResponseEntity<String> saveShortSummary(JSONObject body) {
+        JSONObject res = new JSONObject();
+        try {
+            String rawPeriod = body.optString("period", "").trim();
+            if (rawPeriod.isEmpty()) {
+                rawPeriod = body.optString("period_code", "TERM_2025-2026_HK1").trim();
+            }
+            String periodCode = normalizeTermPeriod(rawPeriod, "TERM_2025-2026_HK1");
+            String[] parts = extractSemesterAndYear(periodCode);
+
+            Integer assessed = extractOptionalInt(body, "assessed_courses", "fully_assessed");
+            Integer total = extractOptionalInt(body, "total_courses");
+
+            if (total == null || assessed == null || total <= 0 || assessed < 0 || assessed > total) {
+                res.put("status", "ERROR");
+                res.put("message", "Số liệu T1.06 không hợp lệ: Tổng học phần > 0 và 0 ≤ Số học phần có CLO đánh giá ≤ Tổng học phần.");
+                return ResponseEntity.badRequest().body(res.toString());
+            }
+
+            double ratio = Math.round(((double) assessed / total) * 10000.0) / 100.0;
+
+            CloSummaryRecord rec = new CloSummaryRecord();
+            rec.periodCode = periodCode;
+            rec.semester = parts[0];
+            rec.schoolYear = parts[1];
+            rec.assessedCourses = assessed;
+            rec.totalCourses = total;
+            rec.ratio = ratio;
+
+            String customNotes = body.optString("notes", "").trim();
+            String calcNote = !customNotes.isEmpty() ? customNotes : buildShortCalcNote(rec, null);
+            Integer updatedBy = extractOptionalInt(body, "uploaded_by", "updated_by");
+
+            upsertShortSummaryRecord(rec, "MANUAL_SUMMARY", calcNote, updatedBy);
+            syncToKpiDataPoints(periodCode, ratio, calcNote, "MANUAL_SUMMARY");
+            invalidateKpiCache();
+
+            JSONObject responsePayload = buildShortDataResponse(periodCode);
+            responsePayload.put("status", "SUCCESS");
+            responsePayload.put("message", "Đã lưu và đồng bộ số liệu KPI T1.06 thành công.");
+            return ResponseEntity.ok(responsePayload.toString());
+        } catch (Exception e) {
+            log.error("Error saving T1.06 short summary", e);
+            res.put("status", "ERROR");
+            res.put("message", "Lỗi lưu số liệu T1.06: " + e.getMessage());
+            return ResponseEntity.badRequest().body(res.toString());
+        }
+    }
+
+    private ResponseEntity<String> saveLongFormItems(JSONObject json) {
         JSONObject result = new JSONObject();
         try {
-            JSONObject json = new JSONObject(payload);
             String rawPeriod = json.optString("period_code", "SEMESTER_1_2025-2026");
             String normalizedPeriod = normalizePeriod(rawPeriod);
-            Integer uploadedBy = json.has("uploaded_by") ? json.getInt("uploaded_by") : null;
+            Integer uploadedBy = json.has("uploaded_by") && !json.isNull("uploaded_by") ? json.getInt("uploaded_by") : null;
             JSONArray items = json.optJSONArray("items");
 
             if (items == null || items.length() == 0) {
@@ -591,7 +1094,6 @@ public class KpiT106Controller {
 
             UUID batchId = UUID.randomUUID();
 
-            // Clear previous records for this period
             jdbcTemplate.update(
                 "DELETE FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? OR period_code = ?",
                 normalizedPeriod, rawPeriod
@@ -658,29 +1160,22 @@ public class KpiT106Controller {
             result.put("message", "Da luu thong tin danh gia CLO cho " + items.length() + " hoc phan thanh cong.");
 
             return ResponseEntity.ok(result.toString());
-
         } catch (Exception e) {
-            log.error("Error saving T1.06 CLO assessment data", e);
+            log.error("Error saving T1.06 long-form CLO assessment data", e);
             result.put("status", "ERROR");
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
     }
 
-    // -------------------------------------------------------------------------
-    // 4b. POST /kpi/t106/manual-summary
-    //     Save manual CLO count (fully assessed courses & total courses)
-    // -------------------------------------------------------------------------
-    @PostMapping("/manual-summary")
-    public ResponseEntity<String> saveManualSummary(@RequestBody String payload) {
+    private ResponseEntity<String> saveLongFormManualSummary(JSONObject json) {
         JSONObject result = new JSONObject();
         try {
-            JSONObject json = new JSONObject(payload);
             String rawPeriod = json.optString("period_code", "SEMESTER_1_2025-2026");
             String normalizedPeriod = normalizePeriod(rawPeriod);
             int fullyAssessed = json.optInt("fully_assessed", 0);
             Integer customTotal = json.has("total_courses") && !json.isNull("total_courses") ? json.getInt("total_courses") : null;
-            Integer uploadedBy = json.has("uploaded_by") ? json.getInt("uploaded_by") : null;
+            Integer uploadedBy = json.has("uploaded_by") && !json.isNull("uploaded_by") ? json.getInt("uploaded_by") : null;
             String note = json.optString("notes", "Kê khai thủ công số lượng học phần đánh giá CLO");
 
             List<Long> allCourseIds = jdbcTemplate.queryForList("SELECT id FROM dbo.courses ORDER BY id ASC", Long.class);
@@ -690,13 +1185,11 @@ public class KpiT106Controller {
 
             UUID batchId = UUID.randomUUID();
 
-            // Clear previous records for this period
             jdbcTemplate.update(
                 "DELETE FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? OR period_code = ?",
                 normalizedPeriod, rawPeriod
             );
 
-            // Populate records for courses
             if (!allCourseIds.isEmpty()) {
                 final int finalFully = fullyAssessed;
                 String insertSql = "INSERT INTO dbo.kpi_t106_clo_assessment_data " +
@@ -742,7 +1235,7 @@ public class KpiT106Controller {
 
             return ResponseEntity.ok(result.toString());
         } catch (Exception e) {
-            log.error("Error saving manual summary for T1.06", e);
+            log.error("Error saving long-form manual summary for T1.06", e);
             result.put("status", "ERROR");
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
@@ -750,13 +1243,36 @@ public class KpiT106Controller {
     }
 
     // -------------------------------------------------------------------------
-    // 5. GET /kpi/t106/data?period=SEMESTER_1_2025-2026
-    //    Get list of assessed courses with joined details from courses & training_programs
+    // 5. GET /kpi/t106/data
     // -------------------------------------------------------------------------
     @GetMapping("/data")
     public ResponseEntity<String> getCloAssessmentData(
-            @RequestParam(value = "period", defaultValue = "SEMESTER_1_2025-2026") String period) {
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "raw_period", required = false) String rawPeriodParam,
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
 
+        boolean useLongForm = LONG_FORM || longForm;
+        if (useLongForm) {
+            String effective = (period != null && !period.isBlank())
+                    ? period
+                    : (rawPeriodParam != null && !rawPeriodParam.isBlank() ? rawPeriodParam : "SEMESTER_1_2025-2026");
+            return getLongFormData(effective);
+        }
+
+        try {
+            String effectivePeriod = (period != null && !period.isBlank()) ? period : rawPeriodParam;
+            String targetPeriod = normalizeTermPeriod(effectivePeriod, "TERM_2025-2026_HK1");
+            JSONObject res = buildShortDataResponse(targetPeriod);
+            res.put("status", "SUCCESS");
+            return ResponseEntity.ok(res.toString());
+        } catch (Exception e) {
+            log.error("Error retrieving T1.06 short-form data", e);
+            return ResponseEntity.internalServerError()
+                    .body("{\"status\":\"ERROR\",\"message\":\"" + e.getMessage() + "\"}");
+        }
+    }
+
+    private ResponseEntity<String> getLongFormData(String period) {
         JSONObject result = new JSONObject();
         try {
             String normalizedPeriod = normalizePeriod(period);
@@ -776,7 +1292,6 @@ public class KpiT106Controller {
 
             List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, normalizedPeriod, period);
 
-            // Fallback 1: match school year (e.g. 2025-2026)
             if (rows.isEmpty()) {
                 Matcher syM = Pattern.compile("(20\\d\\d)[-_](20\\d\\d)").matcher(period);
                 if (syM.find()) {
@@ -786,7 +1301,6 @@ public class KpiT106Controller {
                 }
             }
 
-            // Fallback 2: if still empty, fetch the latest uploaded batch
             if (rows.isEmpty()) {
                 String latestSql = "SELECT TOP 1 period_code FROM dbo.kpi_t106_clo_assessment_data ORDER BY id DESC";
                 List<String> latestPeriods = jdbcTemplate.queryForList(latestSql, String.class);
@@ -800,7 +1314,6 @@ public class KpiT106Controller {
 
             int fullyAssessed = 0;
             int partiallyAssessed = 0;
-            int unassessedInRows = 0;
 
             JSONArray arr = new JSONArray();
             for (Map<String, Object> r : rows) {
@@ -830,7 +1343,6 @@ public class KpiT106Controller {
 
                 if (isFull) fullyAssessed++;
                 else if (aClos != null && aClos > 0) partiallyAssessed++;
-                else unassessedInRows++;
 
                 arr.put(obj);
             }
@@ -854,7 +1366,7 @@ public class KpiT106Controller {
             return ResponseEntity.ok(result.toString());
 
         } catch (Exception e) {
-            log.error("Error fetching T1.06 data for period {}", period, e);
+            log.error("Error fetching T1.06 long-form data for period {}", period, e);
             result.put("status", "ERROR");
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
@@ -862,12 +1374,56 @@ public class KpiT106Controller {
     }
 
     // -------------------------------------------------------------------------
-    // 6. GET /kpi/t106/ratio?period=SEMESTER_1_2025-2026
+    // 6. GET /kpi/t106/ratio
     // -------------------------------------------------------------------------
     @GetMapping("/ratio")
     public ResponseEntity<String> getCloAssessmentRatio(
-            @RequestParam(value = "period", defaultValue = "SEMESTER_1_2025-2026") String period) {
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
 
+        boolean useLongForm = LONG_FORM || longForm;
+        if (useLongForm) {
+            return getLongFormRatio(period != null && !period.isBlank() ? period : "SEMESTER_1_2025-2026");
+        }
+
+        try {
+            String normPeriod = normalizeTermPeriod(period, "TERM_2025-2026_HK1");
+            String legacyPeriod = toLegacySemesterCode(normPeriod);
+            String rawPeriod = period != null ? period.trim() : normPeriod;
+
+            List<Map<String, Object>> summaries = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 total_courses, assessed_courses, ratio FROM dbo.kpi_t106_clo_summary " +
+                            "WHERE period_code = ? OR period_code = ? OR period_code = ? ORDER BY updated_at DESC",
+                    normPeriod, legacyPeriod, rawPeriod);
+
+            int assessedCount = 0;
+            int totalCourses = 0;
+            double ratio = 0.0;
+
+            if (!summaries.isEmpty()) {
+                Map<String, Object> sm = summaries.get(0);
+                totalCourses = sm.get("total_courses") != null ? ((Number) sm.get("total_courses")).intValue() : 0;
+                assessedCount = sm.get("assessed_courses") != null ? ((Number) sm.get("assessed_courses")).intValue() : 0;
+                ratio = sm.get("ratio") != null ? ((Number) sm.get("ratio")).doubleValue() : 0.0;
+            }
+
+            JSONObject res = new JSONObject();
+            res.put("status", "SUCCESS");
+            res.put("period_code", normPeriod);
+            res.put("total_courses", totalCourses);
+            res.put("assessed_courses", assessedCount);
+            res.put("fully_assessed", assessedCount);
+            res.put("ratio", ratio);
+
+            return ResponseEntity.ok(res.toString());
+        } catch (Exception e) {
+            log.error("Error retrieving T1.06 short-form ratio", e);
+            return ResponseEntity.internalServerError()
+                    .body("{\"status\":\"ERROR\",\"message\":\"" + e.getMessage() + "\"}");
+        }
+    }
+
+    private ResponseEntity<String> getLongFormRatio(String period) {
         JSONObject result = new JSONObject();
         try {
             String normalizedPeriod = normalizePeriod(period);
@@ -887,7 +1443,6 @@ public class KpiT106Controller {
             if (evaluatedCount == null) evaluatedCount = 0;
 
             if (evaluatedCount == 0) {
-                // Fallback to year matching
                 Matcher syM = Pattern.compile("(20\\d\\d)[-_](20\\d\\d)").matcher(period);
                 if (syM.find()) {
                     String syPattern = "%" + syM.group(1) + "-" + syM.group(2) + "%";
@@ -906,7 +1461,6 @@ public class KpiT106Controller {
             }
 
             if (evaluatedCount == 0) {
-                // Fallback to latest batch
                 String latestSql = "SELECT TOP 1 period_code FROM dbo.kpi_t106_clo_assessment_data ORDER BY id DESC";
                 List<String> latestPeriods = jdbcTemplate.queryForList(latestSql, String.class);
                 if (!latestPeriods.isEmpty()) {
@@ -946,7 +1500,7 @@ public class KpiT106Controller {
             return ResponseEntity.ok(result.toString());
 
         } catch (Exception e) {
-            log.error("Error calculating T1.06 ratio for period {}", period, e);
+            log.error("Error calculating T1.06 long-form ratio for period {}", period, e);
             result.put("status", "ERROR");
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
@@ -954,23 +1508,35 @@ public class KpiT106Controller {
     }
 
     // -------------------------------------------------------------------------
-    // 7. DELETE /kpi/t106/data?period=SEMESTER_1_2025-2026
+    // 7. DELETE /kpi/t106/data
     // -------------------------------------------------------------------------
     @DeleteMapping("/data")
     public ResponseEntity<String> deleteCloAssessmentData(
-            @RequestParam(value = "period", defaultValue = "SEMESTER_1_2025-2026") String period) {
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
 
+        boolean useLongForm = LONG_FORM || longForm;
         JSONObject result = new JSONObject();
         try {
-            String normalizedPeriod = normalizePeriod(period);
-            int rowsDeleted = jdbcTemplate.update(
-                "DELETE FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? OR period_code = ?",
-                normalizedPeriod, period
+            String normPeriod = normalizeTermPeriod(period, "TERM_2025-2026_HK1");
+            String legacyPeriod = toLegacySemesterCode(normPeriod);
+            String rawPeriod = period != null ? period.trim() : normPeriod;
+
+            int rowsDeleted = 0;
+            if (useLongForm) {
+                rowsDeleted += jdbcTemplate.update(
+                    "DELETE FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? OR period_code = ? OR period_code = ?",
+                    legacyPeriod, normPeriod, rawPeriod
+                );
+            }
+            rowsDeleted += jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_t106_clo_summary WHERE period_code = ? OR period_code = ? OR period_code = ?",
+                normPeriod, legacyPeriod, rawPeriod
             );
 
             result.put("status", "SUCCESS");
             result.put("rows_deleted", rowsDeleted);
-            result.put("message", "Da xoa " + rowsDeleted + " ban ghi danh gia CLO cho ky " + period);
+            result.put("message", "Đã xóa dữ liệu T1.06 cho kỳ " + normPeriod);
             return ResponseEntity.ok(result.toString());
 
         } catch (Exception e) {
@@ -979,5 +1545,235 @@ public class KpiT106Controller {
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Short-form persistence, KPI sync & response builders
+    // -------------------------------------------------------------------------
+    private void upsertShortSummaryRecord(CloSummaryRecord rec, String inputMethod, String calcNote, Integer updatedBy) {
+        jdbcTemplate.update(
+                "MERGE dbo.kpi_t106_clo_summary AS target " +
+                        "USING (SELECT ? AS period_code) AS source ON target.period_code = source.period_code " +
+                        "WHEN MATCHED THEN UPDATE SET total_courses = ?, assessed_courses = ?, ratio = ?, input_method = ?, notes = ?, updated_by = ?, updated_at = SYSDATETIME() " +
+                        "WHEN NOT MATCHED THEN INSERT (period_code, total_courses, assessed_courses, ratio, input_method, notes, updated_by, updated_at) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, SYSDATETIME());",
+                rec.periodCode, rec.totalCourses, rec.assessedCourses, rec.ratio, inputMethod, calcNote, updatedBy,
+                rec.periodCode, rec.totalCourses, rec.assessedCourses, rec.ratio, inputMethod, calcNote, updatedBy);
+    }
+
+    private String buildShortCalcNote(CloSummaryRecord rec, String fileName) {
+        String prefix = fileName != null
+                ? String.format("[Từ tệp \"%s\"]: ", fileName)
+                : "[Nhập trực tiếp]: ";
+        return String.format(
+                "%s%s (%s) có %,d / %,d học phần được đánh giá CLO → Tỷ lệ T1.06: %.2f%%.",
+                prefix, rec.semester, rec.schoolYear, rec.assessedCourses, rec.totalCourses, rec.ratio);
+    }
+
+    private void syncToKpiDataPoints(String periodCode, double actualValue, String notes, String entrySource) {
+        try {
+            Integer kpiId = null;
+            try {
+                kpiId = jdbcTemplate.queryForObject(
+                        "SELECT TOP 1 kpi_id FROM dbo.kpi_definitions WHERE kpi_code = 'T1.06' AND (is_deleted = 0 OR is_deleted IS NULL)",
+                        Integer.class);
+            } catch (Exception ignore) {}
+
+            if (kpiId == null) {
+                log.warn("KPI definition T1.06 not found in dbo.kpi_definitions; skipping kpi_data_points sync.");
+                return;
+            }
+
+            Integer periodId = null;
+            try {
+                periodId = jdbcTemplate.queryForObject(
+                        "SELECT TOP 1 period_id FROM dbo.period_instances WHERE period_code = ? AND cycle_id = 6",
+                        Integer.class, periodCode);
+            } catch (Exception ignore) {}
+
+            if (periodId == null) {
+                log.info("No matching period_id in dbo.period_instances for {}; skipping kpi_data_points sync for T1.06.", periodCode);
+                return;
+            }
+
+            String checkSql = "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL ORDER BY data_id DESC";
+            List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(checkSql, kpiId, periodId);
+
+            if (!existingRows.isEmpty()) {
+                int dataId = ((Number) existingRows.get(0).get("data_id")).intValue();
+                jdbcTemplate.update(
+                        "UPDATE dbo.kpi_data_points SET actual_value = ?, updated_at = GETDATE(), notes = ?, entry_source = ?, updated_by_system = 'KpiT106Controller', is_auto_locked = 1 WHERE data_id = ?",
+                        actualValue, notes, entrySource, dataId);
+            } else {
+                jdbcTemplate.update(
+                        "INSERT INTO dbo.kpi_data_points (kpi_id, period_id, actual_value, updated_at, status_id, notes, entry_source, updated_by_system, is_auto_locked) VALUES (?, ?, ?, GETDATE(), 5, ?, ?, 'KpiT106Controller', 1)",
+                        kpiId, periodId, actualValue, notes, entrySource);
+            }
+        } catch (Exception e) {
+            log.warn("Could not sync KPI T1.06 ({}) to kpi_data_points: {}", periodCode, e.getMessage());
+        }
+    }
+
+    private JSONObject buildShortDataResponse(String targetPeriod) {
+        JSONObject res = new JSONObject();
+        res.put("kpi_code", "T1.06");
+        res.put("active_period", targetPeriod);
+        res.put("period_code", targetPeriod);
+
+        List<Map<String, Object>> dbRows = jdbcTemplate.queryForList(
+                "SELECT id, period_code, total_courses, assessed_courses, ratio, input_method, notes, updated_at " +
+                        "FROM dbo.kpi_t106_clo_summary ORDER BY period_code ASC");
+
+        String targetCanonical = KpiPeriodValidationHelper.canonicalKey(targetPeriod);
+
+        List<JSONObject> parsedRows = new ArrayList<>();
+        JSONObject activeRow = null;
+
+        for (Map<String, Object> row : dbRows) {
+            String pCode = Objects.toString(row.get("period_code"), "");
+            String[] semYear = extractSemesterAndYear(pCode);
+            int total = row.get("total_courses") != null ? ((Number) row.get("total_courses")).intValue() : 0;
+            int assessed = row.get("assessed_courses") != null ? ((Number) row.get("assessed_courses")).intValue() : 0;
+            double ratio = row.get("ratio") != null ? ((Number) row.get("ratio")).doubleValue() : 0.0;
+
+            JSONObject jo = new JSONObject();
+            jo.put("id", row.get("id"));
+            jo.put("period_code", pCode);
+            jo.put("semester", semYear[0]);
+            jo.put("school_year", semYear[1]);
+            jo.put("assessed_courses", assessed);
+            jo.put("fully_assessed", assessed);
+            jo.put("total_courses", total);
+            jo.put("unassessed_courses", Math.max(0, total - assessed));
+            jo.put("ratio", ratio);
+            jo.put("input_method", Objects.toString(row.get("input_method"), "EXCEL_UPLOAD"));
+            jo.put("notes", Objects.toString(row.get("notes"), ""));
+            jo.put("updated_at", row.get("updated_at") != null ? row.get("updated_at").toString() : "");
+            parsedRows.add(jo);
+
+            if (KpiPeriodValidationHelper.canonicalKey(pCode).equals(targetCanonical)) {
+                activeRow = jo;
+            }
+        }
+
+        parsedRows.sort(Comparator
+                .comparing((JSONObject o) -> o.optString("school_year", ""))
+                .thenComparing(o -> o.optString("semester", "")));
+
+        JSONArray rowsArr = new JSONArray();
+        for (JSONObject jo : parsedRows) {
+            rowsArr.put(jo);
+        }
+
+        res.put("rows", rowsArr);
+        if (activeRow != null) {
+            int assessed = activeRow.optInt("assessed_courses", 0);
+            int total = activeRow.optInt("total_courses", 0);
+            double ratio = activeRow.optDouble("ratio", 0.0);
+            String note = activeRow.optString("notes", "");
+            if (note.isEmpty() && total > 0) {
+                note = String.format(
+                        "[Kê khai học phần CLO]: %s (%s) có %,d / %,d học phần được đánh giá CLO → Tỷ lệ T1.06: %.2f%%.",
+                        activeRow.optString("semester", ""), activeRow.optString("school_year", ""),
+                        assessed, total, ratio);
+            }
+
+            res.put("active_row", activeRow);
+            res.put("active_period_code", activeRow.getString("period_code"));
+            res.put("active_rate", ratio);
+            res.put("total_courses", total);
+            res.put("assessed_courses", assessed);
+            res.put("fully_assessed", assessed);
+            res.put("partially_assessed", 0);
+            res.put("unassessed", Math.max(0, total - assessed));
+            res.put("ratio", ratio);
+            res.put("calc_note", note);
+        } else {
+            res.put("active_rate", JSONObject.NULL);
+            res.put("total_courses", 0);
+            res.put("assessed_courses", 0);
+            res.put("fully_assessed", 0);
+            res.put("partially_assessed", 0);
+            res.put("unassessed", 0);
+            res.put("ratio", 0.0);
+            res.put("calc_note", "");
+        }
+
+        return res;
+    }
+
+    private void invalidateKpiCache() {
+        if (kpiExtendService != null) {
+            try {
+                kpiExtendService.invalidateKpisWithAssignmentsCache();
+            } catch (Exception ignore) {}
+        }
+    }
+
+    private Integer extractOptionalInt(JSONObject body, String... keys) {
+        for (String k : keys) {
+            if (body.has(k) && !body.isNull(k)) {
+                String raw = body.optString(k, "").trim();
+                if (!raw.isEmpty()) {
+                    try {
+                        return Integer.parseInt(raw.replaceAll("[,\\s]", ""));
+                    } catch (NumberFormatException ignored) {
+                        return null;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private String getCellString(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return "";
+        try {
+            CellValue cv = evaluator.evaluate(cell);
+            if (cv == null) return "";
+            return switch (cv.getCellType()) {
+                case STRING -> cv.getStringValue().trim();
+                case NUMERIC -> {
+                    double d = cv.getNumberValue();
+                    yield (d == Math.floor(d)) ? String.valueOf((long) d) : String.valueOf(d);
+                }
+                case BOOLEAN -> String.valueOf(cv.getBooleanValue());
+                default -> "";
+            };
+        } catch (Exception e) {
+            return cell.toString().trim();
+        }
+    }
+
+    private Integer parseNonNegativeInt(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return null;
+        try {
+            CellValue cv = evaluator.evaluate(cell);
+            if (cv == null) return null;
+            if (cv.getCellType() == CellType.NUMERIC) {
+                double d = cv.getNumberValue();
+                if (d < 0 || d != Math.floor(d)) return null;
+                return (int) d;
+            }
+            if (cv.getCellType() == CellType.STRING) {
+                String s = cv.getStringValue().replaceAll("[,\\s]", "").trim();
+                if (s.isEmpty()) return null;
+                int v = Integer.parseInt(s);
+                return v >= 0 ? v : null;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static class CloSummaryRecord {
+        String periodCode;
+        String semester;
+        String schoolYear;
+        int assessedCourses;
+        int totalCourses;
+        double ratio;
+        String notes;
     }
 }
