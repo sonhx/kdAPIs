@@ -650,6 +650,7 @@ public class kpiServices {
 				String assignedBy = (rawAssignedBy == null || rawAssignedBy.isEmpty() || rawAssignedBy.equals("null"))
 						? ""
 						: rawAssignedBy;
+				boolean hasExplicitAssignedTo = assignment.has("assigned_to") || assignment.has("assignedTo") || assignment.has("employee_id");
 				String rawAssignedTo = null;
 				if (assignment.has("assigned_to") && !assignment.isNull("assigned_to"))
 					rawAssignedTo = assignment.get("assigned_to").toString().trim();
@@ -657,15 +658,41 @@ public class kpiServices {
 					rawAssignedTo = assignment.get("assignedTo").toString().trim();
 				else if (assignment.has("employee_id") && !assignment.isNull("employee_id"))
 					rawAssignedTo = assignment.get("employee_id").toString().trim();
-				String assignedTo = (rawAssignedTo == null || rawAssignedTo.isEmpty() || rawAssignedTo.equals("null"))
-						? assignedBy
-						: rawAssignedTo;
+				String assignedTo;
+				if (hasExplicitAssignedTo) {
+					assignedTo = (rawAssignedTo == null || rawAssignedTo.isEmpty() || rawAssignedTo.equals("null"))
+							? ""
+							: rawAssignedTo;
+				} else {
+					assignedTo = (rawAssignedTo == null || rawAssignedTo.isEmpty() || rawAssignedTo.equals("null"))
+							? assignedBy
+							: rawAssignedTo;
+				}
+
+				String updateMode = null;
+				if (assignment.has("update_mode") && !assignment.isNull("update_mode"))
+					updateMode = assignment.optString("update_mode", null);
+				else if (assignment.has("updateMode") && !assignment.isNull("updateMode"))
+					updateMode = assignment.optString("updateMode", null);
+
+				String sourceSystem = null;
+				if (assignment.has("source_system") && !assignment.isNull("source_system"))
+					sourceSystem = assignment.optString("source_system", null);
+				else if (assignment.has("sourceSystem") && !assignment.isNull("sourceSystem"))
+					sourceSystem = assignment.optString("sourceSystem", null);
+
+				String syncFrequency = null;
+				if (assignment.has("sync_frequency") && !assignment.isNull("sync_frequency"))
+					syncFrequency = assignment.optString("sync_frequency", null);
+				else if (assignment.has("syncFrequency") && !assignment.isNull("syncFrequency"))
+					syncFrequency = assignment.optString("syncFrequency", null);
 
 				if (kpiId != null) {
 					logger.debug("Saving/Deleting assignment: kpiId=" + kpiId + ", departmentId=" + departmentId
-							+ ", role=" + role + ", assignedBy=" + assignedBy + ", assignedTo=" + assignedTo);
+							+ ", role=" + role + ", assignedBy=" + assignedBy + ", assignedTo=" + assignedTo
+							+ ", updateMode=" + updateMode + ", sourceSystem=" + sourceSystem + ", syncFrequency=" + syncFrequency);
 					JSONObject saveRes = kpiExtend.saveAssignment(kpiId, departmentId, role, assignedBy, assignedTo,
-							false);
+							false, updateMode, sourceSystem, syncFrequency);
 
 					if (saveRes != null && saveRes.optInt("code") == 200) {
 						if (kpiCode == null || kpiCode.isBlank()) {
@@ -682,7 +709,7 @@ public class kpiServices {
 								approverToKpis.computeIfAbsent(assignedBy, k -> new java.util.LinkedHashSet<>())
 										.add(finalCode);
 							}
-						} else {
+						} else if ("A".equalsIgnoreCase(role)) {
 							if (departmentId != null && !departmentId.isBlank()) {
 								deptToKpis.computeIfAbsent(departmentId, k -> new java.util.LinkedHashSet<>())
 										.add(finalCode);

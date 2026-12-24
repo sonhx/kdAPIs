@@ -63,6 +63,11 @@ public class kpiExtend {
 
 	@Transactional
 	public JSONObject saveAssignment(Integer kpiId, String departmentId, String role, String assignedBy, String assignedTo, boolean sendNotification) {
+		return saveAssignment(kpiId, departmentId, role, assignedBy, assignedTo, sendNotification, null, null, null);
+	}
+
+	@Transactional
+	public JSONObject saveAssignment(Integer kpiId, String departmentId, String role, String assignedBy, String assignedTo, boolean sendNotification, String updateMode, String sourceSystem, String syncFrequency) {
 		invalidateKpisWithAssignmentsCache();
 		JSONObject response = new JSONObject();
 		try {
@@ -77,14 +82,18 @@ public class kpiExtend {
 				return response;
 			}
 
+			String normalizedDeptId = (departmentId == null || departmentId.trim().isEmpty() || "null".equalsIgnoreCase(departmentId.trim()))
+					? null
+					: departmentId.trim();
+
 			// --- Role C (Employee data entry assignment) routing ---
 			if ("C".equalsIgnoreCase(role) || "EMPLOYEE".equalsIgnoreCase(role) || "ASSIGNEE".equalsIgnoreCase(role)) {
 				Integer deptAssignmentId = null;
 				try {
-					if (departmentId != null && !departmentId.isBlank()) {
+					if (normalizedDeptId != null) {
 						deptAssignmentId = jdbcTemplate.queryForObject(
 							"SELECT TOP 1 assignment_id FROM kpi_assignments WHERE kpi_id = ? AND role = 'A' AND department_id = ?",
-							Integer.class, kpiId, departmentId
+							Integer.class, kpiId, normalizedDeptId
 						);
 					} else {
 						deptAssignmentId = jdbcTemplate.queryForObject(
@@ -94,17 +103,23 @@ public class kpiExtend {
 					}
 				} catch (Exception ex) {
 					// Create role A assignment if not yet present for this department
-					if (departmentId != null && !departmentId.isBlank()) {
-						JSONObject aRes = saveAssignment(kpiId, departmentId, "A", assignedBy, null, false);
+					if (normalizedDeptId != null) {
+						JSONObject aRes = saveAssignment(kpiId, normalizedDeptId, "A", assignedBy, null, false, null, null, null);
 						if (aRes.has("assignment_id")) {
 							deptAssignmentId = aRes.getInt("assignment_id");
 						}
 					}
 				}
 
-				String targetEmployee = (assignedTo != null && !assignedTo.isBlank() && !"null".equalsIgnoreCase(assignedTo))
-						? assignedTo
-						: assignedBy;
+				// Allow explicit empty string to clear specialist assignment; only fall back to assignedBy when assignedTo is null
+				String targetEmployee;
+				if (assignedTo == null) {
+					targetEmployee = assignedBy;
+				} else if ("null".equalsIgnoreCase(assignedTo.trim())) {
+					targetEmployee = "";
+				} else {
+					targetEmployee = assignedTo.trim();
+				}
 
 				if (deptAssignmentId != null && deptAssignmentId > 0) {
 					return saveEmployeeAssignment(deptAssignmentId, targetEmployee, assignedBy, true, false);
@@ -133,25 +148,84 @@ public class kpiExtend {
 				}
 			}
 
+			// Resolve KPI code & fixed backend schedule (Role A governance vs system wiring)
+			String kpiCode = null;
+			KpiSyncScheduleInfo fixedSched = null;
+			boolean isRoleA = "A".equalsIgnoreCase(role);
+			if (isRoleA) {
+				try {
+					kpiCode = jdbcTemplate.queryForObject(
+						"SELECT TOP 1 kpi_code FROM kpi_definitions WHERE kpi_id = ?",
+						String.class, kpiId
+					);
+				} catch (Exception ignored) {
+					kpiCode = null;
+				}
+				fixedSched = getKpiSyncScheduleInfo(kpiCode);
+			}
+
+			boolean hasExplicitSyncMode = isRoleA && (fixedSched != null || (updateMode != null && !updateMode.trim().isEmpty()));
+			String effUpdateMode = "MANUAL";
+			String effSourceSystem = null;
+			String effSyncFrequency = null;
+
+			if (fixedSched != null) {
+				// Rule #1: 17 backend-scheduled KPIs keep their wired system locked while governing department stays editable
+				effUpdateMode = "AUTOMATED";
+				effSourceSystem = fixedSched.sourceSystem;
+				effSyncFrequency = fixedSched.frequency;
+			} else if (updateMode != null && !updateMode.trim().isEmpty()) {
+				if ("AUTOMATED".equalsIgnoreCase(updateMode.trim())) {
+					effUpdateMode = "AUTOMATED";
+					effSourceSystem = (sourceSystem != null && !sourceSystem.trim().isEmpty() && !"null".equalsIgnoreCase(sourceSystem.trim()))
+							? sourceSystem.trim() : null;
+					effSyncFrequency = (syncFrequency != null && !syncFrequency.trim().isEmpty() && !"null".equalsIgnoreCase(syncFrequency.trim()))
+							? syncFrequency.trim() : "MONTHLY";
+				} else {
+					effUpdateMode = "MANUAL";
+					effSourceSystem = null;
+					effSyncFrequency = null;
+				}
+			}
+
 			// Check if KPI assignment already exists for the given kpiId and role
 			String checkSql = "SELECT COUNT(*) FROM kpi_assignments WHERE kpi_id = ? AND role = ?";
 			Integer count = jdbcTemplate.queryForObject(checkSql, Integer.class, kpiId, role);
 
 			if (count != null && count > 0) {
 				// Update existing assignment for this kpi_id & role
-				String updateSql = "UPDATE kpi_assignments SET department_id = ?, assigned_date = GETDATE(), assigned_by = ? WHERE kpi_id = ? AND role = ?";
-				int rowsAffected = jdbcTemplate.update(updateSql, departmentId, assignedBy, kpiId, role);
-				
+				int rowsAffected;
+				if (hasExplicitSyncMode) {
+					try {
+						if ("AUTOMATED".equals(effUpdateMode)) {
+							// Keep existing last_synced_at, sync_status, allow_manual_override intact
+							String updateSql = "UPDATE kpi_assignments SET department_id = ?, assigned_date = GETDATE(), assigned_by = ?, update_mode = ?, source_system = ?, sync_frequency = ? WHERE kpi_id = ? AND role = ?";
+							rowsAffected = jdbcTemplate.update(updateSql, normalizedDeptId, assignedBy, effUpdateMode, effSourceSystem, effSyncFrequency, kpiId, role);
+						} else {
+							String updateSql = "UPDATE kpi_assignments SET department_id = ?, assigned_date = GETDATE(), assigned_by = ?, update_mode = ?, source_system = NULL, sync_frequency = NULL, sync_status = NULL WHERE kpi_id = ? AND role = ?";
+							rowsAffected = jdbcTemplate.update(updateSql, normalizedDeptId, assignedBy, effUpdateMode, kpiId, role);
+						}
+					} catch (Exception exSyncCol) {
+						logger.warn("Fallback update without sync columns for kpiId=" + kpiId + ": " + exSyncCol.getMessage());
+						String updateSql = "UPDATE kpi_assignments SET department_id = ?, assigned_date = GETDATE(), assigned_by = ? WHERE kpi_id = ? AND role = ?";
+						rowsAffected = jdbcTemplate.update(updateSql, normalizedDeptId, assignedBy, kpiId, role);
+					}
+				} else {
+					// Preserve existing update_mode/source_system/sync_frequency when caller doesn't specify them
+					String updateSql = "UPDATE kpi_assignments SET department_id = ?, assigned_date = GETDATE(), assigned_by = ? WHERE kpi_id = ? AND role = ?";
+					rowsAffected = jdbcTemplate.update(updateSql, normalizedDeptId, assignedBy, kpiId, role);
+				}
+
 				if (rowsAffected > 0) {
 					String selectSql = "SELECT TOP 1 assignment_id FROM kpi_assignments WHERE kpi_id = ? AND role = ? ORDER BY assignment_id DESC";
 					Integer assignmentId = jdbcTemplate.queryForObject(selectSql, Integer.class, kpiId, role);
-					
+
 					response.put("code", 200);
 					response.put("description", "Thành công");
 					response.put("assignment_id", assignmentId);
 
 					if (sendNotification) {
-						dispatchSingleAssignmentNotification(kpiId, departmentId, role, assignedBy);
+						dispatchSingleAssignmentNotification(kpiId, normalizedDeptId, role, assignedBy);
 					}
 				} else {
 					response.put("code", 500);
@@ -159,29 +233,89 @@ public class kpiExtend {
 				}
 			} else {
 				// Insert into kpi_assignments table
-				String sql = "INSERT INTO kpi_assignments (kpi_id, department_id, role, assigned_date, assigned_by) "
-						+ "VALUES (?, ?, ?, GETDATE(), ?)";
-				
 				org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
 				final String finalAssignedBy = assignedBy;
-				int rowsAffected = jdbcTemplate.update(con -> {
-					PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
-					ps.setInt(1, kpiId);
-					ps.setString(2, departmentId);
-					ps.setString(3, role);
-					ps.setString(4, finalAssignedBy);
-					return ps;
-				}, keyHolder);
-				
+				final String finalDeptId = normalizedDeptId;
+				final String finalUpdateMode = effUpdateMode;
+				final String finalSourceSystem = effSourceSystem;
+				final String finalSyncFrequency = effSyncFrequency;
+				final String finalSyncStatus = "AUTOMATED".equals(effUpdateMode) ? "PENDING" : null;
+				int rowsAffected;
+				if (isRoleA) {
+					try {
+						String insertWithSyncSql = "INSERT INTO kpi_assignments (kpi_id, department_id, role, assigned_date, assigned_by, update_mode, source_system, sync_frequency, sync_status, allow_manual_override) "
+								+ "VALUES (?, ?, ?, GETDATE(), ?, ?, ?, ?, ?, 1)";
+						rowsAffected = jdbcTemplate.update(con -> {
+							PreparedStatement ps = con.prepareStatement(insertWithSyncSql, java.sql.Statement.RETURN_GENERATED_KEYS);
+							ps.setInt(1, kpiId);
+							if (finalDeptId == null) {
+								ps.setNull(2, java.sql.Types.VARCHAR);
+							} else {
+								ps.setString(2, finalDeptId);
+							}
+							ps.setString(3, role);
+							ps.setString(4, finalAssignedBy);
+							ps.setString(5, finalUpdateMode);
+							if (finalSourceSystem == null) {
+								ps.setNull(6, java.sql.Types.VARCHAR);
+							} else {
+								ps.setString(6, finalSourceSystem);
+							}
+							if (finalSyncFrequency == null) {
+								ps.setNull(7, java.sql.Types.VARCHAR);
+							} else {
+								ps.setString(7, finalSyncFrequency);
+							}
+							if (finalSyncStatus == null) {
+								ps.setNull(8, java.sql.Types.VARCHAR);
+							} else {
+								ps.setString(8, finalSyncStatus);
+							}
+							return ps;
+						}, keyHolder);
+					} catch (Exception exSyncCol) {
+						logger.warn("Fallback insert without sync columns for kpiId=" + kpiId + ": " + exSyncCol.getMessage());
+						String sql = "INSERT INTO kpi_assignments (kpi_id, department_id, role, assigned_date, assigned_by) "
+								+ "VALUES (?, ?, ?, GETDATE(), ?)";
+						rowsAffected = jdbcTemplate.update(con -> {
+							PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+							ps.setInt(1, kpiId);
+							if (finalDeptId == null) {
+								ps.setNull(2, java.sql.Types.VARCHAR);
+							} else {
+								ps.setString(2, finalDeptId);
+							}
+							ps.setString(3, role);
+							ps.setString(4, finalAssignedBy);
+							return ps;
+						}, keyHolder);
+					}
+				} else {
+					String sql = "INSERT INTO kpi_assignments (kpi_id, department_id, role, assigned_date, assigned_by) "
+							+ "VALUES (?, ?, ?, GETDATE(), ?)";
+					rowsAffected = jdbcTemplate.update(con -> {
+						PreparedStatement ps = con.prepareStatement(sql, java.sql.Statement.RETURN_GENERATED_KEYS);
+						ps.setInt(1, kpiId);
+						if (finalDeptId == null) {
+							ps.setNull(2, java.sql.Types.VARCHAR);
+						} else {
+							ps.setString(2, finalDeptId);
+						}
+						ps.setString(3, role);
+						ps.setString(4, finalAssignedBy);
+						return ps;
+					}, keyHolder);
+				}
+
 				if (rowsAffected > 0) {
 					Integer assignmentId = keyHolder.getKey() != null ? keyHolder.getKey().intValue() : null;
-					
+
 					response.put("code", 200);
 					response.put("description", "Thành công");
 					response.put("assignment_id", assignmentId);
 
 					if (sendNotification) {
-						dispatchSingleAssignmentNotification(kpiId, departmentId, role, assignedBy);
+						dispatchSingleAssignmentNotification(kpiId, normalizedDeptId, role, assignedBy);
 					}
 				} else {
 					response.put("code", 500);
@@ -1573,7 +1707,7 @@ public class kpiExtend {
 					joAssign.put("sync_frequency", syncFreq != null ? syncFreq : JSONObject.NULL);
 					joAssign.put("sync_frequency_label", syncFreqLabel != null ? syncFreqLabel : JSONObject.NULL);
 					joAssign.put("sync_cron", sched != null ? sched.cron : JSONObject.NULL);
-					joAssign.put("source_system_label", sched != null ? sched.sourceLabel : (sourceSystem != null ? sourceSystem : JSONObject.NULL));
+					joAssign.put("source_system_label", sched != null ? sched.sourceLabel : (sourceSystem != null ? resolveSourceSystemLabel(sourceSystem) : JSONObject.NULL));
 					joAssign.put("last_synced_at", row.containsKey("last_synced_at") && row.get("last_synced_at") != null ? row.get("last_synced_at").toString() : JSONObject.NULL);
 					joAssign.put("sync_status", row.containsKey("sync_status") && row.get("sync_status") != null ? row.get("sync_status").toString().trim() : ("AUTOMATED".equals(updateMode) ? "SUCCESS" : JSONObject.NULL));
 					Object overrideObj = row.get("allow_manual_override");
@@ -1891,6 +2025,7 @@ public class kpiExtend {
 				joKpi.put("update_mode", isKpiAutomated ? "AUTOMATED" : "MANUAL");
 
 				KpiSyncScheduleInfo kpiSched = getKpiSyncScheduleInfo(currentKpiCode);
+				List<JSONObject> assignments = assignmentsMap.get(kpiId);
 				if (kpiSched != null) {
 					joKpi.put("sync_frequency", kpiSched.frequency);
 					joKpi.put("sync_frequency_label", kpiSched.frequencyLabel);
@@ -1898,14 +2033,34 @@ public class kpiExtend {
 					joKpi.put("source_system", kpiSched.sourceSystem);
 					joKpi.put("source_system_label", kpiSched.sourceLabel);
 				} else {
-					joKpi.put("sync_frequency", JSONObject.NULL);
-					joKpi.put("sync_frequency_label", JSONObject.NULL);
-					joKpi.put("sync_cron", JSONObject.NULL);
-					joKpi.put("source_system", JSONObject.NULL);
-					joKpi.put("source_system_label", JSONObject.NULL);
+					JSONObject roleAAssign = null;
+					if (assignments != null) {
+						for (JSONObject aObj : assignments) {
+							String aRole = aObj.isNull("role") ? "" : aObj.optString("role", "").trim();
+							if (aRole.isEmpty() || "A".equalsIgnoreCase(aRole)) {
+								roleAAssign = aObj;
+								break;
+							}
+						}
+					}
+					if (roleAAssign != null && "AUTOMATED".equalsIgnoreCase(roleAAssign.optString("update_mode", ""))) {
+						String aSys = roleAAssign.isNull("source_system") ? null : roleAAssign.optString("source_system", null);
+						String aSysLabel = roleAAssign.isNull("source_system_label") ? resolveSourceSystemLabel(aSys) : roleAAssign.optString("source_system_label", null);
+						String aFreq = roleAAssign.isNull("sync_frequency") ? null : roleAAssign.optString("sync_frequency", null);
+						String aFreqLabel = roleAAssign.isNull("sync_frequency_label") ? null : roleAAssign.optString("sync_frequency_label", null);
+						joKpi.put("sync_frequency", aFreq != null ? aFreq : JSONObject.NULL);
+						joKpi.put("sync_frequency_label", aFreqLabel != null ? aFreqLabel : JSONObject.NULL);
+						joKpi.put("sync_cron", JSONObject.NULL);
+						joKpi.put("source_system", aSys != null ? aSys : JSONObject.NULL);
+						joKpi.put("source_system_label", aSysLabel != null ? aSysLabel : JSONObject.NULL);
+					} else {
+						joKpi.put("sync_frequency", JSONObject.NULL);
+						joKpi.put("sync_frequency_label", JSONObject.NULL);
+						joKpi.put("sync_cron", JSONObject.NULL);
+						joKpi.put("source_system", JSONObject.NULL);
+						joKpi.put("source_system_label", JSONObject.NULL);
+					}
 				}
-
-				List<JSONObject> assignments = assignmentsMap.get(kpiId);
 				String lastSyncedAt = null;
 				String syncStatus = null;
 				if (assignments != null && !assignments.isEmpty()) {
@@ -2725,6 +2880,36 @@ public class kpiExtend {
 				return new KpiSyncScheduleInfo("MONTHLY", "Hằng tháng (ngày 01 lúc 00:30)", "0 30 0 1 * ?", "KIEMDINH_TBL_MINHCHUNG", "Kiểm định");
 			default:
 				return null;
+		}
+	}
+
+	public static String resolveSourceSystemLabel(String sourceSystem) {
+		if (sourceSystem == null) return null;
+		String code = sourceSystem.trim();
+		if (code.isEmpty()) return null;
+		switch (code.toUpperCase()) {
+			case "OPENALEX_SCOPUS_WOS":
+				return "OpenAlex + Scopus/WoS";
+			case "OPENALEX_PERSONNEL":
+				return "OpenAlex + Nhân sự";
+			case "OPENALEX_SCIMAGO":
+				return "OpenAlex + SCImago";
+			case "PERSONNEL_DB":
+				return "Đồng bộ từ S-Link";
+			case "KIEMDINH_TBL_MINHCHUNG":
+				return "Kiểm định";
+			case "SIS":
+				return "Hệ thống quản lý SV (SIS)";
+			case "LMS_MOODLE":
+				return "LMS Moodle";
+			case "QA_DASHBOARD":
+				return "Dashboard QA";
+			case "QA_CAPA":
+				return "Hệ thống QA CAPA";
+			case "SLINK_SURVEY":
+				return "Hệ thống Khảo sát S-Link";
+			default:
+				return code;
 		}
 	}
 
@@ -3565,6 +3750,7 @@ public class kpiExtend {
 			   .append("  dp.evidence_link, dp.evidence_file_name, dp.evidence_file_size, dp.is_approved, dp.approved_by, dp.approved_at, ")
 			   .append("  COALESCE(NULLIF(dp.department_id, ''), la.department_id) AS department_id, ")
 			   .append("  COALESCE(dp_o.ten, dp_o.tenVietTat, la_o.ten, la_o.tenVietTat, N'Toàn Học viện') AS department_name, ")
+			   .append("  la.update_mode, la.source_system, la.sync_frequency, la.sync_status, la.last_synced_at, ")
 			   .append("  COALESCE(p_up.fullname, u_up.Email, CAST(dp.updated_by AS VARCHAR(100))) AS updated_by_name, ")
 			   .append("  u_up.Email AS updated_by_email, ")
 			   .append("  COALESCE(p_ap.fullname, u_ap.Email, CAST(dp.approved_by AS VARCHAR(100))) AS approved_by_name ")
@@ -3576,7 +3762,7 @@ public class kpiExtend {
 			   .append("LEFT JOIN kpi_data_points dp WITH (NOLOCK) ON k.kpi_id = dp.kpi_id AND pi.period_id = dp.period_id ")
 			   .append("LEFT JOIN orgs dp_o WITH (NOLOCK) ON CAST(dp.department_id AS VARCHAR(100)) = CAST(dp_o.id AS VARCHAR(100)) AND (dp_o.isDeleted = 0 OR dp_o.isDeleted IS NULL) ")
 			   .append("OUTER APPLY ( ")
-			   .append("  SELECT TOP 1 a.department_id ")
+			   .append("  SELECT TOP 1 a.department_id, a.update_mode, a.source_system, a.sync_frequency, a.sync_status, a.last_synced_at ")
 			   .append("  FROM kpi_assignments a WITH (NOLOCK) ")
 			   .append("  WHERE a.kpi_id = k.kpi_id AND a.role = 'A' ")
 			   .append("  ORDER BY a.assignment_id DESC ")
@@ -3665,6 +3851,21 @@ public class kpiExtend {
 
 				item.put("department_id", row.get("department_id") != null ? row.get("department_id").toString() : "");
 				item.put("department_name", row.get("department_name") != null ? row.get("department_name").toString() : "Toàn Học viện");
+
+				String entryKpiCode = row.get("kpi_code") != null ? row.get("kpi_code").toString().trim() : "";
+				KpiSyncScheduleInfo entrySched = getKpiSyncScheduleInfo(entryKpiCode);
+				String rawEntryUpdateMode = row.get("update_mode") != null ? row.get("update_mode").toString().trim() : null;
+				String rawEntrySourceSystem = row.get("source_system") != null ? row.get("source_system").toString().trim() : null;
+				String effEntryUpdateMode = (entrySched != null || "AUTOMATED".equalsIgnoreCase(rawEntryUpdateMode)) ? "AUTOMATED" : "MANUAL";
+				String effEntrySourceSystem = entrySched != null ? entrySched.sourceSystem : ("AUTOMATED".equals(effEntryUpdateMode) ? rawEntrySourceSystem : null);
+				String effEntrySourceLabel = entrySched != null ? entrySched.sourceLabel : (effEntrySourceSystem != null ? resolveSourceSystemLabel(effEntrySourceSystem) : null);
+
+				item.put("update_mode", effEntryUpdateMode);
+				item.put("source_system", effEntrySourceSystem != null ? effEntrySourceSystem : JSONObject.NULL);
+				item.put("source_system_label", effEntrySourceLabel != null ? effEntrySourceLabel : JSONObject.NULL);
+				item.put("sync_frequency", entrySched != null ? entrySched.frequency : (row.get("sync_frequency") != null ? row.get("sync_frequency").toString().trim() : JSONObject.NULL));
+				item.put("sync_status", row.get("sync_status") != null ? row.get("sync_status").toString().trim() : JSONObject.NULL);
+				item.put("last_synced_at", row.get("last_synced_at") != null ? row.get("last_synced_at").toString() : JSONObject.NULL);
 
 				item.put("updated_by_name", row.get("updated_by_name") != null ? row.get("updated_by_name").toString() : JSONObject.NULL);
 				item.put("updated_by_email", row.get("updated_by_email") != null ? row.get("updated_by_email").toString() : JSONObject.NULL);
