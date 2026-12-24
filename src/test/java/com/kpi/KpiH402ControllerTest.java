@@ -277,4 +277,50 @@ class KpiH402ControllerTest {
         assertNull(controller.normalizeSchoolYear("2025-2025"));
         assertNull(controller.normalizeSchoolYear("2025-2028"));
     }
+
+    @Test
+    void saveManualWithBackfillAllowsHistoricalTermAndCreatesMissingPeriodInstance() throws Exception {
+        when(jdbcTemplate.queryForList(contains("SELECT id, period_code FROM dbo.kpi_h402_manual_summary")))
+                .thenReturn(Collections.emptyList());
+        Map<String, Object> kpiRow = new LinkedHashMap<>();
+        kpiRow.put("kpi_id", 33);
+        kpiRow.put("target", 3.5);
+        when(jdbcTemplate.queryForList(contains("SELECT TOP 1 kpi_id, target FROM dbo.kpi_definitions WHERE kpi_code = 'H4.02'")))
+                .thenReturn(List.of(kpiRow));
+        when(jdbcTemplate.queryForObject(
+                contains("FROM dbo.period_instances WHERE period_code = ?"),
+                eq(Integer.class),
+                eq("TERM_2024-2025_HK1"),
+                eq("%2024-2025%"),
+                eq("%HK1%")
+        )).thenReturn(null);
+        when(kpiExtendService.resolveOrCreatePeriodInstanceByCode(6, "term", "TERM_2024-2025_HK1"))
+                .thenReturn(501);
+        when(jdbcTemplate.queryForList(contains("SELECT TOP 1 data_id FROM dbo.kpi_data_points"), any(Object[].class)))
+                .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForList(contains("SELECT DISTINCT department_id FROM dbo.kpi_assignments"), eq(String.class), eq(33)))
+                .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_h402_manual_summary ORDER BY")))
+                .thenReturn(List.of(sampleRow("TERM_2024-2025_HK1", "HK1", "2024-2025", 3.95, "MANUAL_DIRECT", "")));
+
+        mockMvc.perform(post("/kpi/h402/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"term\":\"HK1\",\"school_year\":\"2024-2025\",\"average_score\":3.95,\"period\":\"TERM_2025-2026_HK2\",\"is_backfill\":true,\"department_id\":\"DEPT_CTSV\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_period").value("TERM_2024-2025_HK1"))
+                .andExpect(jsonPath("$.active_value").value(3.95));
+
+        verify(kpiExtendService).resolveOrCreatePeriodInstanceByCode(6, "term", "TERM_2024-2025_HK1");
+        verify(jdbcTemplate).update(
+                contains("INSERT INTO dbo.kpi_data_points (kpi_id, period_id, department_id"),
+                eq(33),
+                eq(501),
+                eq("DEPT_CTSV"),
+                any(),
+                eq(5),
+                anyString(),
+                eq("MANUAL_DIRECT")
+        );
+    }
 }

@@ -26,6 +26,8 @@ class KpiPeriodValidationHelperTest {
         assertNull(KpiPeriodValidationHelper.validateSingleCycle("TERM_2025-2026_HK1", List.of("SEMESTER_1_2025-2026")));
         assertNull(KpiPeriodValidationHelper.validateSingleCycle("HK2 2025-2026", List.of("TERM_2025-2026_HK2")));
         assertNull(KpiPeriodValidationHelper.validateSingleCycle("TERM_2025-2026_HK3", List.of("Học kỳ 3 2025-2026")));
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("2025-HK1", List.of("TERM_2025-2026_HK1")));
+        assertNull(KpiPeriodValidationHelper.validateSingleCycle("2025-S1", List.of("TERM_2025-2026_HK1")));
     }
 
     @Test

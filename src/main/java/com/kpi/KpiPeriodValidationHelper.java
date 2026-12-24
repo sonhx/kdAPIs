@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 public final class KpiPeriodValidationHelper {
 
     private static final Pattern SCHOOL_YEAR_PATTERN = Pattern.compile("(\\d{4})\\s*[-–_]\\s*(\\d{4})");
-    private static final Pattern TERM_PATTERN = Pattern.compile("(?:HK|SEMESTER|HOC\\s*KY|HỌC\\s*KỲ)[_\\s-]*([123])", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern TERM_PATTERN = Pattern.compile("(?:HK|SEMESTER|HOC\\s*KY|HỌC\\s*KỲ|(?<=\\d{4}[-_])S)[_\\s-]*([123])", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern QUARTER_YQ_PATTERN = Pattern.compile("(?:QUARTER(?:LY)?[_\\s-]*)?(20\\d{2}|19\\d{2})\\s*[-/_\\s]\\s*(?:QUÝ|QUY|QUARTER|Q)[_\\s-]*([1-4])\\b", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern QUARTER_QY_PATTERN = Pattern.compile("(?:QUARTER(?:LY)?[_\\s-]*|QUÝ\\s*|QUY\\s*|Q\\s*)([1-4])(?:\\s*[-/_]\\s*|\\s+(?:NĂM|NAM)\\s+|\\s+)(20\\d{2}|19\\d{2})\\b", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern MONTH_YMD_PATTERN = Pattern.compile("(?:MONTH(?:LY)?[_\\s-]*)?(20\\d{2}|19\\d{2})\\s*[-/_]\\s*(0?[1-9]|1[0-2])\\b", Pattern.CASE_INSENSITIVE);
@@ -53,6 +53,13 @@ public final class KpiPeriodValidationHelper {
 
         if (hasSchoolYear && hasTerm) {
             return "TERM:" + schoolYear + ":HK" + termNum;
+        }
+        if (hasTerm) {
+            Matcher singleYearForTerm = SINGLE_YEAR_PATTERN.matcher(clean);
+            if (singleYearForTerm.find()) {
+                int y = Integer.parseInt(singleYearForTerm.group(1));
+                return "TERM:" + y + "-" + (y + 1) + ":HK" + termNum;
+            }
         }
         if (hasSchoolYear) {
             return "SY:" + schoolYear;

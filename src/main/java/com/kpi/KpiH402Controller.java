@@ -168,6 +168,11 @@ public class KpiH402Controller {
             String rawSchoolYear = body != null && body.get("school_year") != null ? String.valueOf(body.get("school_year")).trim() : null;
             Object rawScoreObj = body != null ? body.get("average_score") : null;
             Integer uploadedBy = parseIntegerObj(body != null ? body.get("uploaded_by") : null);
+            boolean isBackfill = body != null && (Boolean.TRUE.equals(body.get("is_backfill"))
+                    || "true".equalsIgnoreCase(String.valueOf(body.get("is_backfill"))));
+            String departmentId = body != null && body.get("department_id") != null
+                    ? String.valueOf(body.get("department_id")).trim()
+                    : null;
 
             TermPeriodInfo fallbackFromPeriod = parseTermPeriod(periodParam);
             String term = (rawTerm != null && !rawTerm.isEmpty())
@@ -203,12 +208,14 @@ public class KpiH402Controller {
 
             TermPeriodInfo periodInfo = new TermPeriodInfo(term, schoolYear);
 
-            // Policy 1A: ensure submitted Term + School Year matches selected KPI card period (if supplied)
-            String cycleError = KpiPeriodValidationHelper.validateSingleCycle(periodParam, List.of(periodInfo.periodCode));
-            if (cycleError != null) {
-                result.put("status", "ERROR");
-                result.put("message", cycleError);
-                return jsonBadRequest(result);
+            // Policy 1A: ensure submitted Term + School Year matches selected KPI card period (unless in Hồi tố/backfill mode)
+            if (!isBackfill) {
+                String cycleError = KpiPeriodValidationHelper.validateSingleCycle(periodParam, List.of(periodInfo.periodCode));
+                if (cycleError != null) {
+                    result.put("status", "ERROR");
+                    result.put("message", cycleError);
+                    return jsonBadRequest(result);
+                }
             }
 
             ManualSatisfactionRow rec = new ManualSatisfactionRow();
@@ -222,7 +229,7 @@ public class KpiH402Controller {
             rec.fileName = null;
             rec.batchId = UUID.randomUUID().toString();
 
-            persistManualRow(rec, uploadedBy);
+            persistManualRow(rec, uploadedBy, departmentId);
 
             JSONObject dataRes = buildDataResponse(rec.periodCode, true);
             dataRes.put("status", "SUCCESS");
@@ -244,7 +251,9 @@ public class KpiH402Controller {
     public ResponseEntity<String> uploadExcel(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "is_backfill", required = false, defaultValue = "false") boolean isBackfill,
+            @RequestParam(value = "department_id", required = false) String departmentId) {
         JSONObject result = new JSONObject();
         try {
             if (file == null || file.isEmpty()) {
@@ -416,8 +425,8 @@ public class KpiH402Controller {
                 return jsonBadRequest(result);
             }
 
-            // Enforce Policy 1A: strict single-cycle validation against selected KPI card period
-            String cycleError = KpiPeriodValidationHelper.validateSingleCycle(period, parsedByPeriod.keySet());
+            // Enforce Policy 1A: strict single-cycle validation against selected KPI card period (or within file for Hồi tố/backfill)
+            String cycleError = KpiPeriodValidationHelper.validateSingleCycle(isBackfill ? null : period, parsedByPeriod.keySet());
             if (cycleError != null) {
                 result.put("status", "ERROR");
                 result.put("message", cycleError);
@@ -426,7 +435,7 @@ public class KpiH402Controller {
 
             String activePeriod = null;
             for (ManualSatisfactionRow rec : parsedByPeriod.values()) {
-                persistManualRow(rec, uploadedBy);
+                persistManualRow(rec, uploadedBy, departmentId);
                 activePeriod = rec.periodCode;
             }
 
@@ -578,7 +587,7 @@ public class KpiH402Controller {
     // Persistence & Response Helpers
     // -------------------------------------------------------------------------
 
-    private void persistManualRow(ManualSatisfactionRow rec, Integer uploadedBy) {
+    private void persistManualRow(ManualSatisfactionRow rec, Integer uploadedBy, String departmentId) {
         deleteExistingPeriodRows(rec.periodCode);
 
         jdbcTemplate.update(
@@ -609,7 +618,7 @@ public class KpiH402Controller {
         );
 
         String syncNote = buildCalcNote(rec.reportPeriodLabel, rec.averageScore.doubleValue(), rec.sourceMode, rec.fileName);
-        syncToKpiDataPoints(rec.periodCode, rec.term, rec.schoolYear, rec.averageScore, syncNote, rec.sourceMode);
+        syncToKpiDataPoints(rec.periodCode, rec.term, rec.schoolYear, rec.averageScore, syncNote, rec.sourceMode, departmentId);
         invalidateKpiCache();
     }
 
@@ -737,7 +746,7 @@ public class KpiH402Controller {
     }
 
     private void syncToKpiDataPoints(String periodCode, String term, String schoolYear,
-                                     BigDecimal actualValue, String notes, String entrySource) {
+                                     BigDecimal actualValue, String notes, String entrySource, String explicitDeptId) {
         try {
             Integer kpiId = null;
             double targetVal = DEFAULT_TARGET;
@@ -784,16 +793,24 @@ public class KpiH402Controller {
                 );
             }
 
-            // 2. Assigned department records (respecting manual lock)
+            // 2. Assigned & explicit department records (respecting manual lock)
             try {
+                Set<String> targetDeptIds = new LinkedHashSet<>();
                 List<String> assignedDeptIds = jdbcTemplate.queryForList(
                     "SELECT DISTINCT department_id FROM dbo.kpi_assignments WHERE kpi_id = ? AND department_id IS NOT NULL",
                     String.class, kpiId
                 );
-                for (String deptId : assignedDeptIds) {
-                    if (deptId == null || deptId.trim().isEmpty() || "null".equalsIgnoreCase(deptId.trim())) {
-                        continue;
+                if (assignedDeptIds != null) {
+                    for (String d : assignedDeptIds) {
+                        if (d != null && !d.trim().isEmpty() && !"null".equalsIgnoreCase(d.trim())) {
+                            targetDeptIds.add(d.trim());
+                        }
                     }
+                }
+                if (explicitDeptId != null && !explicitDeptId.trim().isEmpty() && !"null".equalsIgnoreCase(explicitDeptId.trim())) {
+                    targetDeptIds.add(explicitDeptId.trim());
+                }
+                for (String deptId : targetDeptIds) {
                     List<Map<String, Object>> deptRows = jdbcTemplate.queryForList(
                         "SELECT TOP 1 data_id FROM dbo.kpi_data_points WHERE kpi_id = ? AND period_id = ? AND department_id = ? ORDER BY data_id DESC",
                         kpiId, periodId, deptId
@@ -848,20 +865,36 @@ public class KpiH402Controller {
     }
 
     private Integer resolvePeriodId(String periodCode, String term, String schoolYear) {
+        Integer found = null;
         try {
             if (term != null && schoolYear != null) {
-                return jdbcTemplate.queryForObject(
+                found = jdbcTemplate.queryForObject(
                     "SELECT TOP 1 period_id FROM dbo.period_instances WHERE period_code = ? OR (cycle_id = 6 AND period_code LIKE ? AND period_code LIKE ?)",
                     Integer.class, periodCode, "%" + schoolYear + "%", "%" + term + "%"
                 );
+            } else {
+                found = jdbcTemplate.queryForObject(
+                    "SELECT TOP 1 period_id FROM dbo.period_instances WHERE period_code = ?",
+                    Integer.class, periodCode
+                );
             }
-            return jdbcTemplate.queryForObject(
-                "SELECT TOP 1 period_id FROM dbo.period_instances WHERE period_code = ?",
-                Integer.class, periodCode
-            );
         } catch (Exception ignore) {
-            return null;
+            found = null;
         }
+        if (found != null && found > 0) {
+            return found;
+        }
+        if (kpiExtendService != null) {
+            try {
+                int createdId = kpiExtendService.resolveOrCreatePeriodInstanceByCode(6, "term", periodCode);
+                if (createdId > 0) {
+                    return createdId;
+                }
+            } catch (Exception ex) {
+                log.warn("Notice creating historical period_instance for H4.02 ({}): {}", periodCode, ex.getMessage());
+            }
+        }
+        return null;
     }
 
     // -------------------------------------------------------------------------
