@@ -220,18 +220,13 @@ public class KpiT106Controller {
 
     private ResponseEntity<byte[]> downloadShortFormTemplate() {
         try {
-            String[] possiblePaths = {
-                    "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + T106_TEMPLATE_FILENAME,
-                    "public/templates/" + T106_TEMPLATE_FILENAME
-            };
-            for (String p : possiblePaths) {
-                File f = new File(p);
-                if (f.exists() && f.canRead()) {
-                    byte[] data = Files.readAllBytes(Paths.get(p));
-                    return buildXlsxDownloadResponse(data, T106_TEMPLATE_FILENAME);
-                }
+            byte[] canonical = KpiTemplateProfileHelper.loadCanonicalTemplate(
+                    T106_TEMPLATE_FILENAME, KpiTemplateProfileHelper.PROFILE_SHORT, T106_TEMPLATE_FILENAME);
+            if (canonical != null) {
+                return buildXlsxDownloadResponse(canonical, T106_TEMPLATE_FILENAME);
             }
-            byte[] fallback = buildShortFallbackWorkbook();
+            byte[] fallback = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                    buildShortFallbackWorkbook(), KpiTemplateProfileHelper.PROFILE_SHORT, "T1.06", T106_TEMPLATE_FILENAME);
             return buildXlsxDownloadResponse(fallback, T106_TEMPLATE_FILENAME);
         } catch (Exception e) {
             log.error("Error generating T1.06 short-form template", e);

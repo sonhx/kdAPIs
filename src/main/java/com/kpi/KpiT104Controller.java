@@ -106,11 +106,16 @@ public class KpiT104Controller {
         boolean useLongForm = DEFAULT_LONG_FORM || longForm;
         try {
             byte[] data;
+            String profile = useLongForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
             if (useLongForm) {
                 List<KpiT103Controller.ProgramItem> programs = loadUndergraduatePrograms();
                 data = buildDynamicTemplateWorkbook(programs);
             } else {
-                byte[] staticData = loadStaticShortTemplate(TEMPLATE_FILENAME);
+                byte[] staticData = KpiTemplateProfileHelper.loadCanonicalTemplate(
+                        TEMPLATE_FILENAME, KpiTemplateProfileHelper.PROFILE_SHORT, TEMPLATE_FILENAME);
+                if (staticData == null) {
+                    staticData = loadStaticShortTemplate(TEMPLATE_FILENAME);
+                }
                 if (staticData != null) {
                     data = staticData;
                 } else {
@@ -118,6 +123,7 @@ public class KpiT104Controller {
                     data = buildShortTemplateWorkbook(schoolYear);
                 }
             }
+            data = KpiTemplateProfileHelper.stampKeywordsIfMissing(data, profile, "T1.04", TEMPLATE_FILENAME);
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));

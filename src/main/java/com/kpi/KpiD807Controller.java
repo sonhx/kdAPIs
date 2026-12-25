@@ -332,18 +332,10 @@ public class KpiD807Controller {
         try {
             boolean useLongForm = LONG_FORM || longForm;
             String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
-            String[] candidatePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
-                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + targetFilename,
-                "public/templates/" + targetFilename,
-                "templates/" + targetFilename
-            };
-            for (String p : candidatePaths) {
-                File f = new File(p);
-                if (f.exists() && f.isFile() && f.canRead()) {
-                    byte[] bytes = Files.readAllBytes(Paths.get(f.getAbsolutePath()));
-                    return buildXlsxDownloadResponse(bytes, targetFilename);
-                }
+            String profile = useLongForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
+            byte[] canonicalBytes = KpiTemplateProfileHelper.loadCanonicalTemplate(TEMPLATE_FILENAME, profile, targetFilename);
+            if (canonicalBytes != null) {
+                return buildXlsxDownloadResponse(canonicalBytes, TEMPLATE_FILENAME);
             }
             byte[] fallback = useLongForm ? generateTemplateFallback() : generateShortTemplateFallback();
             return buildXlsxDownloadResponse(fallback, targetFilename);

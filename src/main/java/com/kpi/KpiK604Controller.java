@@ -166,24 +166,16 @@ public class KpiK604Controller {
     // 1. GET /kpi/k604/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
         try {
-            String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
-            };
-
-            byte[] data = null;
-            for (String p : possiblePaths) {
-                File f = new File(p);
-                if (f.exists() && f.canRead()) {
-                    data = Files.readAllBytes(Paths.get(p));
-                    break;
-                }
-            }
+            String profile = longForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
+            String legacyName = longForm ? "mau_k604_bao_cao_tu_danh_gia_cap_co_so_long.xlsx" : TEMPLATE_FILENAME;
+            byte[] data = KpiTemplateProfileHelper.loadCanonicalTemplate(TEMPLATE_FILENAME, profile, legacyName);
 
             if (data == null) {
                 data = generateFallbackTemplateBytes();
+                data = KpiTemplateProfileHelper.stampKeywordsIfMissing(data, profile, "K6.04", TEMPLATE_FILENAME);
             }
 
             HttpHeaders headers = new HttpHeaders();

@@ -144,20 +144,8 @@ public class KpiC504Controller {
         try {
             boolean useLongForm = LONG_FORM || longForm;
             String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
-            String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
-                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + targetFilename,
-                "public/templates/" + targetFilename
-            };
-
-            byte[] data = null;
-            for (String p : possiblePaths) {
-                File f = new File(p);
-                if (f.exists() && f.canRead()) {
-                    data = Files.readAllBytes(Paths.get(p));
-                    break;
-                }
-            }
+            String profile = useLongForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
+            byte[] data = KpiTemplateProfileHelper.loadCanonicalTemplate(TEMPLATE_FILENAME, profile, targetFilename);
 
             if (data == null) {
                 data = useLongForm ? generateFallbackTemplateBytes() : generateShortFallbackTemplateBytes();

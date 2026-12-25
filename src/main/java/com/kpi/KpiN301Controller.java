@@ -124,19 +124,8 @@ public class KpiN301Controller {
         try {
             boolean useLongForm = Boolean.TRUE.equals(longFormParam) || LONG_FORM;
             String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
-            String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
-                "public/templates/" + targetFilename
-            };
-
-            byte[] data = null;
-            for (String p : possiblePaths) {
-                File f = new File(p);
-                if (f.exists() && f.canRead()) {
-                    data = Files.readAllBytes(Paths.get(p));
-                    break;
-                }
-            }
+            String profile = useLongForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
+            byte[] data = KpiTemplateProfileHelper.loadCanonicalTemplate(TEMPLATE_FILENAME, profile, targetFilename);
 
             if (data == null) {
                 data = useLongForm ? generateLongFallbackTemplateBytes() : generateShortFallbackTemplateBytes();
