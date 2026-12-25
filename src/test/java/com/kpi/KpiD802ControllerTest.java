@@ -57,9 +57,13 @@ class KpiD802ControllerTest {
             assertEquals("Huongdan", wb.getSheetName(1));
             Row headerRow = wb.getSheetAt(0).getRow(3);
             assertNotNull(headerRow);
-            assertEquals(6, headerRow.getLastCellNum());
-            assertTrue(headerRow.getCell(5).getStringCellValue().contains("D8.02"));
-            assertNull(headerRow.getCell(6));
+            assertEquals(4, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(0).getStringCellValue().contains("Học kỳ"));
+            assertTrue(headerRow.getCell(1).getStringCellValue().contains("Năm học"));
+            assertTrue(headerRow.getCell(2).getStringCellValue().contains("GV"));
+            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Tổng"));
+            assertNull(headerRow.getCell(4));
+            assertFalse(wb.getSheetAt(0).getDataValidations().isEmpty());
         }
 
         MvcResult res803 = mockMvc.perform(get("/kpi/d803/template"))
@@ -71,9 +75,13 @@ class KpiD802ControllerTest {
             assertEquals("Huongdan", wb.getSheetName(1));
             Row headerRow = wb.getSheetAt(0).getRow(3);
             assertNotNull(headerRow);
-            assertEquals(6, headerRow.getLastCellNum());
-            assertTrue(headerRow.getCell(5).getStringCellValue().contains("D8.03"));
-            assertNull(headerRow.getCell(6));
+            assertEquals(4, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(0).getStringCellValue().contains("Học kỳ"));
+            assertTrue(headerRow.getCell(1).getStringCellValue().contains("Năm học"));
+            assertTrue(headerRow.getCell(2).getStringCellValue().contains("SV"));
+            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Tổng"));
+            assertNull(headerRow.getCell(4));
+            assertFalse(wb.getSheetAt(0).getDataValidations().isEmpty());
         }
     }
 
@@ -90,12 +98,12 @@ class KpiD802ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
             Row gvRow = gvSheet.getRow(4); // Single cycle row (Row 5)
-            gvRow.getCell(1).setCellValue("HK1");
-            gvRow.getCell(2).setCellValue("2025-2026");
+            gvRow.getCell(0).setCellValue("HK1");
+            gvRow.getCell(1).setCellValue("2025-2026");
+            if (gvRow.getCell(2) == null) gvRow.createCell(2);
             if (gvRow.getCell(3) == null) gvRow.createCell(3);
-            if (gvRow.getCell(4) == null) gvRow.createCell(4);
-            gvRow.getCell(3).setCellValue(320); // active lecturers
-            gvRow.getCell(4).setCellValue(400); // total lecturers -> 80.00%
+            gvRow.getCell(2).setCellValue(320); // active lecturers
+            gvRow.getCell(3).setCellValue(400); // total lecturers -> 80.00%
             wb.write(out);
             filledBytes = out.toByteArray();
         }
@@ -160,12 +168,12 @@ class KpiD802ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet svSheet = wb.getSheet("D8.03 - Sinh vien");
             Row svRow = svSheet.getRow(4); // Single cycle row (Row 5)
-            svRow.getCell(1).setCellValue("HK1");
-            svRow.getCell(2).setCellValue("2025-2026");
+            svRow.getCell(0).setCellValue("HK1");
+            svRow.getCell(1).setCellValue("2025-2026");
+            if (svRow.getCell(2) == null) svRow.createCell(2);
             if (svRow.getCell(3) == null) svRow.createCell(3);
-            if (svRow.getCell(4) == null) svRow.createCell(4);
-            svRow.getCell(3).setCellValue(12750);
-            svRow.getCell(4).setCellValue(15000); // 85.00%
+            svRow.getCell(2).setCellValue(12750);
+            svRow.getCell(3).setCellValue(15000); // 85.00%
             wb.write(out);
             filledD803 = out.toByteArray();
         }
@@ -239,12 +247,12 @@ class KpiD802ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
             Row gvRow = gvSheet.getRow(4);
-            gvRow.getCell(1).setCellValue("HK1");
-            gvRow.getCell(2).setCellValue("2025-2026");
+            gvRow.getCell(0).setCellValue("HK1");
+            gvRow.getCell(1).setCellValue("2025-2026");
+            if (gvRow.getCell(2) == null) gvRow.createCell(2);
             if (gvRow.getCell(3) == null) gvRow.createCell(3);
-            if (gvRow.getCell(4) == null) gvRow.createCell(4);
-            gvRow.getCell(3).setCellValue(500);
-            gvRow.getCell(4).setCellValue(400);
+            gvRow.getCell(2).setCellValue(500);
+            gvRow.getCell(3).setCellValue(400);
             wb.write(out);
             invalidBytes = out.toByteArray();
         }
@@ -323,12 +331,12 @@ class KpiD802ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
             Row r = gvSheet.getRow(4);
-            r.getCell(1).setCellValue("HK2");
-            r.getCell(2).setCellValue("2025-2026");
+            r.getCell(0).setCellValue("HK2");
+            r.getCell(1).setCellValue("2025-2026");
+            if (r.getCell(2) == null) r.createCell(2);
             if (r.getCell(3) == null) r.createCell(3);
-            if (r.getCell(4) == null) r.createCell(4);
-            r.getCell(3).setCellValue(320);
-            r.getCell(4).setCellValue(400);
+            r.getCell(2).setCellValue(320);
+            r.getCell(3).setCellValue(400);
             wb.write(out);
             mismatchBytes = out.toByteArray();
         }
@@ -352,19 +360,18 @@ class KpiD802ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet gvSheet = wb.getSheet("D8.02 - Giang vien");
             Row r1 = gvSheet.getRow(4);
-            r1.getCell(1).setCellValue("HK1");
-            r1.getCell(2).setCellValue("2025-2026");
+            r1.getCell(0).setCellValue("HK1");
+            r1.getCell(1).setCellValue("2025-2026");
+            if (r1.getCell(2) == null) r1.createCell(2);
             if (r1.getCell(3) == null) r1.createCell(3);
-            if (r1.getCell(4) == null) r1.createCell(4);
-            r1.getCell(3).setCellValue(320);
-            r1.getCell(4).setCellValue(400);
+            r1.getCell(2).setCellValue(320);
+            r1.getCell(3).setCellValue(400);
 
             Row r2 = gvSheet.createRow(5);
-            r2.createCell(0).setCellValue(2);
-            r2.createCell(1).setCellValue("HK2");
-            r2.createCell(2).setCellValue("2025-2026");
-            r2.createCell(3).setCellValue(340);
-            r2.createCell(4).setCellValue(400);
+            r2.createCell(0).setCellValue("HK2");
+            r2.createCell(1).setCellValue("2025-2026");
+            r2.createCell(2).setCellValue(340);
+            r2.createCell(3).setCellValue(400);
             wb.write(out);
             multiBytes = out.toByteArray();
         }

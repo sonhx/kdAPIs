@@ -191,19 +191,17 @@ public class KpiG210Controller {
     private byte[] buildFallbackWorkbook() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet sheet = wb.createSheet("G2.10 - Ty le GV co huu SV");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             sheet.createRow(0).createCell(0).setCellValue("HOC VIEN CONG NGHE BUU CHINH VIEN THONG");
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
             sheet.createRow(1).createCell(0).setCellValue("Bieu mau nhap lieu KPI G2.10 - TY LE GIANG VIEN CO HUU / SINH VIEN (FTE)");
 
             Row hdr = sheet.createRow(3);
             String[] headers = {
                 "STT",
-                "Năm học (*)",
-                "Số GV cơ hữu (FTE GV) (*)",
-                "Tổng số SV (FTE SV) (*)",
-                "Tỷ lệ G2.10 (FTE GV / FTE SV)",
-                "Quy đổi (SV / 1 GV)"
+                "Năm học",
+                "Số GV cơ hữu (FTE GV)",
+                "Tổng số SV (FTE SV)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -212,8 +210,6 @@ public class KpiG210Controller {
             Row r = sheet.createRow(4);
             r.createCell(0).setCellValue(1);
             r.createCell(1).setCellValue("2025-2026");
-            r.createCell(4).setCellFormula("IF(AND(ISNUMBER(D5),D5>0,ISNUMBER(C5),C5>0),ROUND(C5/D5,4),\"\")");
-            r.createCell(5).setCellFormula("IF(AND(ISNUMBER(D5),D5>0,ISNUMBER(C5),C5>0),ROUND(D5/C5,2),\"\")");
 
             XSSFSheet info = wb.createSheet("Huongdan");
             info.setColumnWidth(0, 24000);

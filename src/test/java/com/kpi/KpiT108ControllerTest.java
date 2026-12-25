@@ -108,13 +108,16 @@ class KpiT108ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(content))) {
             Sheet ws = wb.getSheetAt(0);
             assertEquals("Nhập liệu T1.08", ws.getSheetName());
+            Row hdr = ws.getRow(4);
+            assertNotNull(hdr);
+            assertEquals(5, hdr.getLastCellNum());
             Row row6 = ws.getRow(5);
             assertNotNull(row6);
             assertEquals(1.0, row6.getCell(0).getNumericCellValue());
             assertEquals("HK2", row6.getCell(1).getStringCellValue());
             assertEquals("2025-2026", row6.getCell(2).getStringCellValue());
-            assertTrue(row6.getCell(5).getCellFormula().contains("E6/D6"));
-            assertTrue(row6.getCell(6).getCellFormula().contains("E6>D6"));
+            assertNull(row6.getCell(5));
+            assertNull(row6.getCell(6));
             for (int r = 6; r <= ws.getLastRowNum(); r++) {
                 assertNull(ws.getRow(r), "Expected no rows after Row 6 but found row index " + r);
             }

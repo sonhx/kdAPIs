@@ -50,7 +50,9 @@ import java.util.regex.Pattern;
 public class KpiK605Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiK605Controller.class);
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_k605_minh_chung_qa_so_hoa.xlsx";
+    private static final String LONG_TEMPLATE_FILENAME = "mau_k605_minh_chung_qa_so_hoa_long.xlsx";
     private static final DateTimeFormatter DISPLAY_DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
         DateTimeFormatter.ofPattern("dd/MM/yyyy"),
@@ -231,28 +233,31 @@ public class KpiK605Controller {
      * Download Excel template for KPI K6.05.
      */
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
         try {
+            boolean useLongForm = LONG_FORM || longForm;
+            String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
             String[] candidatePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + TEMPLATE_FILENAME,
-                "templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + targetFilename,
+                "templates/" + targetFilename
             };
             for (String p : candidatePaths) {
                 File f = new File(p);
                 if (f.exists() && f.isFile()) {
                     byte[] bytes = Files.readAllBytes(Paths.get(f.getAbsolutePath()));
                     return ResponseEntity.ok()
-                        .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"")
+                        .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"")
                         .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
                         .body(bytes);
                 }
             }
 
             // Dynamic fallback generation using Apache POI
-            byte[] bytes = generateTemplateFallback();
+            byte[] bytes = useLongForm ? generateTemplateFallback() : generateShortTemplateFallback();
             return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"")
                 .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
                 .body(bytes);
         } catch (Exception e) {
@@ -261,22 +266,49 @@ public class KpiK605Controller {
         }
     }
 
+    private byte[] generateShortTemplateFallback() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI K6.05 — TỶ LỆ MINH CHỨNG QA ĐƯỢC SỐ HÓA");
+
+            Row hdr = wsSummary.createRow(3);
+            hdr.createCell(0).setCellValue("Năm");
+            hdr.createCell(1).setCellValue("Tổng hồ sơ QA");
+            hdr.createCell(2).setCellValue("Hồ sơ đã số hóa");
+            wsSummary.createRow(4).createCell(0).setCellValue("2026");
+
+            XSSFSheet wsGuide = wb.createSheet("Huongdan");
+            wsGuide.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI K6.05 — TỶ LỆ MINH CHỨNG QA ĐƯỢC SỐ HÓA");
+            wsGuide.createRow(1).createCell(0).setCellValue("Nhập Năm, Tổng hồ sơ QA và Hồ sơ đã số hóa trên sheet Tong hop.");
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
     private byte[] generateTemplateFallback() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet ws = wb.createSheet("Danh sach minh chung QA");
             ws.createFreezePane(0, 4);
 
-            Row titleRow = ws.createRow(0);
+            Row orgRow = ws.createRow(0);
+            orgRow.createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
+
+            Row titleRow = ws.createRow(1);
             titleRow.setHeightInPoints(26);
             Cell titleCell = titleRow.createCell(0);
-            titleCell.setCellValue("BIỂU MẪU KPI K6.05: DANH SÁCH MINH CHỨNG / HỒ SƠ QA ĐƯỢC SỐ HÓA");
-            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
+            titleCell.setCellValue("Biểu mẫu nhập liệu KPI K6.05 — TỶ LỆ MINH CHỨNG QA ĐƯỢC SỐ HÓA");
+            ws.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
 
             Row headerRow = ws.createRow(3);
             headerRow.setHeightInPoints(28);
             String[] headers = {
-                "STT", "Năm / Kỳ (*)", "Mã minh chứng / Hồ sơ", "Tên minh chứng / Hồ sơ QA (*)",
-                "Tiêu chuẩn / Lĩnh vực QA", "Đơn vị lưu trữ / Cung cấp", "Trạng thái số hóa (*)",
+                "STT", "Năm / Kỳ", "Mã minh chứng / Hồ sơ", "Tên minh chứng / Hồ sơ QA",
+                "Tiêu chuẩn / Lĩnh vực QA", "Đơn vị lưu trữ / Cung cấp", "Trạng thái số hóa",
                 "Định dạng lưu trữ", "Đường dẫn / Link IMS QA", "Ngày số hóa"
             };
             CellStyle hdrStyle = wb.createCellStyle();
@@ -296,6 +328,24 @@ public class KpiK605Controller {
                 Row row = ws.createRow(3 + r);
                 row.createCell(0).setCellValue(r);
             }
+
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu tổng hợp KPI K6.05 — TỔNG HỢP MINH CHỨNG QA SỐ HÓA");
+            Row sHdr = wsSummary.createRow(3);
+            sHdr.createCell(0).setCellValue("Năm");
+            sHdr.createCell(1).setCellValue("Tổng hồ sơ QA");
+            sHdr.createCell(2).setCellValue("Hồ sơ đã số hóa");
+            Row sRow = wsSummary.createRow(4);
+            sRow.createCell(0).setCellValue("2026");
+            sRow.createCell(1).setCellFormula("COUNTIFS('Danh sach minh chung QA'!$B$5:$B$64,A5,'Danh sach minh chung QA'!$D$5:$D$64,\"<>\")");
+            sRow.createCell(2).setCellFormula("COUNTIFS('Danh sach minh chung QA'!$B$5:$B$64,A5,'Danh sach minh chung QA'!$G$5:$G$64,\"Đã số hóa\")");
+
+            XSSFSheet wsGuide = wb.createSheet("Huongdan");
+            wsGuide.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI K6.05 — TỶ LỆ MINH CHỨNG QA ĐƯỢC SỐ HÓA");
+
             wb.write(out);
             return out.toByteArray();
         }
@@ -327,17 +377,28 @@ public class KpiK605Controller {
             List<EvidenceDetailRow> parsedDetails = new ArrayList<>();
             Map<String, EvidenceSummaryRow> summaryMap = new LinkedHashMap<>();
 
-            // 1. Try parsing Detail Sheet (Sheet 1)
+            // 1. Try parsing Detail Sheet (ignoring Tong hop / Huongdan sheets)
             Sheet detailSheet = null;
             for (int s = 0; s < wb.getNumberOfSheets(); s++) {
                 String sName = normalizeText(wb.getSheetName(s));
+                if (sName.contains("tong hop") || sName.contains("summary")
+                        || sName.contains("huong dan") || sName.contains("huongdan") || sName.contains("guide")) {
+                    continue;
+                }
                 if (sName.contains("danh sach") || sName.contains("minh chung") || sName.contains("chi tiet")) {
                     detailSheet = wb.getSheetAt(s);
                     break;
                 }
             }
-            if (detailSheet == null && wb.getNumberOfSheets() > 0) {
-                detailSheet = wb.getSheetAt(0);
+            if (detailSheet == null) {
+                for (int s = 0; s < wb.getNumberOfSheets(); s++) {
+                    String sName = normalizeText(wb.getSheetName(s));
+                    if (!sName.contains("tong hop") && !sName.contains("summary")
+                            && !sName.contains("huong dan") && !sName.contains("huongdan") && !sName.contains("guide")) {
+                        detailSheet = wb.getSheetAt(s);
+                        break;
+                    }
+                }
             }
 
             if (detailSheet != null) {
@@ -424,15 +485,48 @@ public class KpiK605Controller {
                     }
                 }
                 if (summarySheet != null) {
+                    int headerRowIdx = findSummaryHeaderRow(summarySheet, formatter);
+                    if (headerRowIdx < 0) headerRowIdx = 3;
+
+                    int colPeriod = 0;
+                    int colTotal = 1;
+                    int colDigitized = 2;
+                    int colInProgress = -1;
+                    int colNotes = -1;
+
+                    Row hdr = summarySheet.getRow(headerRowIdx);
+                    if (hdr != null) {
+                        for (int c = 0; c < Math.max(hdr.getLastCellNum(), 0); c++) {
+                            String h = normalizeText(getCellString(hdr.getCell(c), formatter));
+                            if (h.contains("nam / ky") || h.contains("nam/ky") || h.contains("ky bao cao")
+                                    || h.contains("nam hoc") || h.equals("nam") || h.startsWith("nam (")) {
+                                colPeriod = c;
+                            } else if (h.contains("tong ho so") || h.contains("tong so ho so")) {
+                                colTotal = c;
+                            } else if ((h.contains("da so hoa") || h.contains("ho so so hoa"))
+                                    && !h.contains("ty le") && !h.contains("%")) {
+                                colDigitized = c;
+                            } else if (h.contains("dang so hoa")) {
+                                colInProgress = c;
+                            } else if (h.contains("ghi chu") || h.contains("note")) {
+                                colNotes = c;
+                            }
+                        }
+                    }
+
                     int order = 0;
-                    for (int r = 4; r <= summarySheet.getLastRowNum(); r++) {
+                    for (int r = headerRowIdx + 1; r <= summarySheet.getLastRowNum(); r++) {
                         Row row = summarySheet.getRow(r);
                         if (row == null) continue;
-                        String rawPeriod = getCellString(row.getCell(1), formatter);
-                        Integer total = getCellInt(row.getCell(2), formatter);
-                        Integer digitized = getCellInt(row.getCell(3), formatter);
-                        Integer inProg = getCellInt(row.getCell(4), formatter);
-                        String note = getCellString(row.getCell(7), formatter);
+                        String firstColNorm = normalizeText(getCellString(row.getCell(0), formatter));
+                        if (firstColNorm.startsWith("ghi chu") || firstColNorm.startsWith("luu y") || firstColNorm.startsWith("tong")) {
+                            break;
+                        }
+                        String rawPeriod = getCellString(row.getCell(colPeriod), formatter);
+                        Integer total = getCellInt(row.getCell(colTotal), formatter);
+                        Integer digitized = getCellInt(row.getCell(colDigitized), formatter);
+                        Integer inProg = colInProgress >= 0 ? getCellInt(row.getCell(colInProgress), formatter) : Integer.valueOf(0);
+                        String note = colNotes >= 0 ? getCellString(row.getCell(colNotes), formatter) : "";
 
                         if (rawPeriod.isEmpty() || (total == null && digitized == null)) continue;
                         int t = total != null ? Math.max(0, total) : 0;
@@ -549,14 +643,37 @@ public class KpiK605Controller {
         for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
-            for (int c = 0; c < Math.min(12, row.getLastCellNum()); c++) {
+            for (int c = 0; c < Math.min(12, Math.max(row.getLastCellNum(), 0)); c++) {
                 String val = normalizeText(getCellString(row.getCell(c), formatter));
-                if (val.contains("ten minh chung") || val.contains("ho so qa") || val.contains("trang thai so hoa")) {
+                if (val.contains("ten minh chung") || val.contains("ma minh chung")
+                        || val.contains("trang thai so hoa") || val.contains("dinh dang luu tru")) {
                     return r;
                 }
             }
         }
-        return 3; // Default row 4 (0-indexed 3)
+        return -1;
+    }
+
+    private int findSummaryHeaderRow(Sheet sheet, DataFormatter formatter) {
+        for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            boolean hasTotal = false;
+            boolean hasDigitized = false;
+            for (int c = 0; c < Math.min(12, Math.max(row.getLastCellNum(), 0)); c++) {
+                String val = normalizeText(getCellString(row.getCell(c), formatter));
+                if (val.contains("tong ho so") || val.contains("tong so ho so")) {
+                    hasTotal = true;
+                } else if ((val.contains("da so hoa") || val.contains("ho so so hoa"))
+                        && !val.contains("ty le") && !val.contains("%")) {
+                    hasDigitized = true;
+                }
+            }
+            if (hasTotal && hasDigitized) {
+                return r;
+            }
+        }
+        return -1;
     }
 
     /**

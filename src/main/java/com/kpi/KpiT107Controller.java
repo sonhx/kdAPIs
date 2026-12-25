@@ -287,7 +287,7 @@ public class KpiT107Controller {
 
                 if (headerRowIdx < 0 || colScore < 0) {
                     result.put("status", "ERROR");
-                    result.put("message", "Không tìm thấy cột \"Học kỳ (*)\", \"Năm học (*)\" và \"Điểm trung bình (1–5) (*)\" trong tệp Excel. Vui lòng dùng đúng tệp mẫu T1.07.");
+                    result.put("message", "Không tìm thấy cột \"Học kỳ\", \"Năm học\" và \"Điểm trung bình (1–5)\" trong tệp Excel. Vui lòng dùng đúng tệp mẫu T1.07.");
                     return jsonBadRequest(result);
                 }
 
@@ -863,9 +863,9 @@ public class KpiT107Controller {
 
             Row header = sheet.createRow(3);
             header.createCell(0).setCellValue("STT");
-            header.createCell(1).setCellValue("Học kỳ (*)");
-            header.createCell(2).setCellValue("Năm học (*)");
-            header.createCell(3).setCellValue("Điểm trung bình (1–5) (*)");
+            header.createCell(1).setCellValue("Học kỳ");
+            header.createCell(2).setCellValue("Năm học");
+            header.createCell(3).setCellValue("Điểm trung bình (1–5)");
 
             Row sample = sheet.createRow(4);
             sample.createCell(0).setCellValue(1);

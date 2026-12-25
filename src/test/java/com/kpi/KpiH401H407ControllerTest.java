@@ -83,7 +83,7 @@ class KpiH401H407ControllerTest {
             row.getCell(2).setCellValue("2025-2026");
             row.getCell(3).setCellValue(10000); // total students
             row.getCell(4).setCellValue(4500);  // advising students -> 45.00%
-            row.getCell(6).setCellValue(2800);  // club students -> 28.00%
+            row.getCell(5).setCellValue(2800);  // club students -> 28.00%
             wb.write(out);
             filledBytes = out.toByteArray();
         }

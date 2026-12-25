@@ -58,12 +58,12 @@ class KpiD801ControllerTest {
             Sheet sheet = wb.getSheetAt(0);
             Row headerRow = sheet.getRow(3);
             assertNotNull(headerRow);
-            assertEquals(6, headerRow.getLastCellNum());
-            assertTrue(headerRow.getCell(1).getStringCellValue().contains("Học kỳ"));
-            assertTrue(headerRow.getCell(2).getStringCellValue().contains("Năm học"));
-            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Số học phần có LMS"));
-            assertTrue(headerRow.getCell(4).getStringCellValue().contains("Tổng học phần"));
-            assertTrue(headerRow.getCell(5).getStringCellValue().contains("D8.01"));
+            assertEquals(4, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(0).getStringCellValue().contains("Học kỳ"));
+            assertTrue(headerRow.getCell(1).getStringCellValue().contains("Năm học"));
+            assertTrue(headerRow.getCell(2).getStringCellValue().contains("Số học phần có LMS"));
+            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Tổng học phần"));
+            assertNull(headerRow.getCell(4));
 
             List<? extends DataValidation> validations = sheet.getDataValidations();
             assertFalse(validations.isEmpty(), "Template must include DataValidation dropdown for Học kỳ");
@@ -83,12 +83,12 @@ class KpiD801ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("D8.01 - Hoc phan LMS");
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("HK1");
-            row.getCell(2).setCellValue("2025-2026");
+            row.getCell(0).setCellValue("HK1");
+            row.getCell(1).setCellValue("2025-2026");
+            if (row.getCell(2) == null) row.createCell(2);
             if (row.getCell(3) == null) row.createCell(3);
-            if (row.getCell(4) == null) row.createCell(4);
-            row.getCell(3).setCellValue(900);
-            row.getCell(4).setCellValue(1000); // 90.00%
+            row.getCell(2).setCellValue(900);
+            row.getCell(3).setCellValue(1000); // 90.00%
             wb.write(out);
             filledBytes = out.toByteArray();
         }
@@ -142,12 +142,12 @@ class KpiD801ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("D8.01 - Hoc phan LMS");
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("Học kỳ II");
-            row.getCell(2).setCellValue("2025/2026");
+            row.getCell(0).setCellValue("Học kỳ II");
+            row.getCell(1).setCellValue("2025/2026");
+            if (row.getCell(2) == null) row.createCell(2);
             if (row.getCell(3) == null) row.createCell(3);
-            if (row.getCell(4) == null) row.createCell(4);
-            row.getCell(3).setCellValue(450);
-            row.getCell(4).setCellValue(500);
+            row.getCell(2).setCellValue(450);
+            row.getCell(3).setCellValue(500);
             wb.write(out);
             filledBytes = out.toByteArray();
         }
@@ -194,12 +194,12 @@ class KpiD801ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("D8.01 - Hoc phan LMS");
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("Kỳ mùa xuân");
-            row.getCell(2).setCellValue("2025-2026");
+            row.getCell(0).setCellValue("Kỳ mùa xuân");
+            row.getCell(1).setCellValue("2025-2026");
+            if (row.getCell(2) == null) row.createCell(2);
             if (row.getCell(3) == null) row.createCell(3);
-            if (row.getCell(4) == null) row.createCell(4);
-            row.getCell(3).setCellValue(300);
-            row.getCell(4).setCellValue(400);
+            row.getCell(2).setCellValue(300);
+            row.getCell(3).setCellValue(400);
             wb.write(out);
             invalidBytes = out.toByteArray();
         }
@@ -236,12 +236,12 @@ class KpiD801ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("D8.01 - Hoc phan LMS");
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("HK2");
-            row.getCell(2).setCellValue("2025-2026");
+            row.getCell(0).setCellValue("HK2");
+            row.getCell(1).setCellValue("2025-2026");
+            if (row.getCell(2) == null) row.createCell(2);
             if (row.getCell(3) == null) row.createCell(3);
-            if (row.getCell(4) == null) row.createCell(4);
-            row.getCell(3).setCellValue(800);
-            row.getCell(4).setCellValue(1000);
+            row.getCell(2).setCellValue(800);
+            row.getCell(3).setCellValue(1000);
             wb.write(out);
             wrongPeriodBytes = out.toByteArray();
         }
@@ -265,20 +265,20 @@ class KpiD801ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("D8.01 - Hoc phan LMS");
             Row r1 = sheet.getRow(4);
-            r1.getCell(1).setCellValue("HK1");
-            r1.getCell(2).setCellValue("2025-2026");
+            r1.getCell(0).setCellValue("HK1");
+            r1.getCell(1).setCellValue("2025-2026");
+            if (r1.getCell(2) == null) r1.createCell(2);
             if (r1.getCell(3) == null) r1.createCell(3);
-            if (r1.getCell(4) == null) r1.createCell(4);
-            r1.getCell(3).setCellValue(800);
-            r1.getCell(4).setCellValue(1000);
+            r1.getCell(2).setCellValue(800);
+            r1.getCell(3).setCellValue(1000);
 
             Row r2 = sheet.getRow(5);
-            r2.getCell(1).setCellValue("HK2");
-            r2.getCell(2).setCellValue("2025-2026");
+            r2.getCell(0).setCellValue("HK2");
+            r2.getCell(1).setCellValue("2025-2026");
+            if (r2.getCell(2) == null) r2.createCell(2);
             if (r2.getCell(3) == null) r2.createCell(3);
-            if (r2.getCell(4) == null) r2.createCell(4);
-            r2.getCell(3).setCellValue(850);
-            r2.getCell(4).setCellValue(1000);
+            r2.getCell(2).setCellValue(850);
+            r2.getCell(3).setCellValue(1000);
             wb.write(out);
             multiPeriodBytes = out.toByteArray();
         }
@@ -312,12 +312,12 @@ class KpiD801ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("D8.01 - Hoc phan LMS");
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("HK1");
-            row.getCell(2).setCellValue("2025-2026");
+            row.getCell(0).setCellValue("HK1");
+            row.getCell(1).setCellValue("2025-2026");
+            if (row.getCell(2) == null) row.createCell(2);
             if (row.getCell(3) == null) row.createCell(3);
-            if (row.getCell(4) == null) row.createCell(4);
-            row.getCell(3).setCellValue(1200);
-            row.getCell(4).setCellValue(1000);
+            row.getCell(2).setCellValue(1200);
+            row.getCell(3).setCellValue(1000);
             wb.write(out);
             invalidBytes = out.toByteArray();
         }

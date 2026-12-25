@@ -287,20 +287,18 @@ public class KpiT108Controller {
     private byte[] buildFallbackWorkbook(String targetTerm, String targetSchoolYear) throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet ws = wb.createSheet("Nhập liệu T1.08");
-            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
+            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             ws.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
-            ws.addMergedRegion(new CellRangeAddress(1, 1, 0, 6));
+            ws.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
             ws.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI T1.08 — TỶ LỆ SINH VIÊN ĐƯỢC CẢNH BÁO HỌC TẬP ĐÚNG HẠN");
-            ws.addMergedRegion(new CellRangeAddress(2, 2, 0, 6));
+            ws.addMergedRegion(new CellRangeAddress(2, 2, 0, 4));
             ws.createRow(2).createCell(0).setCellValue("Công thức: T1.08 = (Số SV được cảnh báo đúng hạn / Tổng SV vi phạm ngưỡng) × 100%");
 
             Row hdr = ws.createRow(4);
             String[] headers = {
                     "STT", "Học kỳ", "Năm học",
                     "Tổng SV vi phạm ngưỡng\n(người)",
-                    "Số SV được cảnh báo đúng hạn\n(người)",
-                    "Tỷ lệ T1.08 (%)",
-                    "Kiểm tra"
+                    "Số SV được cảnh báo đúng hạn\n(người)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -312,12 +310,6 @@ public class KpiT108Controller {
             row.createCell(2).setCellValue(targetSchoolYear);
             row.createCell(3);
             row.createCell(4);
-            row.createCell(5).setCellFormula(
-                    "IF(OR(D6=\"\",E6=\"\"),\"\",IF(OR(NOT(ISNUMBER(D6)),NOT(ISNUMBER(E6)),D6<0,E6<0,D6<>INT(D6),E6<>INT(E6),E6>D6),\"\",IF(D6=0,100,ROUND(E6/D6*100,2))))"
-            );
-            row.createCell(6).setCellFormula(
-                    "IF(AND(D6=\"\",E6=\"\"),\"\",IF(OR(D6=\"\",E6=\"\"),\"Lỗi: Thiếu số liệu\",IF(OR(NOT(ISNUMBER(D6)),NOT(ISNUMBER(E6)),D6<0,E6<0,D6<>INT(D6),E6<>INT(E6)),\"Lỗi: Phải là số nguyên >= 0\",IF(E6>D6,\"Lỗi: E > D (vượt tổng SV vi phạm)\",\"OK\"))))"
-            );
 
             DataValidationHelper dvHelper = ws.getDataValidationHelper();
             DataValidationConstraint semConstraint = dvHelper.createExplicitListConstraint(VALID_SEMESTERS);

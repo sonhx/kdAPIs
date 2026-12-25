@@ -192,15 +192,15 @@ public class KpiD801Controller {
             };
 
             XSSFSheet sheet = wb.createSheet("D8.01 - Hoc phan LMS");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
             sheet.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI D8.01 — TỶ LỆ HỌC PHẦN ĐƯỢC QUẢN LÝ TRÊN LMS");
 
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                    "STT", "Học kỳ (*)", "Năm học (*)",
-                    "Số học phần có LMS (*)", "Tổng học phần (*)", "Tỷ lệ D8.01 (%)"
+                    "Học kỳ", "Năm học",
+                    "Số học phần có LMS", "Tổng học phần"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -209,19 +209,14 @@ public class KpiD801Controller {
             for (int i = 0; i < semesters.length; i++) {
                 int rIdx = 4 + i;
                 Row r = sheet.createRow(rIdx);
-                r.createCell(0).setCellValue(Integer.parseInt(semesters[i][0]));
-                r.createCell(1).setCellValue(semesters[i][1]);
-                r.createCell(2).setCellValue(semesters[i][2]);
-                int excelRow = rIdx + 1;
-                r.createCell(5).setCellFormula(
-                        "IF(AND(ISNUMBER(E" + excelRow + "),E" + excelRow + ">0,ISNUMBER(D" + excelRow + ")),ROUND(D" + excelRow + "/E" + excelRow + "*100,2),\"\")"
-                );
+                r.createCell(0).setCellValue(semesters[i][1]);
+                r.createCell(1).setCellValue(semesters[i][2]);
             }
 
-            // Strict dropdown validation on Học kỳ (*) column (Col B, rows 5..12)
+            // Strict dropdown validation on Học kỳ column (Col A, rows 5..12)
             DataValidationHelper dvHelper = sheet.getDataValidationHelper();
             DataValidationConstraint semConstraint = dvHelper.createExplicitListConstraint(VALID_SEMESTERS);
-            CellRangeAddressList semRange = new CellRangeAddressList(4, 4 + semesters.length - 1, 1, 1);
+            CellRangeAddressList semRange = new CellRangeAddressList(4, 4 + semesters.length - 1, 0, 0);
             DataValidation semValidation = dvHelper.createValidation(semConstraint, semRange);
             semValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
             semValidation.setShowErrorBox(true);

@@ -3,6 +3,7 @@ package com.kpi;
 import jakarta.annotation.PostConstruct;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -88,32 +89,27 @@ public class KpiG206Controller {
 
     // -------------------------------------------------------------------------
     // 1. GET /kpi/g206/template
-    //    Dynamically builds styled Excel template for KPI G2.06
+    //    Serves the static Excel template first, falling back to dynamic generation
     // -------------------------------------------------------------------------
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate() {
         try {
+            String[] possiblePaths = {
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
+                "public/templates/" + TEMPLATE_FILENAME
+            };
+            for (String p : possiblePaths) {
+                File f = new File(p);
+                if (f.exists() && f.canRead()) {
+                    byte[] data = Files.readAllBytes(Paths.get(p));
+                    return buildXlsxDownloadResponse(data);
+                }
+            }
             byte[] dynamicData = buildDynamicTemplateWorkbook();
             return buildXlsxDownloadResponse(dynamicData);
         } catch (Exception e) {
-            log.warn("Dynamic G2.06 template generation failed, falling back to static file: {}", e.getMessage());
-            try {
-                String[] possiblePaths = {
-                    "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                    "public/templates/" + TEMPLATE_FILENAME
-                };
-                for (String p : possiblePaths) {
-                    File f = new File(p);
-                    if (f.exists() && f.canRead()) {
-                        byte[] data = Files.readAllBytes(Paths.get(p));
-                        return buildXlsxDownloadResponse(data);
-                    }
-                }
-                return ResponseEntity.notFound().build();
-            } catch (Exception fallbackEx) {
-                log.error("Error downloading G2.06 template", fallbackEx);
-                return ResponseEntity.internalServerError().build();
-            }
+            log.error("Error downloading G2.06 template", e);
+            return ResponseEntity.internalServerError().build();
         }
     }
 
@@ -126,7 +122,7 @@ public class KpiG206Controller {
     }
 
     private void applyThinBorders(XSSFCellStyle style) {
-        XSSFColor borderColor = new XSSFColor(new byte[]{(byte) 203, (byte) 213, (byte) 225}, null);
+        XSSFColor borderColor = new XSSFColor(new byte[]{(byte) 0xFF, (byte) 203, (byte) 213, (byte) 225}, null);
         style.setBorderTop(BorderStyle.THIN);
         style.setBorderBottom(BorderStyle.THIN);
         style.setBorderLeft(BorderStyle.THIN);
@@ -142,7 +138,7 @@ public class KpiG206Controller {
             XSSFSheet sheet = wb.createSheet("G2.06 - Hoi thao quoc te");
             sheet.createFreezePane(0, 4);
 
-            int[] widths = {8 * 256, 18 * 256, 38 * 256, 36 * 256, 22 * 256, 34 * 256};
+            int[] widths = {18 * 256, 38 * 256, 36 * 256};
             for (int i = 0; i < widths.length; i++) {
                 sheet.setColumnWidth(i, widths[i]);
             }
@@ -155,7 +151,7 @@ public class KpiG206Controller {
             titleFont.setFontHeightInPoints((short) 13);
             titleFont.setColor(IndexedColors.WHITE.getIndex());
             titleStyle.setFont(titleFont);
-            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 15, (byte) 118, (byte) 110}, null));
+            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 15, (byte) 118, (byte) 110}, null));
             titleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             titleStyle.setAlignment(HorizontalAlignment.CENTER);
             titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -165,9 +161,9 @@ public class KpiG206Controller {
             subFont.setFontName("Calibri");
             subFont.setItalic(true);
             subFont.setFontHeightInPoints((short) 10);
-            subFont.setColor(new XSSFColor(new byte[]{(byte) 51, (byte) 65, (byte) 85}, null));
+            subFont.setColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 51, (byte) 65, (byte) 85}, null));
             subStyle.setFont(subFont);
-            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 240, (byte) 253, (byte) 250}, null));
+            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 240, (byte) 253, (byte) 250}, null));
             subStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             subStyle.setAlignment(HorizontalAlignment.CENTER);
             subStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -179,7 +175,7 @@ public class KpiG206Controller {
             headerFont.setFontHeightInPoints((short) 10);
             headerFont.setColor(IndexedColors.WHITE.getIndex());
             headerStyle.setFont(headerFont);
-            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 17, (byte) 94, (byte) 89}, null));
+            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 17, (byte) 94, (byte) 89}, null));
             headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             headerStyle.setAlignment(HorizontalAlignment.CENTER);
             headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -203,11 +199,12 @@ public class KpiG206Controller {
             yearStyle.setFont(yearFont);
             yearStyle.setAlignment(HorizontalAlignment.CENTER);
             yearStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            yearStyle.setDataFormat(wb.createDataFormat().getFormat("@"));
             applyThinBorders(yearStyle);
 
             XSSFCellStyle inputNumStyle = wb.createCellStyle();
             inputNumStyle.setFont(baseFont);
-            inputNumStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 249, (byte) 195}, null));
+            inputNumStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 254, (byte) 249, (byte) 195}, null));
             inputNumStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             inputNumStyle.setAlignment(HorizontalAlignment.RIGHT);
             inputNumStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -219,9 +216,9 @@ public class KpiG206Controller {
             rateFont.setFontName("Calibri");
             rateFont.setBold(true);
             rateFont.setFontHeightInPoints((short) 10);
-            rateFont.setColor(new XSSFColor(new byte[]{(byte) 15, (byte) 118, (byte) 110}, null));
+            rateFont.setColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 15, (byte) 118, (byte) 110}, null));
             rateStyle.setFont(rateFont);
-            rateStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 240, (byte) 253, (byte) 250}, null));
+            rateStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 240, (byte) 253, (byte) 250}, null));
             rateStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             rateStyle.setAlignment(HorizontalAlignment.RIGHT);
             rateStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -230,7 +227,7 @@ public class KpiG206Controller {
 
             XSSFCellStyle noteInputStyle = wb.createCellStyle();
             noteInputStyle.setFont(baseFont);
-            noteInputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 249, (byte) 195}, null));
+            noteInputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 254, (byte) 249, (byte) 195}, null));
             noteInputStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             noteInputStyle.setAlignment(HorizontalAlignment.LEFT);
             noteInputStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -242,7 +239,7 @@ public class KpiG206Controller {
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI G2.06 — TỶ LỆ GIẢNG VIÊN THAM GIA HỘI THẢO QUỐC TẾ");
             c0.setCellStyle(titleStyle);
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
 
             // Row 2: Subtitle
             Row r1 = sheet.createRow(1);
@@ -250,7 +247,7 @@ public class KpiG206Controller {
             Cell c1 = r1.createCell(0);
             c1.setCellValue("Công thức: (GV tham dự ÷ Tổng GV) × 100% | Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học");
             c1.setCellStyle(subStyle);
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
 
             sheet.createRow(2).setHeightInPoints(8);
 
@@ -258,11 +255,9 @@ public class KpiG206Controller {
             Row hdr = sheet.createRow(3);
             hdr.setHeightInPoints(34);
             String[] headers = {
-                "STT",
-                "Năm học (*)",
-                "Số GV tham gia hội thảo quốc tế (*)",
-                "Tổng số GV (*)",
-                "Tỷ lệ G2.06 (%)"
+                "Năm học",
+                "Số GV tham gia hội thảo quốc tế",
+                "Tổng số GV"
             };
             for (int i = 0; i < headers.length; i++) {
                 Cell hc = hdr.createCell(i);
@@ -274,29 +269,34 @@ public class KpiG206Controller {
             for (int i = 0; i < TEMPLATE_SCHOOL_YEARS.length; i++) {
                 String sy = TEMPLATE_SCHOOL_YEARS[i];
                 int rIdx = 4 + i;
-                int excelRow = rIdx + 1;
                 Row r = sheet.createRow(rIdx);
                 r.setHeightInPoints(22);
 
-                Cell sttCell = r.createCell(0);
-                sttCell.setCellValue(i + 1);
-                sttCell.setCellStyle(centerStyle);
-
-                Cell syCell = r.createCell(1);
+                Cell syCell = r.createCell(0);
                 syCell.setCellValue(sy);
                 syCell.setCellStyle(yearStyle);
 
-                Cell partCell = r.createCell(2);
+                Cell partCell = r.createCell(1);
                 partCell.setCellStyle(inputNumStyle);
 
-                Cell totalCell = r.createCell(3);
+                Cell totalCell = r.createCell(2);
                 totalCell.setCellStyle(inputNumStyle);
+            }
 
-                Cell rateCell = r.createCell(4);
-                rateCell.setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
+            if (TEMPLATE_SCHOOL_YEARS.length > 0) {
+                DataValidationHelper dvHelper = sheet.getDataValidationHelper();
+                DataValidationConstraint syConstraint = dvHelper.createCustomConstraint(
+                    "IFERROR(AND(LEN(A5)=9,MID(A5,5,1)=\"-\",VALUE(LEFT(A5,4))>=2000,VALUE(LEFT(A5,4))<=2099,VALUE(RIGHT(A5,4))=VALUE(LEFT(A5,4))+1),FALSE)"
                 );
-                rateCell.setCellStyle(rateStyle);
+                CellRangeAddressList syRange = new CellRangeAddressList(4, 4 + TEMPLATE_SCHOOL_YEARS.length - 1, 0, 0);
+                DataValidation syValidation = dvHelper.createValidation(syConstraint, syRange);
+                syValidation.setEmptyCellAllowed(false);
+                syValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+                syValidation.setShowErrorBox(true);
+                syValidation.createErrorBox("Định dạng Năm học không hợp lệ", "Vui lòng nhập Năm học theo đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
+                syValidation.setShowPromptBox(true);
+                syValidation.createPromptBox("Định dạng Năm học", "Nhập đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
+                sheet.addValidationData(syValidation);
             }
 
             // Sheet 2: Instructions
@@ -307,7 +307,7 @@ public class KpiG206Controller {
                 "",
                 "1. Tên chỉ số: G2.06 — Tỷ lệ GV tham gia hội thảo quốc tế (%).",
                 "2. Công thức tính: (Số GV tham gia hội thảo quốc tế ÷ Tổng số GV) × 100%.",
-                "3. Nhập đầy đủ cả 2 cột màu vàng theo từng năm học: Cột C (Số GV tham gia hội thảo quốc tế) và Cột D (Tổng số GV > 0).",
+                "3. Nhập đầy đủ cả 2 cột màu vàng theo từng năm học: Cột B (Số GV tham gia hội thảo quốc tế) và Cột C (Tổng số GV > 0).",
                 "4. Tải lên tệp Excel đã điền để hệ thống tự động tính tỷ lệ % và đồng bộ KPI G2.06."
             };
             for (int i = 0; i < lines.length; i++) {
@@ -421,7 +421,7 @@ public class KpiG206Controller {
     private void parseSheet(Sheet sheet, FormulaEvaluator evaluator,
                             Map<String, SummaryRecord> parsedMap, List<String> errors) {
         int headerRowIdx = -1;
-        int colStt = 0, colYear = 1, colParticipating = 2, colTotal = 3, colNotes = -1;
+        int colStt = -1, colYear = 0, colParticipating = 1, colTotal = 2, colNotes = -1;
 
         for (int r = 0; r <= Math.min(12, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -484,7 +484,7 @@ public class KpiG206Controller {
             }
 
             order++;
-            Integer stt = parseNonNegativeInt(row.getCell(colStt), evaluator);
+            Integer stt = colStt >= 0 ? parseNonNegativeInt(row.getCell(colStt), evaluator) : null;
 
             SummaryRecord rec = new SummaryRecord();
             rec.rowOrder = (stt != null && stt > 0) ? stt : order;

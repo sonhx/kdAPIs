@@ -49,7 +49,9 @@ import java.util.regex.Pattern;
 public class KpiK603Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiK603Controller.class);
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_k603_danh_gia_noi_bo_khoa_bo_mon.xlsx";
+    private static final String LONG_TEMPLATE_FILENAME = "mau_k603_danh_gia_noi_bo_khoa_bo_mon_long.xlsx";
     private static final DateTimeFormatter DISPLAY_DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
         DateTimeFormatter.ofPattern("dd/MM/yyyy"),
@@ -159,11 +161,15 @@ public class KpiK603Controller {
     // 1. GET /kpi/k603/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
         try {
+            boolean useLongForm = LONG_FORM || longForm;
+            String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
             };
 
             byte[] data = null;
@@ -176,17 +182,44 @@ public class KpiK603Controller {
             }
 
             if (data == null) {
-                data = generateFallbackTemplateBytes();
+                data = useLongForm ? generateFallbackTemplateBytes() : generateShortFallbackTemplateBytes();
             }
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"");
             headers.setContentLength(data.length);
             return ResponseEntity.ok().headers(headers).body(data);
         } catch (Exception e) {
             log.error("Error downloading K6.03 template", e);
             return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] generateShortFallbackTemplateBytes() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI K6.03 — TỶ LỆ KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ");
+
+            Row sHeader = wsSummary.createRow(3);
+            String[] sHeaders = {
+                "Năm", "Tổng số Khoa / Bộ môn", "Số đơn vị được đánh giá"
+            };
+            for (int i = 0; i < sHeaders.length; i++) {
+                sHeader.createCell(i).setCellValue(sHeaders[i]);
+            }
+            wsSummary.createRow(4).createCell(0).setCellValue("2026");
+
+            XSSFSheet wsInfo = wb.createSheet("Huongdan");
+            wsInfo.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI K6.03 — TỶ LỆ KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ");
+            wsInfo.createRow(1).createCell(0).setCellValue("Nhập Năm, Tổng số Khoa / Bộ môn và Số đơn vị được đánh giá trên sheet Tong hop.");
+
+            wb.write(out);
+            return out.toByteArray();
         }
     }
 
@@ -218,26 +251,22 @@ public class KpiK603Controller {
 
             // Sheet 2: Tong hop
             XSSFSheet wsSummary = wb.createSheet("Tong hop");
-            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
-            wsSummary.createRow(0).createCell(0).setCellValue("TỔNG HỢP TỶ LỆ KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ (KPI K6.03)");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu tổng hợp KPI K6.03 — TỔNG HỢP ĐÁNH GIÁ NỘI BỘ KHOA / BỘ MÔN");
             Row sHeader = wsSummary.createRow(3);
             String[] sHeaders = {
-                "STT", "Năm / Kỳ (*)", "Tổng số Khoa / Bộ môn", "Số đơn vị được đánh giá",
-                "Số đơn vị chưa đánh giá", "Tỷ lệ K6.03 (%)"
+                "Năm", "Tổng số Khoa / Bộ môn", "Số đơn vị được đánh giá"
             };
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
             }
-            String[] labels = {"2024", "2025", "2026", "2025-2026"};
-            for (int i = 0; i < labels.length; i++) {
-                Row r = wsSummary.createRow(4 + i);
-                r.createCell(0).setCellValue(i + 1);
-                r.createCell(1).setCellValue(labels[i]);
-            }
+            wsSummary.createRow(4).createCell(0).setCellValue("2026");
 
-            // Sheet 3: Huong dan
-            XSSFSheet wsInfo = wb.createSheet("Huong dan");
-            wsInfo.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN NHẬP LIỆU BIỂU MẪU KPI K6.03 – TỶ LỆ KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ");
+            // Sheet 3: Huongdan
+            XSSFSheet wsInfo = wb.createSheet("Huongdan");
+            wsInfo.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI K6.03 — TỶ LỆ KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ");
 
             wb.write(out);
             return out.toByteArray();
@@ -709,7 +738,9 @@ public class KpiK603Controller {
         for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
             Sheet s = workbook.getSheetAt(i);
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan") || name.contains("guide")) continue;
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide") || name.contains("tong hop") || name.contains("summary")) {
+                continue;
+            }
             if (name.contains("danh sach") || name.contains("khoa") || name.contains("bo mon") || name.contains("don vi")) {
                 return s;
             }
@@ -717,7 +748,7 @@ public class KpiK603Controller {
         for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
             Sheet s = workbook.getSheetAt(i);
             String name = normalizeText(s.getSheetName());
-            if (!name.contains("huong dan") && !name.contains("tong hop")) {
+            if (!name.contains("huong dan") && !name.contains("huongdan") && !name.contains("guide") && !name.contains("tong hop") && !name.contains("summary")) {
                 return s;
             }
         }
@@ -848,32 +879,38 @@ public class KpiK603Controller {
             Map<String, PeriodInfo> periodMeta) {
 
         int headerRowIdx = 3;
-        int colPeriod = 1, colTotal = 2, colEval = 3, colNotEval = 4, colNotes = -1;
+        int colPeriod = 0, colTotal = 1, colEval = 2, colNotEval = -1, colNotes = -1;
 
         int maxScan = Math.min(10, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
+            int rPeriod = colPeriod, rTotal = colTotal, rEval = colEval, rNotEval = -1, rNotes = -1;
             boolean hasTotal = false;
             boolean hasEval = false;
             for (int c = 0; c < row.getLastCellNum(); c++) {
                 String txt = normalizeText(getCellString(row.getCell(c), evaluator));
                 if (txt.contains("nam") || txt.contains("ky")) {
-                    colPeriod = c;
+                    rPeriod = c;
                 } else if (txt.contains("tong so")) {
-                    colTotal = c;
+                    rTotal = c;
                     hasTotal = true;
                 } else if (txt.contains("duoc danh gia") || txt.contains("da danh gia")) {
-                    colEval = c;
+                    rEval = c;
                     hasEval = true;
                 } else if (txt.contains("chua danh gia")) {
-                    colNotEval = c;
+                    rNotEval = c;
                 } else if (txt.contains("ghi chu")) {
-                    colNotes = c;
+                    rNotes = c;
                 }
             }
             if (hasTotal && hasEval) {
                 headerRowIdx = r;
+                colPeriod = rPeriod;
+                colTotal = rTotal;
+                colEval = rEval;
+                colNotEval = rNotEval;
+                colNotes = rNotes;
                 break;
             }
         }
@@ -890,8 +927,8 @@ public class KpiK603Controller {
             if (total == null || total <= 0) continue;
 
             int evalCount = eval != null ? Math.min(eval, total) : 0;
-            Integer notEvalParsed = parseNonNegativeInt(row.getCell(colNotEval), evaluator);
-            int notEvalCount = (notEvalParsed != null) ? Math.max(0, total - evalCount) : Math.max(0, total - evalCount);
+            Integer notEvalParsed = colNotEval >= 0 ? parseNonNegativeInt(row.getCell(colNotEval), evaluator) : null;
+            int notEvalCount = notEvalParsed != null ? Math.max(0, total - evalCount) : Math.max(0, total - evalCount);
 
             PeriodInfo pi = normalizePeriod(pRaw, defaultPeriod.periodCode);
             periodMeta.putIfAbsent(pi.periodCode, pi);

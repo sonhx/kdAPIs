@@ -44,8 +44,12 @@ public class KpiG202Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiG202Controller.class);
     private static final String TEMPLATE_FILENAME = "mau_g202_g207_chung_chi_gv.xlsx";
+    private static final boolean G202_LONG_FORM = false;
+    private static final boolean G207_LONG_FORM = false;
     private static final String TEMPLATE_G202_FILENAME = "mau_g202_gv_chung_chi_nvsp.xlsx";
+    private static final String TEMPLATE_G202_LONG_FILENAME = "mau_g202_gv_chung_chi_nvsp_long.xlsx";
     private static final String TEMPLATE_G207_FILENAME = "mau_g207_gv_chung_chi_ngoai_ngu.xlsx";
+    private static final String TEMPLATE_G207_LONG_FILENAME = "mau_g207_gv_chung_chi_ngoai_ngu_long.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -159,18 +163,24 @@ public class KpiG202Controller {
     @GetMapping("/template/separate")
     public ResponseEntity<byte[]> downloadSeparateTemplate(
             HttpServletRequest request,
-            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+            @RequestParam(value = "kpi_code", required = false) String kpiCode,
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
         try {
             String uri = request != null && request.getRequestURI() != null
                     ? request.getRequestURI().toLowerCase(Locale.ROOT) : "";
             boolean isG207 = "G2.07".equalsIgnoreCase(kpiCode) || uri.contains("/g207/");
             String targetKpi = isG207 ? "G2.07" : "G2.02";
-            String targetFilename = isG207 ? TEMPLATE_G207_FILENAME : TEMPLATE_G202_FILENAME;
+            boolean useLongForm = (isG207 ? G207_LONG_FORM : G202_LONG_FORM) || longForm;
+            String targetFilename = isG207
+                    ? (useLongForm ? TEMPLATE_G207_LONG_FILENAME : TEMPLATE_G207_FILENAME)
+                    : (useLongForm ? TEMPLATE_G202_LONG_FILENAME : TEMPLATE_G202_FILENAME);
 
-            List<Map<String, Object>> lecturers = fetchActiveLecturersFromPersonnel();
-            if (!lecturers.isEmpty()) {
-                byte[] bytes = buildSeparateDynamicTemplateWorkbook(lecturers, targetKpi);
-                return buildXlsxDownloadResponse(bytes, targetFilename);
+            if (useLongForm) {
+                List<Map<String, Object>> lecturers = fetchActiveLecturersFromPersonnel();
+                if (!lecturers.isEmpty()) {
+                    byte[] bytes = buildSeparateDynamicTemplateWorkbook(lecturers, targetKpi);
+                    return buildXlsxDownloadResponse(bytes, targetFilename);
+                }
             }
 
             String[] possiblePaths = {
@@ -184,10 +194,60 @@ public class KpiG202Controller {
                     return buildXlsxDownloadResponse(data, targetFilename);
                 }
             }
+            if (!useLongForm) {
+                byte[] shortBytes = isG207
+                        ? buildSeparateShortG207TemplateWorkbook()
+                        : buildSeparateShortG202TemplateWorkbook();
+                return buildXlsxDownloadResponse(shortBytes, targetFilename);
+            }
             return ResponseEntity.notFound().build();
         } catch (Exception e) {
             log.error("Error generating/downloading separate G2.02/G2.07 template", e);
             return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] buildSeparateShortG202TemplateWorkbook() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet ws = wb.createSheet("Tong hop");
+            ws.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 2));
+            ws.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            ws.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 2));
+            ws.createRow(1).createCell(0).setCellValue("BIỂU MẪU KPI G2.02 - TỶ LỆ GV CÓ CHỨNG CHỈ NVSP");
+            Row hdr = ws.createRow(3);
+            hdr.createCell(0).setCellValue("Năm học");
+            hdr.createCell(1).setCellValue("Tổng số GV");
+            hdr.createCell(2).setCellValue("Số GV có CC NVSP");
+            ws.createRow(4).createCell(0).setCellValue("2026-2027");
+
+            XSSFSheet hd = wb.createSheet("Huongdan");
+            hd.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU KPI G2.02 - TỶ LỆ GV CÓ CHỨNG CHỈ NVSP");
+            hd.createRow(1).createCell(0).setCellValue("Nhập Năm học, Tổng số GV và Số GV có CC NVSP trên sheet Tong hop.");
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private byte[] buildSeparateShortG207TemplateWorkbook() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet ws = wb.createSheet("Tong hop");
+            ws.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 2));
+            ws.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            ws.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 2));
+            ws.createRow(1).createCell(0).setCellValue("BIỂU MẪU KPI G2.07 - TỶ LỆ GV CÓ CHỨNG CHỈ NGOẠI NGỮ");
+            Row hdr = ws.createRow(3);
+            hdr.createCell(0).setCellValue("Năm học");
+            hdr.createCell(1).setCellValue("Tổng số GV");
+            hdr.createCell(2).setCellValue("Số GV đạt chuẩn NN");
+            ws.createRow(4).createCell(0).setCellValue("2026-2027");
+
+            XSSFSheet hd = wb.createSheet("Huongdan");
+            hd.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU KPI G2.07 - TỶ LỆ GV CÓ CHỨNG CHỈ NGOẠI NGỮ");
+            hd.createRow(1).createCell(0).setCellValue("Nhập Năm học, Tổng số GV và Số GV đạt chuẩn NN trên sheet Tong hop.");
+
+            wb.write(out);
+            return out.toByteArray();
         }
     }
 
@@ -200,7 +260,7 @@ public class KpiG202Controller {
             titleFont.setFontHeightInPoints((short) 13);
             titleFont.setColor(IndexedColors.WHITE.getIndex());
             titleStyle.setFont(titleFont);
-            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 30, (byte) 58, (byte) 138}, null));
+            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 30, (byte) 58, (byte) 138}, null));
             titleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             titleStyle.setAlignment(HorizontalAlignment.CENTER);
             titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -209,9 +269,9 @@ public class KpiG202Controller {
             XSSFFont subFont = wb.createFont();
             subFont.setItalic(true);
             subFont.setFontHeightInPoints((short) 10);
-            subFont.setColor(new XSSFColor(new byte[]{(byte) 30, (byte) 64, (byte) 175}, null));
+            subFont.setColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 30, (byte) 64, (byte) 175}, null));
             subStyle.setFont(subFont);
-            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 239, (byte) 246, (byte) 255}, null));
+            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 239, (byte) 246, (byte) 255}, null));
             subStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             subStyle.setAlignment(HorizontalAlignment.CENTER);
             subStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -222,7 +282,7 @@ public class KpiG202Controller {
             headerFont.setFontHeightInPoints((short) 11);
             headerFont.setColor(IndexedColors.WHITE.getIndex());
             headerStyle.setFont(headerFont);
-            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 37, (byte) 99, (byte) 235}, null));
+            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 37, (byte) 99, (byte) 235}, null));
             headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             headerStyle.setAlignment(HorizontalAlignment.CENTER);
             headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -230,7 +290,7 @@ public class KpiG202Controller {
             applyThinBorders(headerStyle);
 
             XSSFCellStyle inputStyle = wb.createCellStyle();
-            inputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 249, (byte) 195}, null));
+            inputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 254, (byte) 249, (byte) 195}, null));
             inputStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             inputStyle.setAlignment(HorizontalAlignment.RIGHT);
             inputStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -250,9 +310,9 @@ public class KpiG202Controller {
             XSSFCellStyle formulaStyle = wb.createCellStyle();
             XSSFFont fFont = wb.createFont();
             fFont.setBold(true);
-            fFont.setColor(new XSSFColor(new byte[]{(byte) 22, (byte) 101, (byte) 52}, null));
+            fFont.setColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 22, (byte) 101, (byte) 52}, null));
             formulaStyle.setFont(fFont);
-            formulaStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 220, (byte) 252, (byte) 231}, null));
+            formulaStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 220, (byte) 252, (byte) 231}, null));
             formulaStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             formulaStyle.setAlignment(HorizontalAlignment.RIGHT);
             formulaStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -260,7 +320,7 @@ public class KpiG202Controller {
             applyThinBorders(formulaStyle);
 
             XSSFCellStyle lockedStyle = wb.createCellStyle();
-            lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 248, (byte) 250, (byte) 252}, null));
+            lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 248, (byte) 250, (byte) 252}, null));
             lockedStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             lockedStyle.setVerticalAlignment(VerticalAlignment.CENTER);
             applyThinBorders(lockedStyle);
@@ -273,14 +333,15 @@ public class KpiG202Controller {
             XSSFSheet ws1 = wb.createSheet("Tong hop theo nam hoc");
             ws1.createFreezePane(0, 5);
 
+            int s1LastCol = isG207 ? 3 : 4;
             Row r0 = ws1.createRow(0);
             r0.setHeightInPoints(28);
             Cell c0 = r0.createCell(0);
             c0.setCellValue(isG207
-                    ? "BIỂU MẪU KPI G2.07 - TỶ LỆ GV CÓ CHỨNG CHỈ NGOẠI NGỮ (P. TCCB-LĐ)"
+                    ? "BIỂU MẪU KPI G2.07 - TỶ LỆ GV CÓ CHỨNG CHỈ NGOẠI NGỮ"
                     : "BIỂU MẪU KPI G2.02 - TỶ LỆ GV CÓ CHỨNG CHỈ NVSP (P. TCCB-LĐ)");
             c0.setCellStyle(titleStyle);
-            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 4));
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, s1LastCol));
 
             Row r1 = ws1.createRow(1);
             r1.setHeightInPoints(20);
@@ -289,16 +350,16 @@ public class KpiG202Controller {
                     ? "G2.07: Tỷ lệ GV có CC Ngoại ngữ = Số GV đạt chuẩn NN / Tổng số GV × 100%"
                     : "G2.02: Tỷ lệ GV có CC NVSP = Số GV có CC NVSP / Tổng số GV × 100%");
             c1.setCellStyle(subStyle);
-            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, 4));
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(1, 1, 0, s1LastCol));
 
             Row r2 = ws1.createRow(2);
             r2.setHeightInPoints(20);
             Cell c2 = r2.createCell(0);
             c2.setCellValue("Hướng dẫn: Điền số liệu vào ô màu vàng. Nếu đánh dấu chi tiết ở Sheet 'Danh sach giang vien' (" + lecturers.size() + " GV đang làm việc), có thể để trống cột C, D ở năm học tương ứng để hệ thống tự tổng hợp.");
-            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(2, 2, 0, 4));
+            ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(2, 2, 0, s1LastCol));
 
             String[] h1 = isG207
-                    ? new String[]{"STT", "Năm học (*)", "Tổng số GV (*)", "Số GV đạt chuẩn NN\n(G2.07) (*)", "Tỷ lệ G2.07\nNgoại ngữ (%)"}
+                    ? new String[]{"STT", "Năm học", "Tổng số GV", "Số GV đạt chuẩn NN"}
                     : new String[]{"STT", "Năm học (*)", "Tổng số GV (*)", "Số GV có CC NVSP\n(G2.02) (*)", "Tỷ lệ G2.02\nNVSP (%)"};
             Row hr1 = ws1.createRow(4);
             hr1.setHeightInPoints(32);
@@ -329,19 +390,23 @@ public class KpiG202Controller {
                 Cell numCell = row.createCell(3);
                 numCell.setCellStyle(inputStyle);
 
-                Cell rateCell = row.createCell(4);
-                rateCell.setCellFormula(String.format("IF(AND(ISNUMBER(C%d),C%d>0,ISNUMBER(D%d)),ROUND(D%d/C%d*100,2),\"\")", excelRow, excelRow, excelRow, excelRow, excelRow));
-                rateCell.setCellStyle(formulaStyle);
+                if (!isG207) {
+                    Cell rateCell = row.createCell(4);
+                    rateCell.setCellFormula(String.format("IF(AND(ISNUMBER(C%d),C%d>0,ISNUMBER(D%d)),ROUND(D%d/C%d*100,2),\"\")", excelRow, excelRow, excelRow, excelRow, excelRow));
+                    rateCell.setCellStyle(formulaStyle);
+                }
             }
 
-            int[] w1 = {1800, 3800, 5200, 5800, 4500};
+            int[] w1 = isG207
+                    ? new int[]{1800, 3800, 5200, 5800}
+                    : new int[]{1800, 3800, 5200, 5800, 4500};
             for (int i = 0; i < w1.length; i++) ws1.setColumnWidth(i, w1[i]);
 
             // SHEET 2: Danh sach giang vien
             XSSFSheet ws2 = wb.createSheet("Danh sach giang vien");
             ws2.createFreezePane(0, 4);
 
-            int s2LastCol = isG207 ? 10 : 8;
+            int s2LastCol = isG207 ? 9 : 6;
             Row s2r0 = ws2.createRow(0);
             s2r0.setHeightInPoints(26);
             Cell s2c0 = s2r0.createCell(0);
@@ -361,12 +426,12 @@ public class KpiG202Controller {
             String[] h2 = isG207
                     ? new String[]{
                         "STT", "Mã cán bộ", "Họ và tên GV", "Đơn vị / Khoa", "Chức danh", "Email",
-                        "Đạt chuẩn NN?\n(G2.07)", "Loại CC Ngoại ngữ", "Trình độ / Điểm số",
-                        "Số hiệu / Ngày cấp CC NN", "ID hệ thống"
+                        "Đạt chuẩn NN?", "Loại CC Ngoại ngữ", "Trình độ / Điểm số",
+                        "Số hiệu / Ngày cấp CC NN"
                     }
                     : new String[]{
-                        "STT", "Mã cán bộ", "Họ và tên GV", "Đơn vị / Khoa", "Chức danh", "Email",
-                        "Có CC NVSP?\n(G2.02)", "Thông tin CC NVSP\n(Số hiệu / Ngày cấp)", "ID hệ thống"
+                        "STT", "Mã cán bộ", "Họ và tên GV", "Đơn vị / Khoa", "Chức danh",
+                        "Có CC NVSP?", "Thông tin CC NVSP\n(Số hiệu / Ngày cấp)"
                     };
 
             Row hr2 = ws2.createRow(3);
@@ -402,24 +467,18 @@ public class KpiG202Controller {
                 cPos.setCellValue(Objects.toString(lec.get("position_title"), ""));
                 cPos.setCellStyle(lockedStyle);
 
-                Cell cEmail = row.createCell(5);
-                cEmail.setCellValue(Objects.toString(lec.get("email"), ""));
-                cEmail.setCellStyle(lockedStyle);
-
                 if (isG207) {
+                    Cell cEmail = row.createCell(5);
+                    cEmail.setCellValue(Objects.toString(lec.get("email"), ""));
+                    cEmail.setCellStyle(lockedStyle);
+
                     row.createCell(6).setCellStyle(inputCenterStyle);
                     row.createCell(7).setCellStyle(inputCenterStyle);
                     row.createCell(8).setCellStyle(inputCenterStyle);
                     row.createCell(9).setCellStyle(inputLeftStyle);
-                    Cell cPid = row.createCell(10);
-                    cPid.setCellValue(Objects.toString(lec.get("personnel_id"), ""));
-                    cPid.setCellStyle(lockedCenterStyle);
                 } else {
-                    row.createCell(6).setCellStyle(inputCenterStyle);
-                    row.createCell(7).setCellStyle(inputLeftStyle);
-                    Cell cPid = row.createCell(8);
-                    cPid.setCellValue(Objects.toString(lec.get("personnel_id"), ""));
-                    cPid.setCellStyle(lockedCenterStyle);
+                    row.createCell(5).setCellStyle(inputCenterStyle);
+                    row.createCell(6).setCellStyle(inputLeftStyle);
                 }
             }
 
@@ -434,14 +493,14 @@ public class KpiG202Controller {
                     dvHelper.createExplicitListConstraint(new String[]{"IELTS", "TOEFL", "TOEIC", "VSTEP", "Khung NLNN 6 bậc", "Bằng ĐH/SĐH NN", "Khác"}),
                     new CellRangeAddressList(4, lastLecRow, 7, 7)
                 ));
-                int[] w2 = {1600, 3600, 6800, 7500, 5200, 6200, 3800, 4800, 4000, 6000, 6500};
+                int[] w2 = {1600, 3600, 6800, 7500, 5200, 6200, 3800, 4800, 4000, 6000};
                 for (int i = 0; i < w2.length; i++) ws2.setColumnWidth(i, w2[i]);
             } else {
                 ws2.addValidationData(dvHelper.createValidation(
                     dvHelper.createExplicitListConstraint(new String[]{"Có", "Không"}),
-                    new CellRangeAddressList(4, lastLecRow, 6, 6)
+                    new CellRangeAddressList(4, lastLecRow, 5, 5)
                 ));
-                int[] w2 = {1600, 3600, 6800, 7500, 5200, 6200, 3800, 6500, 6500};
+                int[] w2 = {1600, 3600, 6800, 7500, 5200, 3800, 6500};
                 for (int i = 0; i < w2.length; i++) ws2.setColumnWidth(i, w2[i]);
             }
 
@@ -450,7 +509,7 @@ public class KpiG202Controller {
             ws3.setColumnWidth(0, 28000);
             String[] instructions = isG207
                     ? new String[]{
-                        "HƯỚNG DẪN NHẬP LIỆU KPI G2.07 — CHỨNG CHỈ NGOẠI NGỮ GIẢNG VIÊN (P. TCCB-LĐ)",
+                        "HƯỚNG DẪN NHẬP LIỆU KPI G2.07 — CHỨNG CHỈ NGOẠI NGỮ GIẢNG VIÊN",
                         "",
                         "1. Công thức tính:",
                         "   - KPI G2.07 (Tỷ lệ GV có chứng chỉ ngoại ngữ) = Số GV đạt chuẩn ngoại ngữ / Tổng số GV × 100%",
@@ -472,7 +531,7 @@ public class KpiG202Controller {
                         "",
                         "2. Có 2 cách nhập liệu trong file mẫu:",
                         "   - Cách A (Sheet 1 'Tong hop theo nam hoc'): Điền Tổng số GV (Cột C) và Số GV có CC NVSP (Cột D).",
-                        "   - Cách B (Sheet 2 'Danh sach giang vien'): Đánh dấu 'Có' (Cột G) cho GV có chứng chỉ NVSP.",
+                        "   - Cách B (Sheet 2 'Danh sach giang vien'): Đánh dấu 'Có' (Cột F) cho GV có chứng chỉ NVSP.",
                         "     Nếu Cột C/D ở Sheet 1 để trống, hệ thống tự động tổng hợp từ Sheet 2.",
                         "",
                         "3. Quy tắc kỳ báo cáo: Mỗi tệp Excel chỉ khai báo cho đúng 1 năm học khớp với kỳ đang chọn trên thẻ KPI."
@@ -497,7 +556,7 @@ public class KpiG202Controller {
             titleFont.setFontHeightInPoints((short) 13);
             titleFont.setColor(IndexedColors.WHITE.getIndex());
             titleStyle.setFont(titleFont);
-            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 30, (byte) 58, (byte) 138}, null));
+            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 30, (byte) 58, (byte) 138}, null));
             titleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             titleStyle.setAlignment(HorizontalAlignment.CENTER);
             titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -506,9 +565,9 @@ public class KpiG202Controller {
             XSSFFont subFont = wb.createFont();
             subFont.setItalic(true);
             subFont.setFontHeightInPoints((short) 10);
-            subFont.setColor(new XSSFColor(new byte[]{(byte) 30, (byte) 64, (byte) 175}, null));
+            subFont.setColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 30, (byte) 64, (byte) 175}, null));
             subStyle.setFont(subFont);
-            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 239, (byte) 246, (byte) 255}, null));
+            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 239, (byte) 246, (byte) 255}, null));
             subStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             subStyle.setAlignment(HorizontalAlignment.CENTER);
             subStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -519,7 +578,7 @@ public class KpiG202Controller {
             headerFont.setFontHeightInPoints((short) 11);
             headerFont.setColor(IndexedColors.WHITE.getIndex());
             headerStyle.setFont(headerFont);
-            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 37, (byte) 99, (byte) 235}, null));
+            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 37, (byte) 99, (byte) 235}, null));
             headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             headerStyle.setAlignment(HorizontalAlignment.CENTER);
             headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -527,7 +586,7 @@ public class KpiG202Controller {
             applyThinBorders(headerStyle);
 
             XSSFCellStyle inputStyle = wb.createCellStyle();
-            inputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 249, (byte) 195}, null));
+            inputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 254, (byte) 249, (byte) 195}, null));
             inputStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             inputStyle.setAlignment(HorizontalAlignment.RIGHT);
             inputStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -547,9 +606,9 @@ public class KpiG202Controller {
             XSSFCellStyle formulaStyle = wb.createCellStyle();
             XSSFFont fFont = wb.createFont();
             fFont.setBold(true);
-            fFont.setColor(new XSSFColor(new byte[]{(byte) 22, (byte) 101, (byte) 52}, null));
+            fFont.setColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 22, (byte) 101, (byte) 52}, null));
             formulaStyle.setFont(fFont);
-            formulaStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 220, (byte) 252, (byte) 231}, null));
+            formulaStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 220, (byte) 252, (byte) 231}, null));
             formulaStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             formulaStyle.setAlignment(HorizontalAlignment.RIGHT);
             formulaStyle.setVerticalAlignment(VerticalAlignment.CENTER);
@@ -557,7 +616,7 @@ public class KpiG202Controller {
             applyThinBorders(formulaStyle);
 
             XSSFCellStyle lockedStyle = wb.createCellStyle();
-            lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 248, (byte) 250, (byte) 252}, null));
+            lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 248, (byte) 250, (byte) 252}, null));
             lockedStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             lockedStyle.setVerticalAlignment(VerticalAlignment.CENTER);
             applyThinBorders(lockedStyle);
@@ -840,7 +899,7 @@ public class KpiG202Controller {
 
             // Parse Sheet 1: Tong hop theo nam hoc
             int headerRowIdx = -1;
-            int colStt = 0;
+            int colStt = -1;
             int colYear = 1;
             int colTotal = -1;
             int colNvsp = -1;
@@ -851,8 +910,8 @@ public class KpiG202Controller {
                 Row row = summarySheet.getRow(r);
                 if (row == null) continue;
                 for (int c = 0; c < row.getLastCellNum(); c++) {
-                    String val = getCellString(row.getCell(c), evaluator).toLowerCase();
-                    if (val.contains("năm học")) {
+                    String val = getCellString(row.getCell(c), evaluator).trim().toLowerCase();
+                    if (val.contains("năm học") && !val.contains("hướng dẫn") && val.length() <= 30) {
                         headerRowIdx = r;
                         colYear = c;
                         break;
@@ -885,7 +944,7 @@ public class KpiG202Controller {
             }
             if ("G2.07".equals(expectedKpi) && colFl < 0 && !detailResult.hasFlColumn) {
                 result.put("status", "ERROR");
-                result.put("message", "Tệp Excel không chứa cột \"Số GV đạt chuẩn NN (G2.07)\". Vui lòng sử dụng đúng file mẫu G2.07.");
+                result.put("message", "Tệp Excel không chứa cột \"Số GV đạt chuẩn NN\". Vui lòng sử dụng đúng file mẫu G2.07.");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -898,7 +957,7 @@ public class KpiG202Controller {
                 if (row == null) continue;
 
                 String yearRaw = getCellString(row.getCell(colYear), evaluator);
-                String sttRaw = getCellString(row.getCell(colStt), evaluator);
+                String sttRaw = colStt >= 0 ? getCellString(row.getCell(colStt), evaluator) : "";
                 if (sttRaw.toLowerCase().startsWith("ghi chú") || yearRaw.toLowerCase().startsWith("ghi chú")) {
                     break;
                 }
@@ -964,7 +1023,7 @@ public class KpiG202Controller {
 
                 Double nvspRate = nvspVal != null ? (Math.round(((double) nvspVal / totalVal) * 10000.0) / 100.0) : null;
                 Double flRate = flVal != null ? (Math.round(((double) flVal / totalVal) * 10000.0) / 100.0) : null;
-                Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
+                Integer sttVal = colStt >= 0 ? parseNonNegativeInt(row.getCell(colStt), evaluator) : null;
 
                 CertSummaryRow sr = new CertSummaryRow();
                 sr.rowOrder = sttVal != null ? sttVal : (parsedSummaries.size() + 1);
@@ -1543,7 +1602,7 @@ public class KpiG202Controller {
         int colName = 2;
         int colUnit = 3;
         int colPos = 4;
-        int colEmail = 5;
+        int colEmail = -1;
         int colNvsp = -1;
         int colNvspInfo = -1;
         int colFl = -1;
@@ -1641,7 +1700,7 @@ public class KpiG202Controller {
             lr.lecturerName = name.isEmpty() ? code : name;
             lr.unitName = getCellString(row.getCell(colUnit), evaluator);
             lr.positionTitle = getCellString(row.getCell(colPos), evaluator);
-            lr.email = getCellString(row.getCell(colEmail), evaluator);
+            lr.email = colEmail >= 0 ? getCellString(row.getCell(colEmail), evaluator) : "";
             lr.hasNvspCert = isAffirmative(nvspRaw) || (nvspRaw.isEmpty() && !nvspInfo.isEmpty());
             lr.nvspCertInfo = nvspInfo;
             lr.hasFlCert = isAffirmative(flRaw) || (flRaw.isEmpty() && (!flType.isEmpty() || !flLevel.isEmpty() || !flInfo.isEmpty()));

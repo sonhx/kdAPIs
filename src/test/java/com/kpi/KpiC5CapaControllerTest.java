@@ -73,10 +73,14 @@ class KpiC5CapaControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheetAt(0);
+            Row header = sheet.getRow(3);
+            assertEquals("Năm học", header.getCell(0).getStringCellValue());
+            assertEquals("Tổng số CAPA được mở", header.getCell(1).getStringCellValue());
+            assertNull(header.getCell(2));
+            assertEquals(4, sheet.getLastRowNum());
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("2025-2026");
-            row.getCell(2).setCellValue(24);
-            row.getCell(3).setCellValue("Test C5.01");
+            (row.getCell(0) != null ? row.getCell(0) : row.createCell(0)).setCellValue("2025-2026");
+            (row.getCell(1) != null ? row.getCell(1) : row.createCell(1)).setCellValue(24);
             wb.write(out);
             filledBytes = out.toByteArray();
         }
@@ -191,5 +195,125 @@ class KpiC5CapaControllerTest {
         assertTrue(body.contains("\"active_value\":80"));
         verify(jdbcTemplate, never()).queryForObject(contains("kpi_definitions"), eq(Integer.class), eq("C5.01"));
         verify(jdbcTemplate, never()).queryForObject(contains("kpi_definitions"), eq(Integer.class), eq("C5.02"));
+    }
+
+    @Test
+    void separateUploadC503WithoutSttColumnParsesAndSyncsOnlyC503() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/c5capa/template/separate").param("kpi_code", "C5.03"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row header = sheet.getRow(3);
+            assertEquals("Năm học", header.getCell(0).getStringCellValue());
+            assertEquals("Tổng số đề xuất / CAPA", header.getCell(1).getStringCellValue());
+            assertEquals("Số đề xuất được duyệt", header.getCell(2).getStringCellValue());
+            Row row = sheet.getRow(4);
+            (row.getCell(0) != null ? row.getCell(0) : row.createCell(0)).setCellValue("2025-2026");
+            (row.getCell(1) != null ? row.getCell(1) : row.createCell(1)).setCellValue(25);
+            (row.getCell(2) != null ? row.getCell(2) : row.createCell(2)).setCellValue(20);
+            wb.write(out);
+            filledBytes = out.toByteArray();
+        }
+
+        Map<String, Object> existingId = Map.of("id", 11L);
+        Map<String, Object> dbRow = new LinkedHashMap<>();
+        dbRow.put("id", 11L);
+        dbRow.put("period_code", "SCHOOLYEAR_2025-2026");
+        dbRow.put("report_period_label", "2025-2026");
+        dbRow.put("row_order", 1);
+        dbRow.put("total_capa_opened", 25);
+        dbRow.put("completed_on_time_count", 18);
+        dbRow.put("completed_late_count", 2);
+        dbRow.put("open_count", 5);
+        dbRow.put("on_time_rate", 72.0);
+        dbRow.put("approved_count", 20);
+        dbRow.put("approval_rate", 80.0);
+        dbRow.put("source_mode", "EXCEL_UPLOAD");
+        dbRow.put("notes", "");
+        dbRow.put("file_name", "mau_c503_de_xuat_cai_tien_phe_duyet.xlsx");
+        dbRow.put("batch_id", "b-3");
+        dbRow.put("uploaded_at", "2026-12-25T14:00:00");
+
+        when(jdbcTemplate.queryForList(contains("SELECT TOP 1 id FROM dbo.kpi_c5_capa_summary WHERE period_code = ?"), eq("SCHOOLYEAR_2025-2026")))
+                .thenReturn(List.of(existingId));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_c5_capa_summary ORDER BY")))
+                .thenReturn(List.of(dbRow));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_c5_capa_details WHERE period_code = ?"), eq("SCHOOLYEAR_2025-2026")))
+                .thenReturn(Collections.emptyList());
+
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "mau_c503_de_xuat_cai_tien_phe_duyet.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filledBytes);
+
+        MvcResult res = mockMvc.perform(multipart("/kpi/c5capa/upload")
+                        .file(file)
+                        .param("period", "SCHOOLYEAR_2025-2026")
+                        .param("kpi_code", "C5.03")
+                        .param("separate", "true"))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        String body = res.getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertTrue(body.contains("\"status\":\"SUCCESS\""), body);
+        assertTrue(body.contains("\"kpi_code\":\"C5.03\""), body);
+        assertTrue(body.contains("\"active_value\":80"), body);
+        verify(jdbcTemplate).update(
+                contains("approved_count = ?, approval_rate = ?"),
+                eq("2025-2026"), eq(25), eq(20), eq(80.0), eq("EXCEL_UPLOAD"), anyString(), eq("mau_c503_de_xuat_cai_tien_phe_duyet.xlsx"), isNull(), anyString(), eq(11L));
+        verify(jdbcTemplate, never()).queryForObject(contains("kpi_definitions"), eq(Integer.class), eq("C5.01"));
+        verify(jdbcTemplate, never()).queryForObject(contains("kpi_definitions"), eq(Integer.class), eq("C5.02"));
+    }
+
+    @Test
+    void separateC502TemplateHasThreeColumnsEnforcesSchoolYearAndRejectsInvalidFormat() throws Exception {
+        byte[] c502Bytes = mockMvc.perform(get("/kpi/c5capa/template/separate").param("kpi_code", "C5.02"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(c502Bytes))) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row hdr = sheet.getRow(3);
+            assertEquals(3, hdr.getLastCellNum());
+            assertEquals("Năm học", hdr.getCell(0).getStringCellValue());
+            assertEquals("Tổng số CAPA mở", hdr.getCell(1).getStringCellValue());
+            assertEquals("CAPA hoàn thành đúng hạn", hdr.getCell(2).getStringCellValue());
+            assertNull(sheet.getRow(5));
+            assertNull(sheet.getRow(6));
+
+            boolean hasYearValidation = sheet.getDataValidations().stream().anyMatch(dv ->
+                    dv.getValidationConstraint().getValidationType() == org.apache.poi.ss.usermodel.DataValidationConstraint.ValidationType.FORMULA
+                            && dv.getRegions().getCellRangeAddress(0).getFirstColumn() == 0
+                            && dv.getRegions().getCellRangeAddress(0).getFirstRow() == 4
+                            && dv.getValidationConstraint().getFormula1().contains("LEN(A5)=9")
+            );
+            assertTrue(hasYearValidation, "C5.02 template must enforce yyyy-yyyy validation on A5");
+        }
+
+        byte[] badBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(c502Bytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Row row = wb.getSheetAt(0).getRow(4);
+            (row.getCell(0) != null ? row.getCell(0) : row.createCell(0)).setCellValue("2025");
+            (row.getCell(1) != null ? row.getCell(1) : row.createCell(1)).setCellValue(20);
+            (row.getCell(2) != null ? row.getCell(2) : row.createCell(2)).setCellValue(18);
+            wb.write(out);
+            badBytes = out.toByteArray();
+        }
+
+        MockMultipartFile badFile = new MockMultipartFile(
+                "file", "mau_c502_capa_khep_vong_dung_han.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", badBytes);
+
+        mockMvc.perform(multipart("/kpi/c5capa/upload")
+                        .file(badFile)
+                        .param("period", "SCHOOLYEAR_2025-2026")
+                        .param("kpi_code", "C5.02")
+                        .param("separate", "true"))
+                .andExpect(status().isBadRequest())
+                .andExpect(result -> assertTrue(result.getResponse().getContentAsString().contains("yyyy-yyyy")));
     }
 }

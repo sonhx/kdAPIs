@@ -210,14 +210,14 @@ public class KpiT110Controller {
     private byte[] buildFallbackWorkbook(String targetSchoolYear) throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet sheet = wb.createSheet("T1.10 - SV dat giai hoc thuat");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
             sheet.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI T1.10 — TỶ LỆ SINH VIÊN ĐẠT GIẢI THƯỞNG HỌC THUẬT");
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                "STT", "Năm học (*)", "Số SV đạt giải (*)",
-                "Tổng SV toàn trường (*)", "Tỷ lệ SV đạt giải (%)"
+                "STT", "Năm học", "Số SV đạt giải",
+                "Tổng SV toàn trường"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -226,9 +226,6 @@ public class KpiT110Controller {
             Row r = sheet.createRow(4);
             r.createCell(0).setCellValue(1);
             r.createCell(1).setCellValue(targetSchoolYear);
-            r.createCell(4).setCellFormula(
-                "IF(AND(ISNUMBER(D5),D5>0,ISNUMBER(C5)),ROUND(C5/D5*100,2),\"\")"
-            );
 
             XSSFSheet info = wb.createSheet("Huongdan");
             info.setColumnWidth(0, 24000);

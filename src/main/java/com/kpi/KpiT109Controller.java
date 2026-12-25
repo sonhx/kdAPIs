@@ -200,14 +200,14 @@ public class KpiT109Controller {
     private byte[] buildFallbackWorkbook(String targetSchoolYear) throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet sheet = wb.createSheet("T1.09 - SV tham gia NCKH");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             sheet.createRow(0).createCell(0).setCellValue("HOC VIEN CONG NGHE BUU CHINH VIEN THONG");
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
             sheet.createRow(1).createCell(0).setCellValue("Bieu mau nhap lieu KPI T1.09 - TY LE SV THAM GIA NCKH");
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                "STT", "Nam hoc (*)", "So SV co de tai hoac cong trinh NCKH (*)",
-                "Tong so SV (*)", "Ty le T1.09 (%)"
+                "STT", "Năm học", "Số SV có đề tài hoặc công trình NCKH",
+                "Tổng số SV"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -216,9 +216,6 @@ public class KpiT109Controller {
             Row r = sheet.createRow(4);
             r.createCell(0).setCellValue(1);
             r.createCell(1).setCellValue(targetSchoolYear);
-            r.createCell(4).setCellFormula(
-                "IF(AND(ISNUMBER(D5),D5>0,ISNUMBER(C5)),ROUND(C5/D5*100,2),\"\")"
-            );
 
             XSSFSheet info = wb.createSheet("Huongdan");
             info.setColumnWidth(0, 24000);

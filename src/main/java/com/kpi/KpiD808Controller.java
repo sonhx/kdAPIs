@@ -49,7 +49,9 @@ import java.util.regex.Pattern;
 public class KpiD808Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiD808Controller.class);
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_d808_quy_trinh_qa_tu_dong.xlsx";
+    private static final String LONG_TEMPLATE_FILENAME = "mau_d808_quy_trinh_qa_tu_dong_long.xlsx";
     private static final DateTimeFormatter DISPLAY_DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
         DateTimeFormatter.ofPattern("dd/MM/yyyy"),
@@ -210,11 +212,15 @@ public class KpiD808Controller {
     // 1. GET /kpi/d808/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
         try {
+            boolean useLongForm = LONG_FORM || longForm;
+            String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
             };
 
             byte[] data = null;
@@ -227,17 +233,40 @@ public class KpiD808Controller {
             }
 
             if (data == null) {
-                data = generateFallbackTemplateBytes();
+                data = useLongForm ? generateFallbackTemplateBytes() : generateShortFallbackTemplateBytes();
             }
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"");
             headers.setContentLength(data.length);
             return ResponseEntity.ok().headers(headers).body(data);
         } catch (Exception e) {
             log.error("Error downloading D8.08 template", e);
             return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] generateShortFallbackTemplateBytes() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI D8.08 — TỶ LỆ QUY TRÌNH QA VẬN HÀNH TỰ ĐỘNG");
+            Row hdr = wsSummary.createRow(3);
+            hdr.createCell(0).setCellValue("Năm học");
+            hdr.createCell(1).setCellValue("Tổng số quy trình QA");
+            hdr.createCell(2).setCellValue("Số quy trình tự động");
+            wsSummary.createRow(4).createCell(0).setCellValue("2026-2027");
+
+            XSSFSheet wsGuide = wb.createSheet("Huongdan");
+            wsGuide.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI D8.08 — TỶ LỆ QUY TRÌNH QA VẬN HÀNH TỰ ĐỘNG");
+            wsGuide.createRow(1).createCell(0).setCellValue("Nhập Năm học, Tổng số quy trình QA và Số quy trình tự động trên sheet Tong hop.");
+
+            wb.write(out);
+            return out.toByteArray();
         }
     }
 
@@ -787,7 +816,7 @@ public class KpiD808Controller {
         for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
             Sheet s = workbook.getSheetAt(i);
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan") || name.contains("guide") || name.contains("tong hop") || name.contains("summary")) {
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide") || name.contains("tong hop") || name.contains("summary")) {
                 continue;
             }
             if (name.contains("danh sach") || name.contains("quy trinh") || name.contains("process") || name.contains("qa")) {
@@ -797,7 +826,7 @@ public class KpiD808Controller {
         for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
             Sheet s = workbook.getSheetAt(i);
             String name = normalizeText(s.getSheetName());
-            if (!name.contains("huong dan") && !name.contains("tong hop") && !name.contains("summary")) {
+            if (!name.contains("huong dan") && !name.contains("huongdan") && !name.contains("guide") && !name.contains("tong hop") && !name.contains("summary")) {
                 return s;
             }
         }
@@ -928,7 +957,7 @@ public class KpiD808Controller {
             Map<String, PeriodInfo> periodMeta) {
 
         int headerRowIdx = 3;
-        int colPeriod = 1, colTotal = 2, colAuto = 3, colSemi = 4, colManual = 5, colNotes = -1;
+        int colPeriod = 1, colTotal = 2, colAuto = 3, colSemi = -1, colManual = -1, colNotes = -1;
 
         int maxScan = Math.min(10, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -972,9 +1001,9 @@ public class KpiD808Controller {
             if (total == null || total <= 0) continue;
 
             int autoCount = auto != null ? Math.min(auto, total) : 0;
-            Integer semiParsed = parseNonNegativeInt(row.getCell(colSemi), evaluator);
+            Integer semiParsed = colSemi >= 0 ? parseNonNegativeInt(row.getCell(colSemi), evaluator) : null;
             int semiCount = semiParsed != null ? Math.min(semiParsed, Math.max(0, total - autoCount)) : 0;
-            Integer manualParsed = parseNonNegativeInt(row.getCell(colManual), evaluator);
+            Integer manualParsed = colManual >= 0 ? parseNonNegativeInt(row.getCell(colManual), evaluator) : null;
             int manualCount = manualParsed != null
                     ? Math.min(manualParsed, Math.max(0, total - autoCount))
                     : Math.max(0, total - autoCount - semiCount);

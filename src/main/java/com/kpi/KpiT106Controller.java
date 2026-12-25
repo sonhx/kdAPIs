@@ -248,15 +248,15 @@ public class KpiT106Controller {
             };
 
             XSSFSheet sheet = wb.createSheet("T1.06 - Danh gia CLO");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
             sheet.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI T1.06 — TỶ LỆ HỌC PHẦN ĐƯỢC ĐÁNH GIÁ CLO ĐẦY ĐỦ");
 
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                    "STT", "Học kỳ (*)", "Năm học (*)",
-                    "Số học phần có CLO đánh giá (*)", "Tổng học phần (*)", "Tỷ lệ T1.06 (%)"
+                    "STT", "Học kỳ", "Năm học",
+                    "Số học phần có CLO đánh giá", "Tổng học phần"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -268,10 +268,6 @@ public class KpiT106Controller {
                 r.createCell(0).setCellValue(Integer.parseInt(semesters[i][0]));
                 r.createCell(1).setCellValue(semesters[i][1]);
                 r.createCell(2).setCellValue(semesters[i][2]);
-                int excelRow = rIdx + 1;
-                r.createCell(5).setCellFormula(
-                        "IF(AND(ISNUMBER(E" + excelRow + "),E" + excelRow + ">0,ISNUMBER(D" + excelRow + ")),ROUND(D" + excelRow + "/E" + excelRow + "*100,2),\"\")"
-                );
             }
 
             // Strict dropdown validation on Học kỳ (*) column (Col B, rows 5..12)

@@ -181,13 +181,13 @@ public class KpiH401Controller {
                 {"6", "HK1", "2026-2027"}, {"7", "HK2", "2026-2027"}, {"8", "HK3", "2026-2027"}
             };
             XSSFSheet sheet = wb.createSheet("H4.01_H4.06 - Tu van & CLB");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI DUNG CHUNG KPI H4.01 & H4.06 - TU VAN HOC TAP & CLB SV");
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                "STT", "Hoc ky (*)", "Nam hoc (*)", "Tong so SV (*)",
-                "SV su dung DV tu van hoc tap (H4.01)", "Ty le H4.01 (%)",
-                "So SV tham gia CLB (H4.06)", "Ty le H4.06 (%)"
+                "STT", "Hoc ky", "Nam hoc", "Tong so SV",
+                "SV su dung DV tu van hoc tap",
+                "So SV tham gia CLB (H4.06)"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -198,16 +198,9 @@ public class KpiH401Controller {
                 r.createCell(0).setCellValue(Integer.parseInt(semesters[i][0]));
                 r.createCell(1).setCellValue(semesters[i][1]);
                 r.createCell(2).setCellValue(semesters[i][2]);
-                int excelRow = rIdx + 1;
-                r.createCell(5).setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(E" + excelRow + ")),ROUND(E" + excelRow + "/D" + excelRow + "*100,2),\"\")"
-                );
-                r.createCell(7).setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(G" + excelRow + ")),ROUND(G" + excelRow + "/D" + excelRow + "*100,2),\"\")"
-                );
             }
 
-            XSSFSheet info = wb.createSheet("Huong dan");
+            XSSFSheet info = wb.createSheet("Huongdan");
             info.setColumnWidth(0, 24000);
             String[] lines = {
                 "HUONG DAN SU DUNG BIEU MAU DUNG CHUNG KPI H4.01 & H4.06 (P. CT & CTSV)",
@@ -382,9 +375,9 @@ public class KpiH401Controller {
 
             String semRaw = getCellString(row.getCell(colSem), evaluator);
             String yearRaw = getCellString(row.getCell(colYear), evaluator);
-            String sem = normalizeSemester(semRaw);
-            String sy = normalizeSchoolYear(yearRaw);
-            if (sem == null || sy == null) continue;
+            if (semRaw.toLowerCase().startsWith("ghi chú") || yearRaw.toLowerCase().startsWith("ghi chú")) {
+                break;
+            }
 
             Integer total = colTotal >= 0 ? parseNonNegativeInt(row.getCell(colTotal), evaluator) : null;
             Integer advising = colAdvising >= 0 ? parseNonNegativeInt(row.getCell(colAdvising), evaluator) : null;
@@ -398,6 +391,17 @@ public class KpiH401Controller {
             }
 
             if (total == null && advising == null && club == null) {
+                continue;
+            }
+
+            String sem = normalizeSemester(semRaw);
+            String sy = normalizeSchoolYear(yearRaw);
+            if (sem == null) {
+                errors.add("Dòng " + (r + 1) + ": Học kỳ (\"" + semRaw + "\") không hợp lệ. Vui lòng chọn HK1, HK2 hoặc HK3.");
+                continue;
+            }
+            if (sy == null) {
+                errors.add("Dòng " + (r + 1) + ": Năm học (\"" + yearRaw + "\") không đúng định dạng YYYY-YYYY.");
                 continue;
             }
 

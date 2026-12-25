@@ -126,13 +126,13 @@ public class KpiT102Controller {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
 
             XSSFSheet sheet = wb.createSheet("T1.02 - Duy tri SV");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI T1.02 - TY LE DUY TRI SINH VIEN QUA CAC NAM HOC");
 
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                "STT", "Nam hoc (*)", "So SV tiep tuc hoc (*)",
-                "Tong SV dau nam (*)", "Ty le T1.02 (%)"
+                "STT", "Nam hoc", "So SV tiep tuc hoc",
+                "Tong SV dau nam"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -142,10 +142,6 @@ public class KpiT102Controller {
                 Row r = sheet.createRow(rIdx);
                 r.createCell(0).setCellValue(i + 1);
                 r.createCell(1).setCellValue(years[i]);
-                int excelRow = rIdx + 1;
-                r.createCell(4).setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
-                );
             }
 
             XSSFSheet info = wb.createSheet("Huong dan");

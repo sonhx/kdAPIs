@@ -53,7 +53,9 @@ import java.util.regex.Pattern;
 public class KpiD807Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiD807Controller.class);
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_d807_ho_so_qa_so_hoa.xlsx";
+    private static final String LONG_TEMPLATE_FILENAME = "mau_d807_ho_so_qa_so_hoa_long.xlsx";
     private static final DateTimeFormatter DISPLAY_DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
         DateTimeFormatter.ofPattern("dd/MM/yyyy"),
@@ -325,37 +327,62 @@ public class KpiD807Controller {
     // 1. GET /kpi/d807/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
         try {
+            boolean useLongForm = LONG_FORM || longForm;
+            String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
             String[] candidatePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME,
-                "templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename,
+                "templates/" + targetFilename
             };
             for (String p : candidatePaths) {
                 File f = new File(p);
                 if (f.exists() && f.isFile() && f.canRead()) {
                     byte[] bytes = Files.readAllBytes(Paths.get(f.getAbsolutePath()));
-                    return buildXlsxDownloadResponse(bytes);
+                    return buildXlsxDownloadResponse(bytes, targetFilename);
                 }
             }
-            byte[] fallback = generateTemplateFallback();
-            return buildXlsxDownloadResponse(fallback);
+            byte[] fallback = useLongForm ? generateTemplateFallback() : generateShortTemplateFallback();
+            return buildXlsxDownloadResponse(fallback, targetFilename);
         } catch (Exception e) {
             log.error("Error downloading D8.07 template", e);
             return ResponseEntity.internalServerError().build();
         }
     }
 
-    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] bytes) {
+    private ResponseEntity<byte[]> buildXlsxDownloadResponse(byte[] bytes, String filename) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.parseMediaType(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ));
-        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
         headers.setContentLength(bytes.length);
         return ResponseEntity.ok().headers(headers).body(bytes);
+    }
+
+    private byte[] generateShortTemplateFallback() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI D8.07 — TỶ LỆ HỒ SƠ QA ĐƯỢC SỐ HÓA");
+            Row hdr = wsSummary.createRow(3);
+            hdr.createCell(0).setCellValue("Năm học");
+            hdr.createCell(1).setCellValue("Tổng hồ sơ QA");
+            hdr.createCell(2).setCellValue("Hồ sơ đã số hóa");
+            wsSummary.createRow(4).createCell(0).setCellValue("2026-2027");
+
+            XSSFSheet wsGuide = wb.createSheet("Huongdan");
+            wsGuide.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI D8.07");
+            wsGuide.createRow(1).createCell(0).setCellValue("Nhập Năm học, Tổng hồ sơ QA và Hồ sơ đã số hóa trên sheet Tong hop.");
+
+            wb.write(out);
+            return out.toByteArray();
+        }
     }
 
     private byte[] generateTemplateFallback() throws Exception {
@@ -792,8 +819,8 @@ public class KpiD807Controller {
         int colPeriod = 1;
         int colTotal = 2;
         int colDigitized = 3;
-        int colInProgress = 4;
-        int colNotes = 7;
+        int colInProgress = -1;
+        int colNotes = -1;
 
         Row hdr = summarySheet.getRow(headerRowIdx);
         if (hdr != null) {

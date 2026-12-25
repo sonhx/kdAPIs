@@ -220,16 +220,16 @@ public class KpiD804Controller {
     private byte[] buildFallbackWorkbook() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet sheet = wb.createSheet("D8.04 - Cap nhat Dashboard QA");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
             sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
             sheet.createRow(1).createCell(0)
                  .setCellValue("Biểu mẫu nhập liệu KPI D8.04 — TỶ LỆ DỮ LIỆU CẬP NHẬT TRÊN DASHBOARD QA");
 
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                "STT", "Quý (*)", "Năm (*)",
-                "Số KPI được cập nhật (*)", "Tổng số KPI (*)", "Tỷ lệ D8.04 (%)"
+                "Quý", "Năm",
+                "Số KPI được cập nhật", "Tổng số KPI"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -237,12 +237,8 @@ public class KpiD804Controller {
 
             QuarterPeriod curr = resolveDefaultQuarter(null);
             Row sample = sheet.createRow(4);
-            sample.createCell(0).setCellValue(1);
-            sample.createCell(1).setCellValue("Q" + curr.quarterNum);
-            sample.createCell(2).setCellValue(curr.reportYear);
-            sample.createCell(5).setCellFormula(
-                "IF(AND(ISNUMBER(E5),E5>0,ISNUMBER(D5)),ROUND(D5/E5*100,2),\"\")"
-            );
+            sample.createCell(0).setCellValue("Q" + curr.quarterNum);
+            sample.createCell(1).setCellValue(curr.reportYear);
 
             XSSFSheet guide = wb.createSheet("Huongdan");
             guide.setColumnWidth(0, 24000);
@@ -251,7 +247,7 @@ public class KpiD804Controller {
             guide.createRow(1).createCell(0)
                  .setCellValue("1. Giữ nguyên Quý (Q1–Q4) và Năm (YYYY) khớp với kỳ đang chọn trên thẻ KPI D8.04.");
             guide.createRow(2).createCell(0)
-                 .setCellValue("2. Nhập Số KPI được cập nhật và Tổng số KPI; Tỷ lệ D8.04 (%) tự động tính.");
+                 .setCellValue("2. Nhập Số KPI được cập nhật và Tổng số KPI; hệ thống tự động tính tỷ lệ khi tải lên.");
 
             wb.write(out);
             return out.toByteArray();

@@ -59,9 +59,10 @@ class KpiT102ControllerTest {
             assertTrue(wb.getSheetName(0).contains("T1.02"));
             Row headerRow = wb.getSheetAt(0).getRow(3);
             assertNotNull(headerRow);
-            assertEquals(5, headerRow.getLastCellNum());
-            assertTrue(headerRow.getCell(4).getStringCellValue().contains("T1.02"));
-            assertNull(headerRow.getCell(5));
+            assertEquals(4, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(2).getStringCellValue().contains("SV tiếp tục"));
+            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Tổng SV"));
+            assertNull(headerRow.getCell(4));
         }
     }
 

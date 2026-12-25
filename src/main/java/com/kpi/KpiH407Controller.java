@@ -107,12 +107,12 @@ public class KpiH407Controller {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             String[] years = {"2022-2023", "2023-2024", "2024-2025", "2025-2026", "2026-2027"};
             XSSFSheet sheet = wb.createSheet("H4.07 - Hoat dong cong dong");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             sheet.createRow(0).createCell(0).setCellValue("KE KHAI KPI H4.07 - TY LE SV THAM GIA HOAT DONG CONG DONG");
             Row hdr = sheet.createRow(3);
             String[] headers = {
-                "STT", "Nam hoc (*)", "So SV tham gia hoat dong cong dong (*)",
-                "Tong so SV (*)", "Ty le H4.07 (%)"
+                "STT", "Nam hoc", "So SV tham gia hoat dong cong dong",
+                "Tong so SV"
             };
             for (int i = 0; i < headers.length; i++) {
                 hdr.createCell(i).setCellValue(headers[i]);
@@ -122,10 +122,6 @@ public class KpiH407Controller {
                 Row r = sheet.createRow(rIdx);
                 r.createCell(0).setCellValue(i + 1);
                 r.createCell(1).setCellValue(years[i]);
-                int excelRow = rIdx + 1;
-                r.createCell(4).setCellFormula(
-                    "IF(AND(ISNUMBER(D" + excelRow + "),D" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/D" + excelRow + "*100,2),\"\")"
-                );
             }
 
             XSSFSheet info = wb.createSheet("Huong dan");

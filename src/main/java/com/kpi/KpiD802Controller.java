@@ -4,6 +4,7 @@ import jakarta.annotation.PostConstruct;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -201,28 +202,32 @@ public class KpiD802Controller {
     }
 
     private void createFallbackDataSheet(XSSFWorkbook wb, String sheetName, String title,
-                                         String activeHeader, String totalHeader, String rateHeader, String[][] semesters) {
+                                         String activeHeader, String totalHeader, String rateHeader,
+                                         String[][] semesters) {
         XSSFSheet sheet = wb.createSheet(sheetName);
-        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
+        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
         sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
-        sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
+        sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
         sheet.createRow(1).createCell(0).setCellValue(title);
         Row hdr = sheet.createRow(3);
-        String[] headers = {"STT", "Học kỳ (*)", "Năm học (*)", activeHeader, totalHeader, rateHeader};
+        String[] headers = {"Học kỳ", "Năm học", activeHeader.replace(" (*)", ""), totalHeader.replace(" (*)", "")};
         for (int i = 0; i < headers.length; i++) {
             hdr.createCell(i).setCellValue(headers[i]);
         }
         for (int i = 0; i < semesters.length; i++) {
             int rIdx = 4 + i;
             Row r = sheet.createRow(rIdx);
-            r.createCell(0).setCellValue(Integer.parseInt(semesters[i][0]));
-            r.createCell(1).setCellValue(semesters[i][1]);
-            r.createCell(2).setCellValue(semesters[i][2]);
-            int excelRow = rIdx + 1;
-            r.createCell(5).setCellFormula(
-                    "IF(AND(ISNUMBER(E" + excelRow + "),E" + excelRow + ">0,ISNUMBER(D" + excelRow + ")),ROUND(D" + excelRow + "/E" + excelRow + "*100,2),\"\")"
-            );
+            r.createCell(0).setCellValue(semesters[i][1]);
+            r.createCell(1).setCellValue(semesters[i][2]);
         }
+        DataValidationHelper dvHelper = sheet.getDataValidationHelper();
+        DataValidationConstraint semConstraint = dvHelper.createExplicitListConstraint(new String[]{"HK1", "HK2", "HK3"});
+        CellRangeAddressList semRange = new CellRangeAddressList(4, 4 + semesters.length - 1, 0, 0);
+        DataValidation semValidation = dvHelper.createValidation(semConstraint, semRange);
+        semValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+        semValidation.setShowErrorBox(true);
+        semValidation.createErrorBox("Học kỳ không hợp lệ", "Vui lòng chọn đúng Học kỳ trong danh sách: HK1, HK2 hoặc HK3.");
+        sheet.addValidationData(semValidation);
     }
 
     // -------------------------------------------------------------------------
@@ -408,18 +413,23 @@ public class KpiD802Controller {
                 break;
             }
 
-            String semester = normalizeSemester(semRaw);
-            String schoolYear = normalizeSchoolYear(yearRaw);
-            if (semester == null || schoolYear == null) {
-                continue;
-            }
-
             String activeStr = getCellString(row.getCell(colActive), evaluator);
             String totalStr = getCellString(row.getCell(colTotal), evaluator);
             String rowNote = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
             // Skip unfilled semester rows
             if (activeStr.isEmpty() && totalStr.isEmpty()) {
+                continue;
+            }
+
+            String semester = normalizeSemester(semRaw);
+            String schoolYear = normalizeSchoolYear(yearRaw);
+            if (semester == null) {
+                validationErrors.add(tabLabel + " - Dòng " + (r + 1) + ": Học kỳ (\"" + semRaw + "\") không hợp lệ. Vui lòng chọn HK1, HK2 hoặc HK3.");
+                continue;
+            }
+            if (schoolYear == null) {
+                validationErrors.add(tabLabel + " - Dòng " + (r + 1) + ": Năm học (\"" + yearRaw + "\") không đúng định dạng YYYY-YYYY.");
                 continue;
             }
 

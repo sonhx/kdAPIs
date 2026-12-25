@@ -57,7 +57,7 @@ class KpiQ706ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
             assertEquals(2, wb.getNumberOfSheets());
             assertEquals("Q7.06 - Hoan thanh nhiem vu", wb.getSheetName(0));
-            assertEquals("Huong dan", wb.getSheetName(1));
+            assertEquals("Huongdan", wb.getSheetName(1));
         }
     }
 
@@ -73,7 +73,8 @@ class KpiQ706ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("Q7.06 - Hoan thanh nhiem vu");
-            Row row = sheet.getRow(7); // 2025-2026
+            Row row = sheet.getRow(4); // Single cycle row
+            row.getCell(1).setCellValue("2025-2026");
             row.getCell(2).setCellValue(920); // completed employees
             row.getCell(3).setCellValue(1000); // total employees -> 92.00%
             wb.write(out);

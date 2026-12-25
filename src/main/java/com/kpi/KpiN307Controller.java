@@ -44,7 +44,9 @@ import java.util.regex.Pattern;
 public class KpiN307Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiN307Controller.class);
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_n307_sang_che_giai_phap_huu_ich.xlsx";
+    private static final String LONG_TEMPLATE_FILENAME = "mau_n307_sang_che_giai_phap_huu_ich_long.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -113,11 +115,14 @@ public class KpiN307Controller {
     // 1. GET /kpi/n307/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", required = false) Boolean longFormParam) {
         try {
+            boolean useLongForm = Boolean.TRUE.equals(longFormParam) || LONG_FORM;
+            String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
             };
 
             byte[] data = null;
@@ -130,12 +135,12 @@ public class KpiN307Controller {
             }
 
             if (data == null) {
-                data = generateFallbackTemplateBytes();
+                data = useLongForm ? generateLongFallbackTemplateBytes() : generateShortFallbackTemplateBytes();
             }
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"");
             headers.setContentLength(data.length);
             return ResponseEntity.ok().headers(headers).body(data);
         } catch (Exception e) {
@@ -144,7 +149,40 @@ public class KpiN307Controller {
         }
     }
 
-    private byte[] generateFallbackTemplateBytes() throws Exception {
+    private byte[] generateShortFallbackTemplateBytes() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            // Sheet 1: Tong hop
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI N3.07 — SỐ SÁNG CHẾ, GIẢI PHÁP HỮU ÍCH ĐƯỢC CẤP");
+            Row sHeader = wsSummary.createRow(3);
+            String[] sHeaders = {"STT", "Năm", "Tổng số sáng chế, giải pháp hữu ích được cấp"};
+            for (int i = 0; i < sHeaders.length; i++) {
+                sHeader.createCell(i).setCellValue(sHeaders[i]);
+            }
+            Row r = wsSummary.createRow(4);
+            r.createCell(0).setCellValue(1);
+            r.createCell(1).setCellValue("2026");
+            r.createCell(2);
+
+            // Sheet 2: Huongdan
+            XSSFSheet wsInfo = wb.createSheet("Huongdan");
+            wsInfo.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsInfo.createRow(1).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI N3.07 — SỐ SÁNG CHẾ, GIẢI PHÁP HỮU ÍCH ĐƯỢC CẤP");
+            Row policyRow = wsInfo.createRow(12);
+            policyRow.createCell(0).setCellValue("Quy tắc kỳ báo cáo");
+            policyRow.createCell(1).setCellValue("Mỗi tệp Excel chỉ được khai báo dữ liệu cho đúng 1 kỳ báo cáo khớp với Kỳ dữ liệu đang chọn trên thẻ KPI.");
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private byte[] generateLongFallbackTemplateBytes() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
@@ -185,8 +223,8 @@ public class KpiN307Controller {
                 r.createCell(1).setCellValue(labels[i]);
             }
 
-            // Sheet 3: Huong dan
-            XSSFSheet wsInfo = wb.createSheet("Huong dan");
+            // Sheet 3: Huongdan
+            XSSFSheet wsInfo = wb.createSheet("Huongdan");
             wsInfo.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN NHẬP LIỆU BIỂU MẪU KPI N3.07 – SỐ SÁNG CHẾ, GIẢI PHÁP HỮU ÍCH ĐƯỢC CẤP");
 
             wb.write(out);
@@ -286,10 +324,10 @@ public class KpiN307Controller {
                 finalSummaries.put(pCode, sr);
             }
 
-            // Also include periods entered only in Tong hop sheet (with totalGranted > 0)
+            // Also include periods entered only in Tong hop sheet (with totalGranted > 0, or explicit 0 in short form)
             for (Map.Entry<String, PatentSummaryRow> entry : summaryFromSheet.entrySet()) {
                 String pCode = entry.getKey();
-                if (!finalSummaries.containsKey(pCode) && entry.getValue().totalGranted > 0) {
+                if (!finalSummaries.containsKey(pCode) && (entry.getValue().totalGranted > 0 || detailSheet == null)) {
                     PatentSummaryRow sr = entry.getValue();
                     sr.rowOrder = rowIdx++;
                     finalSummaries.put(pCode, sr);
@@ -298,7 +336,9 @@ public class KpiN307Controller {
 
             if (finalSummaries.isEmpty()) {
                 result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel. Vui lòng điền ít nhất 1 sáng chế ở sheet \"Danh sach sang che\" hoặc số lượng > 0 ở sheet \"Tong hop\".");
+                result.put("message", detailSheet == null
+                        ? "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel. Vui lòng điền số lượng tại sheet \"Tong hop\"."
+                        : "Không tìm thấy dòng dữ liệu hợp lệ nào trong tệp Excel. Vui lòng điền ít nhất 1 sáng chế ở sheet \"Danh sach sang che\" hoặc số lượng > 0 ở sheet \"Tong hop\".");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -367,10 +407,15 @@ public class KpiN307Controller {
                     totalDetailCount += pDetails.size();
                 }
 
-                String syncNote = String.format(
-                    "[Từ tệp \"%s\"]: Kỳ %s có %d sáng chế & giải pháp hữu ích được cấp (%d Sáng chế, %d Giải pháp hữu ích).",
-                    originalFilename, sr.reportPeriodLabel, sr.totalGranted, sr.patentCount, sr.utilitySolutionCount
-                );
+                String syncNote = (sr.patentCount > 0 || sr.utilitySolutionCount > 0)
+                        ? String.format(
+                            "[Từ tệp \"%s\"]: Kỳ %s có %d sáng chế & giải pháp hữu ích được cấp (%d Sáng chế, %d Giải pháp hữu ích).",
+                            originalFilename, sr.reportPeriodLabel, sr.totalGranted, sr.patentCount, sr.utilitySolutionCount
+                        )
+                        : String.format(
+                            "[Từ tệp \"%s\"]: Kỳ %s có %d sáng chế, giải pháp hữu ích được cấp.",
+                            originalFilename, sr.reportPeriodLabel, sr.totalGranted
+                        );
                 syncToKpiDataPoints(sr.periodCode, sr.reportPeriodLabel, sr.totalGranted, syncNote, "EXCEL_UPLOAD");
             }
 
@@ -430,10 +475,16 @@ public class KpiN307Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            int finalPatentCount = patentCount != null ? Math.max(0, patentCount) : totalGranted;
-            int finalUtilityCount = utilityCount != null ? Math.max(0, utilityCount) : 0;
+            if ((patentCount != null && patentCount < 0) || (utilityCount != null && utilityCount < 0)) {
+                result.put("status", "ERROR");
+                result.put("message", "Số bằng Sáng chế và Giải pháp hữu ích không được nhỏ hơn 0.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
 
-            if (patentCount != null && utilityCount != null && (finalPatentCount + finalUtilityCount) > totalGranted) {
+            int finalPatentCount = patentCount != null ? patentCount : 0;
+            int finalUtilityCount = utilityCount != null ? utilityCount : 0;
+
+            if ((finalPatentCount + finalUtilityCount) > totalGranted) {
                 result.put("status", "ERROR");
                 result.put("message", "Tổng số Sáng chế + Giải pháp hữu ích không được lớn hơn Tổng số được cấp.");
                 return ResponseEntity.badRequest().body(result.toString());
@@ -463,10 +514,15 @@ public class KpiN307Controller {
                 summaryNote, uploadedBy, batchId
             );
 
-            String syncNote = String.format(
-                "[Nhập trực tiếp]: Kỳ %s có %d sáng chế & giải pháp hữu ích được cấp (%d Sáng chế, %d Giải pháp hữu ích).",
-                pi.label, totalGranted, finalPatentCount, finalUtilityCount
-            );
+            String syncNote = (finalPatentCount > 0 || finalUtilityCount > 0)
+                    ? String.format(
+                        "[Nhập trực tiếp]: Kỳ %s có %d sáng chế & giải pháp hữu ích được cấp (%d Sáng chế, %d Giải pháp hữu ích).",
+                        pi.label, totalGranted, finalPatentCount, finalUtilityCount
+                    )
+                    : String.format(
+                        "[Nhập trực tiếp]: Kỳ %s có %d sáng chế, giải pháp hữu ích được cấp.",
+                        pi.label, totalGranted
+                    );
             syncToKpiDataPoints(pi.periodCode, pi.label, totalGranted, syncNote, "MANUAL");
 
             JSONObject dataRes = buildDataResponse(pi.periodCode);
@@ -533,7 +589,7 @@ public class KpiN307Controller {
         for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
             Sheet s = workbook.getSheetAt(i);
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan")) continue;
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide")) continue;
             if (name.contains("danh sach") || name.contains("sang che") || name.contains("chi tiet") || name.contains("patent")) {
                 return s;
             }
@@ -553,7 +609,7 @@ public class KpiN307Controller {
             Sheet s = workbook.getSheetAt(i);
             if (s == detailSheet) continue;
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan")) continue;
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide")) continue;
             if (name.contains("tong hop") || name.contains("summary")) {
                 return s;
             }
@@ -687,30 +743,46 @@ public class KpiN307Controller {
 
         int headerRowIdx = -1;
         int colPeriod = 1;
-        int colPatent = 2;
-        int colUtility = 3;
-        int colTotal = 4;
+        int colPatent = -1;
+        int colUtility = -1;
+        int colTotal = 2;
         int colNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
+            int foundPeriodCol = -1;
+            int foundMetricCol = -1;
             for (int c = 0; c < Math.min(10, row.getLastCellNum()); c++) {
                 String txt = normalizeText(getCellString(row.getCell(c), evaluator));
-                if (txt.contains("so bang sang che") || txt.contains("tong so duoc cap")) {
-                    headerRowIdx = r;
-                    break;
+                if (txt.isEmpty()) continue;
+                if (foundPeriodCol < 0 && (txt.contains("nam") || txt.contains("ky"))) {
+                    foundPeriodCol = c;
+                } else if (foundMetricCol < 0 && (
+                        txt.contains("so bang sang che")
+                        || txt.contains("tong so duoc cap")
+                        || txt.contains("tong so sang che")
+                        || (txt.contains("tong") && (txt.contains("sang che") || txt.contains("duoc cap")))
+                )) {
+                    foundMetricCol = c;
                 }
             }
-            if (headerRowIdx >= 0) {
+            if (foundPeriodCol >= 0 && foundMetricCol >= 0) {
+                headerRowIdx = r;
+                colPeriod = -1;
+                colPatent = -1;
+                colUtility = -1;
+                colTotal = -1;
+                colNote = -1;
                 for (int c = 0; c < Math.min(10, row.getLastCellNum()); c++) {
                     String h = normalizeText(getCellString(row.getCell(c), evaluator));
                     if (h.contains("nam") || h.contains("ky")) colPeriod = c;
+                    else if (h.contains("tong")) colTotal = c;
                     else if (h.contains("sang che")) colPatent = c;
                     else if (h.contains("giai phap")) colUtility = c;
-                    else if (h.contains("tong")) colTotal = c;
                     else if (h.contains("ghi chu")) colNote = c;
                 }
+                if (colPeriod < 0) colPeriod = 1;
                 break;
             }
         }
@@ -724,9 +796,12 @@ public class KpiN307Controller {
             String rawPeriod = getCellString(row.getCell(colPeriod), evaluator);
             if (rawPeriod.isEmpty()) continue;
 
-            Integer patentCount = parseNonNegativeInt(row.getCell(colPatent), evaluator);
-            Integer utilityCount = parseNonNegativeInt(row.getCell(colUtility), evaluator);
-            Integer totalCount = parseNonNegativeInt(row.getCell(colTotal), evaluator);
+            Integer patentCount = colPatent >= 0 ? parseNonNegativeInt(row.getCell(colPatent), evaluator) : null;
+            Integer utilityCount = colUtility >= 0 ? parseNonNegativeInt(row.getCell(colUtility), evaluator) : null;
+            Integer totalCount = colTotal >= 0 ? parseNonNegativeInt(row.getCell(colTotal), evaluator) : null;
+            if (patentCount == null && utilityCount == null && totalCount == null) {
+                continue;
+            }
             String notes = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
 
             int pCnt = patentCount != null ? patentCount : 0;
@@ -811,6 +886,8 @@ public class KpiN307Controller {
         JSONArray detailsArr = new JSONArray();
         if (selected != null) {
             int val = selected.getInt("total_granted");
+            int pCnt = selected.getInt("patent_count");
+            int uCnt = selected.getInt("utility_solution_count");
             String pCode = selected.getString("period_code");
             String label = selected.getString("report_period_label");
             String srcMode = selected.optString("source_mode", "EXCEL_UPLOAD");
@@ -818,13 +895,13 @@ public class KpiN307Controller {
             res.put("active_row", selected);
             res.put("active_report_label", label);
             res.put("active_value", val);
-            res.put("calc_note", String.format(
-                "[%s]: Kỳ %s có %d sáng chế & giải pháp hữu ích được cấp (%d Sáng chế, %d Giải pháp hữu ích).",
-                "MANUAL_DIRECT".equalsIgnoreCase(srcMode)
-                        ? "Nhập trực tiếp"
-                        : ("Từ tệp \"" + selected.optString("file_name", "Excel") + "\""),
-                label, val, selected.getInt("patent_count"), selected.getInt("utility_solution_count")
-            ));
+            String prefix = "MANUAL_DIRECT".equalsIgnoreCase(srcMode)
+                    ? "Nhập trực tiếp"
+                    : ("Từ tệp \"" + selected.optString("file_name", "Excel") + "\"");
+            String calcNote = (pCnt > 0 || uCnt > 0)
+                    ? String.format("[%s]: Kỳ %s có %d sáng chế & giải pháp hữu ích được cấp (%d Sáng chế, %d Giải pháp hữu ích).", prefix, label, val, pCnt, uCnt)
+                    : String.format("[%s]: Kỳ %s có %d sáng chế, giải pháp hữu ích được cấp.", prefix, label, val);
+            res.put("calc_note", calcNote);
 
             List<Map<String, Object>> detailRows = jdbcTemplate.queryForList(
                 "SELECT TOP 500 id, period_code, report_period_label, row_order, invention_name, ip_type, " +

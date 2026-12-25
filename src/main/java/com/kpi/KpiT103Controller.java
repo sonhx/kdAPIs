@@ -310,22 +310,20 @@ public class KpiT103Controller {
             sheet.setColumnWidth(1, 5200);
             sheet.setColumnWidth(2, 8200);
             sheet.setColumnWidth(3, 6600);
-            sheet.setColumnWidth(4, 4200);
 
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
             sheet.createRow(1).createCell(0)
-                .setCellValue("BIỂU MẪU NHẬP LIỆU KPI T1.03 — TỶ LỆ SINH VIÊN TỐT NGHIỆP ĐÚNG HẠN (TOÀN HỌC VIỆN)");
+                .setCellValue("BIỂU MẪU NHẬP LIỆU KPI T1.03 — TỶ LỆ SINH VIÊN TỐT NGHIỆP ĐÚNG HẠN");
 
             Row headerRow = sheet.createRow(3);
             String[] headers = {
                 "STT",
-                "Năm học (*)",
-                "SV tốt nghiệp đúng thời hạn (*)",
-                "Tổng SV khóa học (*)",
-                "Tỷ lệ (%)"
+                "Năm học",
+                "SV tốt nghiệp đúng thời hạn",
+                "Tổng SV khóa học"
             };
             for (int col = 0; col < headers.length; col++) {
                 headerRow.createCell(col).setCellValue(headers[col]);
@@ -334,11 +332,6 @@ public class KpiT103Controller {
             Row dataRow = sheet.createRow(4);
             dataRow.createCell(0).setCellValue(1);
             dataRow.createCell(1).setCellValue(effectiveSchoolYear);
-            dataRow.createCell(4).setCellFormula("IF(AND(ISNUMBER(D5),D5>0,ISNUMBER(C5)),ROUND(C5/D5*100,2),\"\")");
-
-            sheet.addMergedRegion(new CellRangeAddress(6, 6, 0, 4));
-            sheet.createRow(6).createCell(0)
-                .setCellValue("Ghi chú: Chỉ nhập số nguyên toàn Học viện cho 1 năm học (khớp kỳ đang chọn). Hỗ trợ 2 đợt (Đợt 1 & Đợt 2); nếu Đợt 2 chỉ bổ sung SV tốt nghiệp thì có thể nhập Tổng SV khóa học = 0.");
 
             buildShortGuideSheet(wb);
 
@@ -355,9 +348,9 @@ public class KpiT103Controller {
         String[] lines = {
             "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU RÚT GỌN KPI T1.03 — TỶ LỆ SINH VIÊN TỐT NGHIỆP ĐÚNG HẠN",
             "1. Nhập số liệu tổng hợp toàn Học viện tại sheet \"TongHop\" cho 1 năm học khớp kỳ đang chọn.",
-            "2. Cột C — SV tốt nghiệp đúng thời hạn (*): số nguyên >= 0.",
-            "3. Cột D — Tổng SV khóa học (*): số nguyên >= 0 (Đợt 1 phải > 0; Đợt 2 bổ sung có thể nhập 0).",
-            "4. Cột E — Tỷ lệ (%): tự động tính = (C5 / D5) × 100%.",
+            "2. Cột C — SV tốt nghiệp đúng thời hạn: số nguyên >= 0.",
+            "3. Cột D — Tổng SV khóa học: số nguyên >= 0 (Đợt 1 phải > 0; Đợt 2 bổ sung có thể nhập 0).",
+            "4. Tỷ lệ (%) được hệ thống tự động tính khi tải lên tệp Excel.",
             "5. Hỗ trợ 2 đợt nhập liệu (Đợt 1 & Đợt 2). Khi cả 2 đợt đều có dữ liệu, hệ thống tự cộng dồn để tính tỷ lệ T1.03 toàn năm học."
         };
 

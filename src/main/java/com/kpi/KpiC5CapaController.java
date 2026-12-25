@@ -242,15 +242,15 @@ public class KpiC5CapaController {
             XSSFSheet ws = wb.createSheet("Danh sach CAPA");
             ws.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI C5.01 – C5.02 – C5.03: DANH SÁCH HỒ SƠ CAPA");
             Row h = ws.createRow(3);
-            String[] heads = {"STT", "Năm / Kỳ (*)", "Mã CAPA", "Tên / nội dung CAPA (*)", "Đơn vị chủ trì",
-                "Ngày mở CAPA", "Hạn hoàn thành (*)", "Ngày hoàn thành thực tế", "Trạng thái phê duyệt (*)",
+            String[] heads = {"STT", "Năm / Kỳ", "Mã CAPA", "Tên / nội dung CAPA", "Đơn vị chủ trì",
+                "Ngày mở CAPA", "Hạn hoàn thành", "Ngày hoàn thành thực tế", "Trạng thái phê duyệt",
                 "Trạng thái hoàn thành"};
             for (int i = 0; i < heads.length; i++) h.createCell(i).setCellValue(heads[i]);
             XSSFSheet sm = wb.createSheet("Tong hop");
             Row sh = sm.createRow(3);
-            String[] sheads = {"STT", "Năm / Kỳ (*)", "Tổng số CAPA mở (C5.01)", "CAPA hoàn thành đúng hạn",
-                "CAPA hoàn thành trễ hạn", "CAPA chưa hoàn thành", "Tỷ lệ khép vòng đúng hạn % (C5.02)",
-                "CAPA được duyệt", "Tỷ lệ đề xuất được duyệt % (C5.03)"};
+            String[] sheads = {"STT", "Năm / Kỳ", "Tổng số CAPA mở", "CAPA hoàn thành đúng hạn",
+                "CAPA hoàn thành trễ hạn", "CAPA chưa hoàn thành", "Tỷ lệ khép vòng đúng hạn %",
+                "CAPA được duyệt", "Tỷ lệ đề xuất được duyệt %"};
             for (int i = 0; i < sheads.length; i++) sh.createCell(i).setCellValue(sheads[i]);
             wb.write(out);
             return out.toByteArray();
@@ -548,7 +548,7 @@ public class KpiC5CapaController {
                     late = null;
                     approved = null;
                     if (total == null || total < 0) {
-                        return bad(result, "Tổng số CAPA mở trong kỳ (C5.01) phải là số nguyên ≥ 0.");
+                        return bad(result, "Tổng số CAPA mở trong kỳ phải là số nguyên ≥ 0.");
                     }
                 } else if ("C5.02".equals(activeKpi)) {
                     approved = null;
@@ -570,7 +570,7 @@ public class KpiC5CapaController {
                 }
             } else {
                 if (total == null) {
-                    return bad(result, "Vui lòng nhập Tổng số CAPA mở trong kỳ (C5.01).");
+                    return bad(result, "Vui lòng nhập Tổng số CAPA mở trong kỳ.");
                 }
                 if (total < 0 || (onTime != null && onTime < 0) || (late != null && late < 0) || (approved != null && approved < 0)) {
                     return bad(result, "Số lượng CAPA không được nhỏ hơn 0.");
@@ -940,9 +940,13 @@ public class KpiC5CapaController {
 
             if (isSeparate) {
                 if (total == null && onTime == null && late == null && approved == null) continue;
+                if ("C5.02".equals(activeKpi) && !isValidStrictSchoolYear(rawPeriod)) {
+                    errors.add("Dòng " + (r + 1) + ": Năm học \"" + rawPeriod + "\" không hợp lệ. Vui lòng nhập đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
+                    continue;
+                }
                 if ("C5.01".equals(activeKpi)) {
                     if (total == null || total < 0) {
-                        errors.add("Dòng " + (r + 1) + ": Tổng số CAPA mở (C5.01) phải là số nguyên ≥ 0.");
+                        errors.add("Dòng " + (r + 1) + ": Tổng số CAPA mở phải là số nguyên ≥ 0.");
                         continue;
                     }
                     onTime = 0; late = 0; open = 0; approved = 0;
@@ -952,7 +956,7 @@ public class KpiC5CapaController {
                         continue;
                     }
                     if (onTime == null || onTime < 0) {
-                        errors.add("Dòng " + (r + 1) + ": Vui lòng nhập số CAPA hoàn thành đúng hạn (C5.02) ≥ 0.");
+                        errors.add("Dòng " + (r + 1) + ": Vui lòng nhập số CAPA hoàn thành đúng hạn ≥ 0.");
                         continue;
                     }
                     int ltVal = late != null ? late : 0;
@@ -967,7 +971,7 @@ public class KpiC5CapaController {
                         continue;
                     }
                     if (approved == null || approved < 0) {
-                        errors.add("Dòng " + (r + 1) + ": Vui lòng nhập số đề xuất được duyệt (C5.03) ≥ 0.");
+                        errors.add("Dòng " + (r + 1) + ": Vui lòng nhập số đề xuất được duyệt ≥ 0.");
                         continue;
                     }
                     if (approved > total) {
@@ -1222,6 +1226,17 @@ public class KpiC5CapaController {
     }
 
     // ------------------------------------------------------------ cell helpers
+    private static final Pattern STRICT_SCHOOL_YEAR_PATTERN = Pattern.compile("^(\\d{4})-(\\d{4})$");
+
+    private static boolean isValidStrictSchoolYear(String raw) {
+        if (raw == null) return false;
+        Matcher m = STRICT_SCHOOL_YEAR_PATTERN.matcher(raw.trim());
+        if (!m.matches()) return false;
+        int y1 = Integer.parseInt(m.group(1));
+        int y2 = Integer.parseInt(m.group(2));
+        return y1 >= 2000 && y1 <= 2099 && y2 == y1 + 1;
+    }
+
     private void setNullableString(PreparedStatement ps, int idx, String v) throws SQLException {
         if (v == null || v.trim().isEmpty()) ps.setNull(idx, Types.NVARCHAR); else ps.setString(idx, v.trim());
     }

@@ -90,15 +90,16 @@ class KpiT105ControllerTest {
             assertTrue(wb.getSheetName(0).contains("T1.05"));
             Row headerRow = sheet.getRow(3);
             assertNotNull(headerRow);
-            assertEquals(5, headerRow.getLastCellNum());
-            assertTrue(headerRow.getCell(4).getStringCellValue().contains("T1.05"));
-            assertNull(headerRow.getCell(5));
+            assertEquals(4, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(2).getStringCellValue().contains("thôi học"));
+            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Tổng SV"));
+            assertNull(headerRow.getCell(4));
 
             Row dataRow = sheet.getRow(4); // Excel row 5
             assertNotNull(dataRow);
             assertEquals(1.0, dataRow.getCell(0).getNumericCellValue());
             assertEquals("2024-2025", dataRow.getCell(1).getStringCellValue());
-            assertTrue(dataRow.getCell(4).getCellFormula().contains("C5/D5"));
+            assertNull(dataRow.getCell(4));
 
             // No extra school-year row at Excel row 6 (index 5)
             Row row6 = sheet.getRow(5);

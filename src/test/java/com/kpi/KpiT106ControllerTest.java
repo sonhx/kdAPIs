@@ -81,12 +81,12 @@ class KpiT106ControllerTest {
             Sheet sheet = wb.getSheetAt(0);
             Row headerRow = sheet.getRow(3);
             assertNotNull(headerRow);
-            assertEquals(6, headerRow.getLastCellNum());
+            assertEquals(5, headerRow.getLastCellNum());
             assertTrue(headerRow.getCell(1).getStringCellValue().contains("Học kỳ"));
             assertTrue(headerRow.getCell(2).getStringCellValue().contains("Năm học"));
             assertTrue(headerRow.getCell(3).getStringCellValue().contains("CLO"));
             assertTrue(headerRow.getCell(4).getStringCellValue().contains("Tổng học phần"));
-            assertTrue(headerRow.getCell(5).getStringCellValue().contains("T1.06"));
+            assertNull(headerRow.getCell(5));
 
             List<? extends DataValidation> validations = sheet.getDataValidations();
             assertFalse(validations.isEmpty(), "Template must include DataValidation dropdown for Học kỳ");

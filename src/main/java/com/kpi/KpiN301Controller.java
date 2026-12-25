@@ -44,7 +44,9 @@ import java.util.regex.Pattern;
 public class KpiN301Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiN301Controller.class);
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_n301_de_tai_nckh_phe_duyet.xlsx";
+    private static final String LONG_TEMPLATE_FILENAME = "mau_n301_de_tai_nckh_phe_duyet_long.xlsx";
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -117,11 +119,14 @@ public class KpiN301Controller {
     // 1. GET /kpi/n301/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", required = false) Boolean longFormParam) {
         try {
+            boolean useLongForm = Boolean.TRUE.equals(longFormParam) || LONG_FORM;
+            String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
             };
 
             byte[] data = null;
@@ -134,12 +139,12 @@ public class KpiN301Controller {
             }
 
             if (data == null) {
-                data = generateFallbackTemplateBytes();
+                data = useLongForm ? generateLongFallbackTemplateBytes() : generateShortFallbackTemplateBytes();
             }
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"");
             headers.setContentLength(data.length);
             return ResponseEntity.ok().headers(headers).body(data);
         } catch (Exception e) {
@@ -148,7 +153,40 @@ public class KpiN301Controller {
         }
     }
 
-    private byte[] generateFallbackTemplateBytes() throws Exception {
+    private byte[] generateShortFallbackTemplateBytes() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            // Sheet 1: Tong hop
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI N3.01 — SỐ ĐỀ TÀI NCKH CẤP BỘ / HỌC VIỆN ĐƯỢC PHÊ DUYỆT");
+            Row sHeader = wsSummary.createRow(3);
+            String[] sHeaders = {"STT", "Năm / Kỳ", "Tổng số đề tài được phê duyệt"};
+            for (int i = 0; i < sHeaders.length; i++) {
+                sHeader.createCell(i).setCellValue(sHeaders[i]);
+            }
+            Row r = wsSummary.createRow(4);
+            r.createCell(0).setCellValue(1);
+            r.createCell(1).setCellValue("2026-2027");
+            r.createCell(2);
+
+            // Sheet 2: Huongdan
+            XSSFSheet wsInfo = wb.createSheet("Huongdan");
+            wsInfo.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsInfo.createRow(1).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI N3.01 — SỐ ĐỀ TÀI NCKH CẤP BỘ / HỌC VIỆN ĐƯỢC PHÊ DUYỆT");
+            Row policyRow = wsInfo.createRow(12);
+            policyRow.createCell(0).setCellValue("Quy tắc kỳ báo cáo");
+            policyRow.createCell(1).setCellValue("Mỗi tệp Excel chỉ được khai báo dữ liệu cho đúng 1 kỳ báo cáo khớp với Kỳ dữ liệu đang chọn trên thẻ KPI.");
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private byte[] generateLongFallbackTemplateBytes() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
@@ -189,8 +227,8 @@ public class KpiN301Controller {
                 r.createCell(1).setCellValue(labels[i]);
             }
 
-            // Sheet 3: Huong dan
-            XSSFSheet wsInfo = wb.createSheet("Huong dan");
+            // Sheet 3: Huongdan
+            XSSFSheet wsInfo = wb.createSheet("Huongdan");
             wsInfo.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN NHẬP LIỆU BIỂU MẪU KPI N3.01 – SỐ ĐỀ TÀI NCKH CẤP BỘ / HỌC VIỆN ĐƯỢC PHÊ DUYỆT");
 
             wb.write(out);
@@ -375,10 +413,15 @@ public class KpiN301Controller {
                     totalDetailCount += pDetails.size();
                 }
 
-                String syncNote = String.format(
-                    "[Từ tệp \"%s\"]: Kỳ %s có %d đề tài NCKH được phê duyệt (%d Cấp Bộ, %d Cấp Học viện).",
-                    originalFilename, sr.reportPeriodLabel, sr.totalApproved, sr.ministryLevelCount, sr.academyLevelCount
-                );
+                String syncNote = (sr.ministryLevelCount > 0 || sr.academyLevelCount > 0)
+                        ? String.format(
+                            "[Từ tệp \"%s\"]: Kỳ %s có %d đề tài NCKH được phê duyệt (%d Cấp Bộ, %d Cấp Học viện).",
+                            originalFilename, sr.reportPeriodLabel, sr.totalApproved, sr.ministryLevelCount, sr.academyLevelCount
+                        )
+                        : String.format(
+                            "[Từ tệp \"%s\"]: Kỳ %s có %d đề tài NCKH cấp Bộ/ HV được phê duyệt.",
+                            originalFilename, sr.reportPeriodLabel, sr.totalApproved
+                        );
                 syncToKpiDataPoints(sr.periodCode, sr.reportPeriodLabel, sr.totalApproved, syncNote, "EXCEL_UPLOAD");
             }
 
@@ -552,7 +595,7 @@ public class KpiN301Controller {
         for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
             Sheet s = workbook.getSheetAt(i);
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan")) continue;
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide")) continue;
             if (name.contains("danh sach") || name.contains("de tai") || name.contains("chi tiet") || name.contains("project")) {
                 return s;
             }
@@ -571,7 +614,7 @@ public class KpiN301Controller {
             Sheet s = workbook.getSheetAt(i);
             if (s == detailSheet) continue;
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan")) continue;
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide")) continue;
             if (name.contains("tong hop") || name.contains("summary")) {
                 return s;
             }
@@ -696,22 +739,32 @@ public class KpiN301Controller {
 
         int headerRowIdx = -1;
         int colPeriod = 1;
-        int colMinistry = 2;
-        int colAcademy = 3;
-        int colTotal = 4;
+        int colMinistry = -1;
+        int colAcademy = -1;
+        int colTotal = 2;
         int colNote = -1;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
+            int foundPeriodCol = -1;
+            int foundMetricCol = -1;
             for (int c = 0; c < Math.min(10, row.getLastCellNum()); c++) {
                 String txt = normalizeText(getCellString(row.getCell(c), evaluator));
-                if (txt.contains("cap bo") || txt.contains("tong so de tai")) {
-                    headerRowIdx = r;
-                    break;
+                if (txt.isEmpty()) continue;
+                if (foundPeriodCol < 0 && (txt.contains("nam") || txt.contains("ky"))) {
+                    foundPeriodCol = c;
+                } else if (foundMetricCol < 0 && (txt.contains("cap bo") || txt.contains("tong so de tai") || (txt.contains("tong") && txt.contains("de tai")))) {
+                    foundMetricCol = c;
                 }
             }
-            if (headerRowIdx >= 0) {
+            if (foundPeriodCol >= 0 && foundMetricCol >= 0) {
+                headerRowIdx = r;
+                colPeriod = -1;
+                colMinistry = -1;
+                colAcademy = -1;
+                colTotal = -1;
+                colNote = -1;
                 for (int c = 0; c < Math.min(10, row.getLastCellNum()); c++) {
                     String h = normalizeText(getCellString(row.getCell(c), evaluator));
                     if (h.contains("nam") || h.contains("ky")) colPeriod = c;
@@ -720,6 +773,7 @@ public class KpiN301Controller {
                     else if (h.contains("tong")) colTotal = c;
                     else if (h.contains("ghi chu")) colNote = c;
                 }
+                if (colPeriod < 0) colPeriod = 1;
                 break;
             }
         }
@@ -733,9 +787,9 @@ public class KpiN301Controller {
             String rawPeriod = getCellString(row.getCell(colPeriod), evaluator);
             if (rawPeriod.isEmpty()) continue;
 
-            Integer ministryCount = parseNonNegativeInt(row.getCell(colMinistry), evaluator);
-            Integer academyCount = parseNonNegativeInt(row.getCell(colAcademy), evaluator);
-            Integer totalCount = parseNonNegativeInt(row.getCell(colTotal), evaluator);
+            Integer ministryCount = colMinistry >= 0 ? parseNonNegativeInt(row.getCell(colMinistry), evaluator) : null;
+            Integer academyCount = colAcademy >= 0 ? parseNonNegativeInt(row.getCell(colAcademy), evaluator) : null;
+            Integer totalCount = colTotal >= 0 ? parseNonNegativeInt(row.getCell(colTotal), evaluator) : null;
             String notes = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
 
             int mCnt = ministryCount != null ? ministryCount : 0;

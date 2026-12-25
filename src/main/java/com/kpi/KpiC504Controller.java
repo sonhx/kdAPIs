@@ -3,6 +3,7 @@ package com.kpi;
 import jakarta.annotation.PostConstruct;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -49,7 +50,9 @@ import java.util.regex.Pattern;
 public class KpiC504Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiC504Controller.class);
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_c504_bao_cao_sar_dung_ky.xlsx";
+    private static final String LONG_TEMPLATE_FILENAME = "mau_c504_bao_cao_sar_dung_ky_long.xlsx";
     private static final DateTimeFormatter DISPLAY_DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final List<DateTimeFormatter> PARSE_DATE_FMTS = List.of(
         DateTimeFormatter.ofPattern("dd/MM/yyyy"),
@@ -136,11 +139,15 @@ public class KpiC504Controller {
     // 1. GET /kpi/c504/template
     // -------------------------------------------------------------------------
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
         try {
+            boolean useLongForm = LONG_FORM || longForm;
+            String targetFilename = useLongForm ? LONG_TEMPLATE_FILENAME : TEMPLATE_FILENAME;
             String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
+                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + targetFilename,
+                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + targetFilename,
+                "public/templates/" + targetFilename
             };
 
             byte[] data = null;
@@ -153,17 +160,74 @@ public class KpiC504Controller {
             }
 
             if (data == null) {
-                data = generateFallbackTemplateBytes();
+                data = useLongForm ? generateFallbackTemplateBytes() : generateShortFallbackTemplateBytes();
             }
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"");
             headers.setContentLength(data.length);
             return ResponseEntity.ok().headers(headers).body(data);
         } catch (Exception e) {
             log.error("Error downloading C5.04 template", e);
             return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] generateShortFallbackTemplateBytes() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            // Sheet 1: Tong hop (short form, 3 columns, no formulas)
+            XSSFSheet wsSummary = wb.createSheet("Tong hop");
+            wsSummary.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            wsSummary.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsSummary.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            wsSummary.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI C5.04 — SỐ BÁO CÁO TỰ ĐÁNH GIÁ (SAR) ĐƯỢC CẬP NHẬT ĐÚNG KỲ");
+
+            Row sHeader = wsSummary.createRow(3);
+            String[] sHeaders = {"Năm", "Tổng số báo cáo SAR", "Số SAR đúng hạn"};
+            for (int i = 0; i < sHeaders.length; i++) {
+                sHeader.createCell(i).setCellValue(sHeaders[i]);
+            }
+
+            Row dataRow = wsSummary.createRow(4);
+            dataRow.createCell(0).setCellValue("2026");
+
+            DataValidationHelper dvHelper = wsSummary.getDataValidationHelper();
+            DataValidationConstraint yearConstraint = dvHelper.createCustomConstraint(
+                "AND(LEN(A5)=4,ISNUMBER(VALUE(A5)),VALUE(A5)>=1900,VALUE(A5)<=2999,INT(VALUE(A5))=VALUE(A5))"
+            );
+            DataValidation yearValidation = dvHelper.createValidation(yearConstraint, new CellRangeAddressList(4, 4, 0, 0));
+            yearValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+            yearValidation.setShowErrorBox(true);
+            yearValidation.createErrorBox("Định dạng Năm không hợp lệ", "Vui lòng nhập Năm theo đúng định dạng yyyy (4 chữ số, ví dụ: 2026).");
+            yearValidation.createPromptBox("Định dạng Năm (yyyy)", "Chỉ nhập năm gồm 4 chữ số theo định dạng yyyy (ví dụ: 2026).");
+            wsSummary.addValidationData(yearValidation);
+
+            DataValidationConstraint intConstraint = dvHelper.createIntegerConstraint(
+                DataValidationConstraint.OperatorType.GREATER_OR_EQUAL, "0", null
+            );
+            DataValidation intValidation = dvHelper.createValidation(intConstraint, new CellRangeAddressList(4, 4, 1, 2));
+            intValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+            intValidation.setShowErrorBox(true);
+            intValidation.createErrorBox("Giá trị không hợp lệ", "Chỉ được nhập số nguyên không âm (≥ 0).");
+            intValidation.createPromptBox("Chỉ nhập số nguyên ≥ 0", "Vui lòng chỉ nhập số nguyên không âm (0, 1, 2...).");
+            wsSummary.addValidationData(intValidation);
+
+            // Sheet 2: Huongdan
+            XSSFSheet wsInfo = wb.createSheet("Huongdan");
+            wsInfo.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsInfo.createRow(1).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI C5.04 — SỐ BÁO CÁO TỰ ĐÁNH GIÁ (SAR) ĐƯỢC CẬP NHẬT ĐÚNG KỲ");
+            wsInfo.createRow(4).createCell(0).setCellValue("Cột A — Năm");
+            wsInfo.getRow(4).createCell(1).setCellValue("Chỉ nhập năm theo đúng định dạng yyyy (4 chữ số, ví dụ: 2026).");
+            wsInfo.createRow(5).createCell(0).setCellValue("Cột B — Tổng số báo cáo SAR");
+            wsInfo.getRow(5).createCell(1).setCellValue("Chỉ nhập số nguyên không âm (≥ 0).");
+            wsInfo.createRow(6).createCell(0).setCellValue("Cột C — Số SAR đúng hạn");
+            wsInfo.getRow(6).createCell(1).setCellValue("Chỉ nhập số nguyên không âm (≥ 0, ≤ Tổng số báo cáo SAR).");
+
+            wb.write(out);
+            return out.toByteArray();
         }
     }
 
@@ -265,8 +329,15 @@ public class KpiC504Controller {
             }
 
             Map<String, SarSummaryRow> summaryFromSheet = new LinkedHashMap<>();
+            boolean isShortForm = (detailSheet == null);
             if (summarySheet != null) {
-                parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, summaryFromSheet, periodMeta);
+                parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, isShortForm, summaryFromSheet, periodMeta, validationErrors);
+            }
+
+            if (!validationErrors.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", String.join(" ", validationErrors.subList(0, Math.min(3, validationErrors.size()))));
+                return ResponseEntity.badRequest().body(result.toString());
             }
 
             // Build final summaries: detail rows take priority for any period present in detailSheet
@@ -332,11 +403,11 @@ public class KpiC504Controller {
                 finalSummaries.put(pCode, sr);
             }
 
-            // Also include periods entered only in Tong hop sheet (with totalSarReports > 0 or onTimeSarCount > 0)
+            // Also include periods entered only in Tong hop sheet (explicit short-form rows or total/onTime > 0)
             for (Map.Entry<String, SarSummaryRow> entry : summaryFromSheet.entrySet()) {
                 String pCode = entry.getKey();
                 SarSummaryRow candidate = entry.getValue();
-                if (!finalSummaries.containsKey(pCode) && (candidate.totalSarReports > 0 || candidate.onTimeSarCount > 0)) {
+                if (!finalSummaries.containsKey(pCode) && (candidate.explicitRow || candidate.totalSarReports > 0 || candidate.onTimeSarCount > 0)) {
                     candidate.rowOrder = rowIdx++;
                     finalSummaries.put(pCode, candidate);
                 }
@@ -462,18 +533,21 @@ public class KpiC504Controller {
             JSONObject payload = new JSONObject(body);
             PeriodInfo pi = normalizePeriod(payload.optString("period", null), null);
 
-            Integer onTimeCount = payload.has("on_time_sar_count") && !payload.isNull("on_time_sar_count")
-                    ? payload.getInt("on_time_sar_count") : null;
-            Integer totalCount = payload.has("total_sar_reports") && !payload.isNull("total_sar_reports")
-                    ? payload.getInt("total_sar_reports") : null;
-            Integer lateCount = payload.has("late_sar_count") && !payload.isNull("late_sar_count")
-                    ? payload.getInt("late_sar_count") : null;
-            Integer notUpdatedCount = payload.has("not_updated_count") && !payload.isNull("not_updated_count")
-                    ? payload.getInt("not_updated_count") : null;
+            List<String> inputErrors = new ArrayList<>();
+            Integer onTimeCount = parseStrictJsonNonNegativeInt(payload, "on_time_sar_count", inputErrors, "Số SAR đúng hạn");
+            Integer totalCount = parseStrictJsonNonNegativeInt(payload, "total_sar_reports", inputErrors, "Tổng số báo cáo SAR");
+            Integer lateCount = parseStrictJsonNonNegativeInt(payload, "late_sar_count", inputErrors, "Số SAR trễ hạn");
+            Integer notUpdatedCount = parseStrictJsonNonNegativeInt(payload, "not_updated_count", inputErrors, "Số SAR chưa cập nhật");
+
+            if (!inputErrors.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", String.join(" ", inputErrors));
+                return ResponseEntity.badRequest().body(result.toString());
+            }
 
             if (onTimeCount == null) {
                 result.put("status", "ERROR");
-                result.put("message", "Vui lòng nhập Số báo cáo SAR đúng hạn (C5.04).");
+                result.put("message", "Vui lòng nhập Số SAR đúng hạn.");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -594,14 +668,20 @@ public class KpiC504Controller {
         for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
             Sheet s = workbook.getSheetAt(i);
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan")) continue;
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide")
+                    || name.contains("tong hop") || name.contains("summary")) {
+                continue;
+            }
             if (name.contains("danh sach") || name.contains("bao cao") || name.contains("sar") || name.contains("chi tiet")) {
                 return s;
             }
         }
         if (workbook.getNumberOfSheets() > 0) {
             Sheet first = workbook.getSheetAt(0);
-            if (hasHeaderMatching(first, "ten bao cao", "chuong trinh", "han cap nhat")) {
+            String name = normalizeText(first.getSheetName());
+            if (!name.contains("huong dan") && !name.contains("huongdan") && !name.contains("guide")
+                    && !name.contains("tong hop") && !name.contains("summary")
+                    && hasHeaderMatching(first, "ten bao cao", "chuong trinh", "han cap nhat")) {
                 return first;
             }
         }
@@ -613,7 +693,7 @@ public class KpiC504Controller {
             Sheet s = workbook.getSheetAt(i);
             if (s == detailSheet) continue;
             String name = normalizeText(s.getSheetName());
-            if (name.contains("huong dan")) continue;
+            if (name.contains("huong dan") || name.contains("huongdan") || name.contains("guide")) continue;
             if (name.contains("tong hop") || name.contains("summary")) {
                 return s;
             }
@@ -756,28 +836,44 @@ public class KpiC504Controller {
             PeriodInfo defaultPeriod,
             String originalFilename,
             String batchId,
+            boolean isShortForm,
             Map<String, SarSummaryRow> summaryFromSheet,
-            Map<String, PeriodInfo> periodMeta) {
+            Map<String, PeriodInfo> periodMeta,
+            List<String> validationErrors) {
 
         int headerRowIdx = -1;
-        int colPeriod = 1;
-        int colTotal = 2;
-        int colOnTime = 3;
-        int colLate = 4;
-        int colNotUpdated = 5;
+        int colPeriod = 0;
+        int colTotal = 1;
+        int colOnTime = 2;
+        int colLate = -1;
+        int colNotUpdated = -1;
         int colNote = -1;
+        boolean strictYearHeader = true;
 
         for (int r = 0; r <= Math.min(15, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
+            int foundPeriodCol = -1;
+            int foundMetricCol = -1;
             for (int c = 0; c < Math.min(12, row.getLastCellNum()); c++) {
                 String txt = normalizeText(getCellString(row.getCell(c), evaluator));
-                if (txt.contains("dung han") || txt.contains("tong so bao cao")) {
-                    headerRowIdx = r;
-                    break;
+                if (txt.isEmpty()) continue;
+                if (foundPeriodCol < 0 && (txt.contains("nam") || txt.contains("ky"))) {
+                    foundPeriodCol = c;
+                } else if (foundMetricCol < 0 && (txt.contains("dung han") || txt.contains("tong so bao cao") || txt.contains("tong"))) {
+                    foundMetricCol = c;
                 }
             }
-            if (headerRowIdx >= 0) {
+            if (foundPeriodCol >= 0 && foundMetricCol >= 0) {
+                headerRowIdx = r;
+                colPeriod = foundPeriodCol;
+                colTotal = -1;
+                colOnTime = -1;
+                colLate = -1;
+                colNotUpdated = -1;
+                colNote = -1;
+                String periodHeaderNorm = normalizeText(getCellString(row.getCell(foundPeriodCol), evaluator));
+                strictYearHeader = !periodHeaderNorm.contains("ky");
                 for (int c = 0; c < Math.min(12, row.getLastCellNum()); c++) {
                     String h = normalizeText(getCellString(row.getCell(c), evaluator));
                     if (h.contains("nam") || h.contains("ky")) colPeriod = c;
@@ -787,6 +883,8 @@ public class KpiC504Controller {
                     else if (h.contains("chua cap nhat")) colNotUpdated = c;
                     else if (h.contains("ghi chu")) colNote = c;
                 }
+                if (colTotal < 0) colTotal = 1;
+                if (colOnTime < 0) colOnTime = 2;
                 break;
             }
         }
@@ -797,19 +895,66 @@ public class KpiC504Controller {
             Row row = sheet.getRow(r);
             if (row == null) continue;
 
-            String rawPeriod = getCellString(row.getCell(colPeriod), evaluator);
-            if (rawPeriod.isEmpty()) continue;
+            String firstCellNorm = normalizeText(getCellString(row.getCell(0), evaluator));
+            if (firstCellNorm.startsWith("ghi chu") || firstCellNorm.startsWith("luu y")) {
+                break;
+            }
 
-            Integer totalCount = parseNonNegativeInt(row.getCell(colTotal), evaluator);
-            Integer onTimeCount = parseNonNegativeInt(row.getCell(colOnTime), evaluator);
-            Integer lateCount = parseNonNegativeInt(row.getCell(colLate), evaluator);
-            Integer notUpdatedCount = parseNonNegativeInt(row.getCell(colNotUpdated), evaluator);
+            String rawPeriod = colPeriod >= 0 ? getCellString(row.getCell(colPeriod), evaluator) : "";
+            Cell totalCell = colTotal >= 0 ? row.getCell(colTotal) : null;
+            Cell onTimeCell = colOnTime >= 0 ? row.getCell(colOnTime) : null;
+            boolean totalBlank = isCellBlank(totalCell, evaluator);
+            boolean onTimeBlank = isCellBlank(onTimeCell, evaluator);
+
+            if (rawPeriod.isEmpty() && totalBlank && onTimeBlank) continue;
+            if (isShortForm && totalBlank && onTimeBlank) continue;
+
+            if (isShortForm || strictYearHeader) {
+                if (!isValidStrictYear(rawPeriod)) {
+                    validationErrors.add("Dòng " + (r + 1) + ": Năm \"" + rawPeriod + "\" không hợp lệ. Vui lòng nhập đúng định dạng yyyy (ví dụ: 2026).");
+                    continue;
+                }
+            } else if (rawPeriod.isEmpty()) {
+                continue;
+            }
+
+            Integer totalCount = parseStrictNonNegativeInt(totalCell, evaluator);
+            Integer onTimeCount = parseStrictNonNegativeInt(onTimeCell, evaluator);
+            Integer lateCount = colLate >= 0 ? parseStrictNonNegativeInt(row.getCell(colLate), evaluator) : null;
+            Integer notUpdatedCount = colNotUpdated >= 0 ? parseStrictNonNegativeInt(row.getCell(colNotUpdated), evaluator) : null;
             String notes = colNote >= 0 ? getCellString(row.getCell(colNote), evaluator) : "";
+
+            if (isShortForm) {
+                int errsBefore = validationErrors.size();
+                if (totalBlank || totalCount == null) {
+                    validationErrors.add("Dòng " + (r + 1) + ": \"Tổng số báo cáo SAR\" phải là số nguyên không âm (≥ 0).");
+                }
+                if (onTimeBlank || onTimeCount == null) {
+                    validationErrors.add("Dòng " + (r + 1) + ": \"Số SAR đúng hạn\" phải là số nguyên không âm (≥ 0).");
+                }
+                if (totalCount != null && onTimeCount != null && onTimeCount > totalCount) {
+                    validationErrors.add("Dòng " + (r + 1) + ": \"Số SAR đúng hạn\" (" + onTimeCount + ") không được lớn hơn \"Tổng số báo cáo SAR\" (" + totalCount + ").");
+                }
+                if (validationErrors.size() > errsBefore) continue;
+            } else {
+                boolean hasRowErr = false;
+                if (!totalBlank && totalCell != null && totalCell.getCellType() != CellType.FORMULA && totalCount == null) {
+                    validationErrors.add("Dòng " + (r + 1) + ": \"Tổng số báo cáo SAR\" phải là số nguyên không âm (≥ 0).");
+                    hasRowErr = true;
+                }
+                if (!onTimeBlank && onTimeCell != null && onTimeCell.getCellType() != CellType.FORMULA && onTimeCount == null) {
+                    validationErrors.add("Dòng " + (r + 1) + ": \"Số SAR đúng hạn\" phải là số nguyên không âm (≥ 0).");
+                    hasRowErr = true;
+                }
+                if (hasRowErr) continue;
+            }
 
             int ot = onTimeCount != null ? onTimeCount : 0;
             int lt = lateCount != null ? lateCount : 0;
-            int nu = notUpdatedCount != null ? notUpdatedCount : 0;
-            int tot = totalCount != null ? totalCount : (ot + lt + nu);
+            int tot = totalCount != null ? totalCount : (ot + lt + (notUpdatedCount != null ? notUpdatedCount : 0));
+            int nu = notUpdatedCount != null
+                    ? notUpdatedCount
+                    : (colNotUpdated < 0 && tot >= ot + lt ? tot - ot - lt : 0);
 
             PeriodInfo pi = normalizePeriod(rawPeriod, defaultPeriod.periodCode);
             periodMeta.putIfAbsent(pi.periodCode, pi);
@@ -827,6 +972,7 @@ public class KpiC504Controller {
             sr.notes = notes;
             sr.fileName = originalFilename;
             sr.batchId = batchId;
+            sr.explicitRow = isShortForm;
 
             summaryFromSheet.put(pi.periodCode, sr);
         }
@@ -1081,6 +1227,105 @@ public class KpiC504Controller {
         }
     }
 
+    private boolean isValidStrictYear(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        if (!s.matches("^\\d{4}$")) return false;
+        int y = Integer.parseInt(s);
+        return y >= 1900 && y <= 2999;
+    }
+
+    private boolean isCellBlank(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null || cell.getCellType() == CellType.BLANK) return true;
+        try {
+            CellValue cv = evaluator != null ? evaluator.evaluate(cell) : null;
+            if (cv == null || cv.getCellType() == CellType.BLANK) return true;
+            if (cv.getCellType() == CellType.STRING) return cv.getStringValue().trim().isEmpty();
+            return false;
+        } catch (Exception e) {
+            return cell.toString().trim().isEmpty();
+        }
+    }
+
+    private Integer parseStrictNonNegativeInt(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null || cell.getCellType() == CellType.BLANK) return null;
+        try {
+            if (cell.getCellType() == CellType.NUMERIC) {
+                if (DateUtil.isCellDateFormatted(cell)) return null;
+                double d = cell.getNumericCellValue();
+                if (Double.isNaN(d) || Double.isInfinite(d) || d < 0 || d != Math.floor(d) || d > Integer.MAX_VALUE) {
+                    return null;
+                }
+                return (int) d;
+            }
+            if (cell.getCellType() == CellType.BOOLEAN || cell.getCellType() == CellType.ERROR) {
+                return null;
+            }
+            CellValue cv = evaluator != null ? evaluator.evaluate(cell) : null;
+            if (cv == null || cv.getCellType() == CellType.BLANK || cv.getCellType() == CellType.BOOLEAN || cv.getCellType() == CellType.ERROR) {
+                return null;
+            }
+            if (cv.getCellType() == CellType.NUMERIC) {
+                double d = cv.getNumberValue();
+                if (Double.isNaN(d) || Double.isInfinite(d) || d < 0 || d != Math.floor(d) || d > Integer.MAX_VALUE) {
+                    return null;
+                }
+                return (int) d;
+            }
+            if (cv.getCellType() == CellType.STRING) {
+                String s = cv.getStringValue().trim();
+                if (s.isEmpty()) return null;
+                if (s.matches("^\\d+$") || s.matches("^\\d{1,3}(,\\d{3})+$")) {
+                    BigDecimal bd = new BigDecimal(s.replace(",", ""));
+                    if (bd.signum() < 0) return null;
+                    return bd.intValueExact();
+                }
+                return null;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Integer parseStrictJsonNonNegativeInt(JSONObject payload, String key, List<String> errors, String label) {
+        if (!payload.has(key) || payload.isNull(key)) return null;
+        Object raw = payload.get(key);
+        if (raw instanceof Boolean) {
+            errors.add(label + " phải là số nguyên không âm (≥ 0).");
+            return null;
+        }
+        if (raw instanceof Number num) {
+            try {
+                BigDecimal bd = new BigDecimal(num.toString()).stripTrailingZeros();
+                if (bd.scale() > 0 || bd.signum() < 0) {
+                    errors.add(label + " phải là số nguyên không âm (≥ 0).");
+                    return null;
+                }
+                return bd.intValueExact();
+            } catch (Exception e) {
+                errors.add(label + " phải là số nguyên không âm (≥ 0).");
+                return null;
+            }
+        }
+        if (raw instanceof String str) {
+            String s = str.trim();
+            if (s.isEmpty()) return null;
+            if (s.matches("^\\d+$")) {
+                try {
+                    return new BigDecimal(s).intValueExact();
+                } catch (Exception e) {
+                    errors.add(label + " phải là số nguyên không âm (≥ 0).");
+                    return null;
+                }
+            }
+            errors.add(label + " phải là số nguyên không âm (≥ 0).");
+            return null;
+        }
+        errors.add(label + " phải là số nguyên không âm (≥ 0).");
+        return null;
+    }
+
     private Integer parseNonNegativeInt(Cell cell, FormulaEvaluator evaluator) {
         if (cell == null) return null;
         try {
@@ -1117,6 +1362,7 @@ public class KpiC504Controller {
         String notes;
         String fileName;
         String batchId;
+        boolean explicitRow;
     }
 
     private static class SarDetailRow {

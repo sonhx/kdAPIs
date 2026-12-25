@@ -83,11 +83,19 @@ class KpiT109ControllerTest {
             assertEquals("Huongdan", wb.getSheetName(1));
 
             Sheet sheet = wb.getSheetAt(0);
+            Row hdr = sheet.getRow(3);
+            assertNotNull(hdr);
+            assertEquals("STT", hdr.getCell(0).getStringCellValue());
+            assertEquals("Năm học", hdr.getCell(1).getStringCellValue());
+            assertEquals("Số SV có đề tài hoặc công trình NCKH", hdr.getCell(2).getStringCellValue());
+            assertEquals("Tổng số SV", hdr.getCell(3).getStringCellValue());
+            assertNull(hdr.getCell(4));
+
             Row row = sheet.getRow(4);
             assertNotNull(row);
             assertEquals(1.0, row.getCell(0).getNumericCellValue());
             assertEquals("2024-2025", row.getCell(1).getStringCellValue());
-            assertTrue(row.getCell(4).getCellFormula().contains("C5/D5"));
+            assertNull(row.getCell(4));
             assertNull(sheet.getRow(5));
         }
 

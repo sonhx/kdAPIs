@@ -3,6 +3,7 @@ package com.kpi;
 import jakarta.annotation.PostConstruct;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.xssf.usermodel.XSSFSheet;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.json.JSONArray;
@@ -44,6 +45,16 @@ public class KpiC505Controller {
     private static final String TEMPLATE_FILENAME = "mau_c505_hai_long_phan_hoi_cai_tien.xlsx";
     private static final BigDecimal MIN_SCORE = BigDecimal.ONE;
     private static final BigDecimal MAX_SCORE = new BigDecimal("5.00");
+    private static final Pattern STRICT_SCHOOL_YEAR_PATTERN = Pattern.compile("^(\\d{4})-(\\d{4})$");
+
+    private static boolean isValidSchoolYearFormat(String raw) {
+        if (raw == null) return false;
+        Matcher m = STRICT_SCHOOL_YEAR_PATTERN.matcher(raw.trim());
+        if (!m.matches()) return false;
+        int y1 = Integer.parseInt(m.group(1));
+        int y2 = Integer.parseInt(m.group(2));
+        return y1 >= 2000 && y1 <= 2099 && y2 == y1 + 1;
+    }
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -159,8 +170,8 @@ public class KpiC505Controller {
     private byte[] buildFallbackWorkbook() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet sheet = wb.createSheet("C5.05 - Hai long phan hoi");
-            sheet.setColumnWidth(0, 3000);
-            sheet.setColumnWidth(1, 7500);
+            sheet.setColumnWidth(0, 5200);
+            sheet.setColumnWidth(1, 4200);
             sheet.setColumnWidth(2, 9000);
 
             sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
@@ -171,20 +182,46 @@ public class KpiC505Controller {
                  .setCellValue("Biểu mẫu nhập liệu KPI C5.05 — MỨC ĐỘ HÀI LÒNG VỀ PHẢN HỒI CẢI TIẾN");
 
             Row header = sheet.createRow(3);
-            header.createCell(0).setCellValue("STT");
-            header.createCell(1).setCellValue("Kỳ báo cáo (*)");
-            header.createCell(2).setCellValue("Điểm trung bình (1–5) (*)");
+            header.createCell(0).setCellValue("Năm học");
+            header.createCell(1).setCellValue("Học kỳ");
+            header.createCell(2).setCellValue("Điểm trung bình (1–5)");
 
             Row sample = sheet.createRow(4);
-            sample.createCell(0).setCellValue(1);
-            sample.createCell(1).setCellValue("2025-2026");
+            Cell syCell = sample.createCell(0);
+            syCell.setCellValue("2026-2027");
+            CellStyle textStyle = wb.createCellStyle();
+            textStyle.setDataFormat(wb.createDataFormat().getFormat("@"));
+            syCell.setCellStyle(textStyle);
+            sample.createCell(1).setCellValue("HK1");
+
+            DataValidationHelper dvHelper = sheet.getDataValidationHelper();
+            DataValidationConstraint syConstraint = dvHelper.createCustomConstraint(
+                "IFERROR(AND(LEN(A5)=9,MID(A5,5,1)=\"-\",VALUE(LEFT(A5,4))>=2000,VALUE(LEFT(A5,4))<=2099,VALUE(RIGHT(A5,4))=VALUE(LEFT(A5,4))+1),FALSE)"
+            );
+            CellRangeAddressList syRange = new CellRangeAddressList(4, 4, 0, 0);
+            DataValidation syValidation = dvHelper.createValidation(syConstraint, syRange);
+            syValidation.setEmptyCellAllowed(false);
+            syValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+            syValidation.setShowErrorBox(true);
+            syValidation.createErrorBox("Định dạng Năm học không hợp lệ", "Vui lòng nhập Năm học theo đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
+            syValidation.setShowPromptBox(true);
+            syValidation.createPromptBox("Định dạng Năm học", "Nhập đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
+            sheet.addValidationData(syValidation);
+
+            DataValidationConstraint semConstraint = dvHelper.createExplicitListConstraint(new String[]{"HK1", "HK2", "HK3"});
+            CellRangeAddressList semRange = new CellRangeAddressList(4, 4, 1, 1);
+            DataValidation semValidation = dvHelper.createValidation(semConstraint, semRange);
+            semValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+            semValidation.setShowErrorBox(true);
+            semValidation.createErrorBox("Học kỳ không hợp lệ", "Vui lòng chọn đúng Học kỳ trong danh sách: HK1, HK2 hoặc HK3.");
+            sheet.addValidationData(semValidation);
 
             XSSFSheet guide = wb.createSheet("Huongdan");
             guide.setColumnWidth(0, 24000);
             guide.createRow(0).createCell(0)
                  .setCellValue("HƯỚNG DẪN NHẬP LIỆU KPI C5.05 — MỨC ĐỘ HÀI LÒNG VỀ PHẢN HỒI CẢI TIẾN");
             guide.createRow(1).createCell(0)
-                 .setCellValue("1. Giữ nguyên Kỳ báo cáo khớp với kỳ đang chọn trên thẻ KPI.");
+                 .setCellValue("1. Giữ nguyên Năm học và Học kỳ khớp với kỳ đang chọn trên thẻ KPI.");
             guide.createRow(2).createCell(0)
                  .setCellValue("2. Nhập Điểm trung bình khảo sát theo thang 1.00 – 5.00 (ví dụ: 4.20).");
 
@@ -279,7 +316,7 @@ public class KpiC505Controller {
 
                 if (headerRowIdx < 0 || colScore < 0) {
                     result.put("status", "ERROR");
-                    result.put("message", "Không tìm thấy cột \"Kỳ báo cáo (*)\" và \"Điểm trung bình (1–5) (*)\" trong tệp Excel. Vui lòng dùng đúng tệp mẫu C5.05.");
+                    result.put("message", "Không tìm thấy cột \"Năm học\", \"Học kỳ\" và \"Điểm trung bình (1–5)\" trong tệp Excel. Vui lòng dùng đúng tệp mẫu C5.05.");
                     return ResponseEntity.badRequest().body(result.toString());
                 }
 
@@ -295,14 +332,18 @@ public class KpiC505Controller {
                     }
 
                     String rawPeriod;
+                    String rawSchoolYearForValidation = null;
                     if (colPeriod >= 0) {
                         rawPeriod = getCellString(row.getCell(colPeriod), evaluator);
                     } else if (colTerm >= 0 && colSchoolYear >= 0) {
                         String tVal = getCellString(row.getCell(colTerm), evaluator);
                         String yVal = getCellString(row.getCell(colSchoolYear), evaluator);
+                        rawSchoolYearForValidation = yVal;
                         rawPeriod = (tVal + " " + yVal).trim();
                     } else if (colSchoolYear >= 0) {
-                        rawPeriod = getCellString(row.getCell(colSchoolYear), evaluator);
+                        String yVal = getCellString(row.getCell(colSchoolYear), evaluator);
+                        rawSchoolYearForValidation = yVal;
+                        rawPeriod = yVal;
                     } else {
                         rawPeriod = getCellString(row.getCell(colTerm), evaluator);
                     }
@@ -321,6 +362,11 @@ public class KpiC505Controller {
                     if (rawPeriod.isEmpty()) {
                         result.put("status", "ERROR");
                         result.put("message", "Dòng " + (r + 1) + ": Thiếu thông tin Kỳ báo cáo.");
+                        return ResponseEntity.badRequest().body(result.toString());
+                    }
+                    if (rawSchoolYearForValidation != null && !isValidSchoolYearFormat(rawSchoolYearForValidation)) {
+                        result.put("status", "ERROR");
+                        result.put("message", "Dòng " + (r + 1) + ": Năm học \"" + rawSchoolYearForValidation + "\" không hợp lệ. Vui lòng nhập đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
                         return ResponseEntity.badRequest().body(result.toString());
                     }
 

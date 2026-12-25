@@ -2,6 +2,7 @@ package com.kpi;
 
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.ss.util.CellRangeAddressList;
 import org.apache.poi.xssf.usermodel.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -668,14 +669,14 @@ public class KpiG204Controller {
             centerStyle.cloneStyleFrom(dataStyle);
             centerStyle.setAlignment(HorizontalAlignment.CENTER);
 
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
             Row r0 = sheet.createRow(0);
             r0.setHeightInPoints(28);
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI G2.04 — TỶ LỆ GIẢNG VIÊN HƯỚNG DẪN ĐỒ ÁN TỐT NGHIỆP (THEO KHOA CHUYÊN MÔN)");
             c0.setCellStyle(titleStyle);
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 7));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 6));
             Row r1 = sheet.createRow(1);
             r1.setHeightInPoints(20);
             Cell c1 = r1.createCell(0);
@@ -685,11 +686,11 @@ public class KpiG204Controller {
             Row hdr = sheet.createRow(3);
             hdr.setHeightInPoints(32);
             String[] headers = {
-                "STT", "Năm học (*)", "Mã Khoa", "Tên Khoa chuyên môn (*)",
-                "Số GV hướng dẫn ĐATN (*)", "Tổng GV cơ hữu của Khoa (*)",
-                "Tỷ lệ G2.04 (%)", "Không áp dụng (N/A)"
+                "STT", "Năm học", "Mã Khoa", "Tên Khoa chuyên môn",
+                "Số GV hướng dẫn ĐATN", "Tổng GV cơ hữu của Khoa",
+                "Không áp dụng (N/A)"
             };
-            int[] widths = {2200, 4200, 3800, 10500, 6200, 6600, 4600, 5200};
+            int[] widths = {2200, 4200, 3800, 10500, 6200, 6600, 5200};
             for (int i = 0; i < headers.length; i++) {
                 sheet.setColumnWidth(i, widths[i]);
                 Cell cell = hdr.createCell(i);
@@ -710,10 +711,13 @@ public class KpiG204Controller {
                 );
             }
 
+            XSSFCellStyle yearStyle = wb.createCellStyle();
+            yearStyle.cloneStyleFrom(centerStyle);
+            yearStyle.setDataFormat(wb.createDataFormat().getFormat("@"));
+
             int startRow = 4;
             for (int i = 0; i < rowsToWrite.size(); i++) {
                 int rIdx = startRow + i;
-                int excelRow = rIdx + 1;
                 Row row = sheet.createRow(rIdx);
                 row.setHeightInPoints(22);
 
@@ -723,7 +727,7 @@ public class KpiG204Controller {
 
                 Cell syCell = row.createCell(1);
                 syCell.setCellValue(schoolYear);
-                syCell.setCellStyle(centerStyle);
+                syCell.setCellStyle(yearStyle);
 
                 Cell codeCell = row.createCell(2);
                 codeCell.setCellValue(Objects.toString(rowsToWrite.get(i).get("org_code"), ""));
@@ -735,26 +739,24 @@ public class KpiG204Controller {
 
                 row.createCell(4).setCellStyle(centerStyle);
                 row.createCell(5).setCellStyle(centerStyle);
-
-                Cell rateCell = row.createCell(6);
-                rateCell.setCellFormula(
-                    "IF(AND(ISNUMBER(E" + excelRow + "),ISNUMBER(F" + excelRow + "),F" + excelRow + ">0),ROUND(E" + excelRow + "/F" + excelRow + "*100,2),\"\")"
-                );
-                rateCell.setCellStyle(centerStyle);
-
-                row.createCell(7).setCellStyle(centerStyle);
+                row.createCell(6).setCellStyle(centerStyle);
             }
 
-            int totalIdx = startRow + rowsToWrite.size();
-            int firstExcel = startRow + 1;
-            int lastExcel = startRow + rowsToWrite.size();
-            Row totRow = sheet.createRow(totalIdx);
-            totRow.setHeightInPoints(24);
-            totRow.createCell(3).setCellValue("TỔNG HỢP TOÀN TRƯỜNG (Tự tính)");
-            totRow.createCell(4).setCellFormula("SUM(E" + firstExcel + ":E" + lastExcel + ")");
-            totRow.createCell(5).setCellFormula("SUM(F" + firstExcel + ":F" + lastExcel + ")");
-            int totExcel = totalIdx + 1;
-            totRow.createCell(6).setCellFormula("IF(F" + totExcel + ">0,ROUND(E" + totExcel + "/F" + totExcel + "*100,2),\"\")");
+            if (!rowsToWrite.isEmpty()) {
+                DataValidationHelper dvHelper = sheet.getDataValidationHelper();
+                DataValidationConstraint syConstraint = dvHelper.createCustomConstraint(
+                    "IFERROR(AND(LEN(B5)=9,MID(B5,5,1)=\"-\",VALUE(LEFT(B5,4))>=2000,VALUE(LEFT(B5,4))<=2099,VALUE(RIGHT(B5,4))=VALUE(LEFT(B5,4))+1),FALSE)"
+                );
+                CellRangeAddressList syRange = new CellRangeAddressList(startRow, startRow + rowsToWrite.size() - 1, 1, 1);
+                DataValidation syValidation = dvHelper.createValidation(syConstraint, syRange);
+                syValidation.setEmptyCellAllowed(false);
+                syValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+                syValidation.setShowErrorBox(true);
+                syValidation.createErrorBox("Định dạng Năm học không hợp lệ", "Vui lòng nhập Năm học theo đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
+                syValidation.setShowPromptBox(true);
+                syValidation.createPromptBox("Định dạng Năm học", "Nhập đúng định dạng yyyy-yyyy (ví dụ: 2025-2026).");
+                sheet.addValidationData(syValidation);
+            }
 
             XSSFSheet guide = wb.createSheet("Huong dan");
             guide.setColumnWidth(0, 26000);
@@ -762,8 +764,8 @@ public class KpiG204Controller {
                 "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU KPI G2.04 — TỶ LỆ GV HƯỚNG DẪN ĐATN (CHU KỲ NĂM HỌC)",
                 "1. Mỗi dòng tương ứng với 01 Khoa chuyên môn trong năm học cần kê khai.",
                 "2. Cột E (Số GV hướng dẫn ĐATN) và Cột F (Tổng GV cơ hữu của Khoa): nhập số nguyên, đảm bảo 0 ≤ Cột E ≤ Cột F và Cột F > 0.",
-                "3. Nếu Khoa không có sinh viên làm ĐATN trong năm học: để trống Cột E, F và nhập 'N/A' vào Cột H.",
-                "4. Các dòng Khoa chưa nhập số liệu (để trống Cột E, F, H) sẽ được hệ thống tự động bỏ qua khi tải lên.",
+                "3. Nếu Khoa không có sinh viên làm ĐATN trong năm học: để trống Cột E, F và nhập 'N/A' vào Cột G.",
+                "4. Các dòng Khoa chưa nhập số liệu (để trống Cột E, F, G) sẽ được hệ thống tự động bỏ qua khi tải lên.",
                 "5. Công thức toàn trường tính theo tỷ lệ có trọng số: (Σ GV hướng dẫn ÷ Σ Tổng GV cơ hữu các Khoa) × 100%."
             };
             for (int i = 0; i < lines.length; i++) {

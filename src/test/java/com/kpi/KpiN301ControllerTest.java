@@ -1,5 +1,7 @@
 package com.kpi;
 
+import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
@@ -48,8 +50,38 @@ class KpiN301ControllerTest {
     }
 
     @Test
-    void templateContainsDetailSummaryAndHuongDanTabs() throws Exception {
+    void defaultTemplateIsShortFormWithoutDetailSheet() throws Exception {
         MvcResult res = mockMvc.perform(get("/kpi/n301/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        byte[] bytes = res.getResponse().getContentAsByteArray();
+        assertTrue(bytes.length > 0);
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            assertEquals("Tong hop", wb.getSheetName(0));
+            assertEquals("Huongdan", wb.getSheetName(1));
+            assertNull(wb.getSheet("Danh sach de tai"));
+
+            Sheet ws = wb.getSheet("Tong hop");
+            assertEquals(
+                    "Biểu mẫu nhập liệu KPI N3.01 — SỐ ĐỀ TÀI NCKH CẤP BỘ / HỌC VIỆN ĐƯỢC PHÊ DUYỆT",
+                    ws.getRow(1).getCell(0).getStringCellValue()
+            );
+            assertEquals("STT", ws.getRow(3).getCell(0).getStringCellValue());
+            assertEquals("Năm / Kỳ", ws.getRow(3).getCell(1).getStringCellValue());
+            assertEquals("Tổng số đề tài được phê duyệt", ws.getRow(3).getCell(2).getStringCellValue());
+            Cell d4 = ws.getRow(3).getCell(3);
+            assertTrue(d4 == null || d4.getCellType() == CellType.BLANK);
+
+            Cell c5 = ws.getRow(4).getCell(2);
+            assertTrue(c5 == null || c5.getCellType() == CellType.BLANK);
+        }
+    }
+
+    @Test
+    void templateContainsDetailSummaryAndHuongDanTabs() throws Exception {
+        MvcResult res = mockMvc.perform(get("/kpi/n301/template").param("long_form", "true"))
                 .andExpect(status().isOk())
                 .andReturn();
 
@@ -59,13 +91,85 @@ class KpiN301ControllerTest {
             assertEquals(3, wb.getNumberOfSheets());
             assertEquals("Danh sach de tai", wb.getSheetName(0));
             assertEquals("Tong hop", wb.getSheetName(1));
-            assertEquals("Huong dan", wb.getSheetName(2));
+            assertEquals("Huongdan", wb.getSheetName(2));
         }
     }
 
     @Test
-    void uploadParsesProjectsDeduplicatesCodeAndReturnsSuccess() throws Exception {
+    void uploadShortFormSummarySheetSucceeds() throws Exception {
         byte[] templateBytes = mockMvc.perform(get("/kpi/n301/template"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet summarySheet = wb.getSheet("Tong hop");
+            Row r5 = summarySheet.getRow(4);
+            (r5.getCell(1) != null ? r5.getCell(1) : r5.createCell(1)).setCellValue("2025-2026");
+            (r5.getCell(2) != null ? r5.getCell(2) : r5.createCell(2)).setCellValue(12);
+            wb.write(out);
+            filledBytes = out.toByteArray();
+        }
+
+        Map<String, Object> summaryRow = new LinkedHashMap<>();
+        summaryRow.put("id", 3L);
+        summaryRow.put("period_code", "SCHOOLYEAR_2025-2026");
+        summaryRow.put("report_period_label", "2025-2026");
+        summaryRow.put("row_order", 1);
+        summaryRow.put("total_approved", 12);
+        summaryRow.put("ministry_level_count", 0);
+        summaryRow.put("academy_level_count", 0);
+        summaryRow.put("source_mode", "EXCEL_UPLOAD");
+        summaryRow.put("validation_status", "OK");
+        summaryRow.put("notes", "");
+        summaryRow.put("file_name", "n301_short_2025_2026.xlsx");
+        summaryRow.put("batch_id", "batch-3");
+        summaryRow.put("uploaded_at", "2026-12-25T11:25:00");
+
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_n301_approved_project_summary")))
+                .thenReturn(List.of(summaryRow));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_n301_approved_project_details"), eq("SCHOOLYEAR_2025-2026")))
+                .thenReturn(Collections.emptyList());
+
+        MockMultipartFile multipart = new MockMultipartFile(
+                "file",
+                "n301_short_2025_2026.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/n301/upload")
+                        .file(multipart)
+                        .param("period", "SCHOOLYEAR_2025-2026"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.parsed_period_count").value(1))
+                .andExpect(jsonPath("$.parsed_detail_count").value(0))
+                .andExpect(jsonPath("$.active_value").value(12));
+
+        verify(jdbcTemplate).update(
+                contains("INSERT INTO dbo.kpi_n301_approved_project_summary"),
+                eq("SCHOOLYEAR_2025-2026"),
+                eq("2025-2026"),
+                eq(1),
+                eq(12),
+                eq(0),
+                eq(0),
+                eq("EXCEL_UPLOAD"),
+                eq("OK"),
+                anyString(),
+                eq("n301_short_2025_2026.xlsx"),
+                isNull(),
+                anyString()
+        );
+    }
+
+    @Test
+    void uploadParsesProjectsDeduplicatesCodeAndReturnsSuccess() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/n301/template").param("long_form", "true"))
                 .andExpect(status().isOk())
                 .andReturn()
                 .getResponse()

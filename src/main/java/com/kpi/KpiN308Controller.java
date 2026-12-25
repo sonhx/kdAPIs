@@ -209,14 +209,14 @@ public class KpiN308Controller {
             setThinBorders(textCell);
 
             XSSFSheet sheet = wb.createSheet("N3.03_N3.08 - Cong bo QT");
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 8));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
             Row r0 = sheet.createRow(0);
             r0.setHeightInPoints(26);
             Cell c0 = r0.createCell(0);
             c0.setCellValue("KÊ KHAI KPI N3.03 & N3.08 - CÔNG BỐ QUỐC TẾ (SCOPUS/WoS) & TẠP CHÍ UY TÍN (Q1–Q2)");
             c0.setCellStyle(titleStyle);
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 8));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
             Row r1 = sheet.createRow(1);
             Cell c1 = r1.createCell(0);
             c1.setCellValue("Đơn vị: P. QLKHCN & HTQT | Chu kỳ: Năm học | N3.03 = Scopus/WoS / Tổng × 100% | N3.08 = (Q1 + Q2) / Tổng × 100%");
@@ -226,16 +226,13 @@ public class KpiN308Controller {
             hdr.setHeightInPoints(32);
             String[] headers = {
                 "STT",
-                "Năm học (*)",
-                "Số bài báo Scopus/WoS (*)",
-                "Số bài báo Q1 (*)",
-                "Số bài báo Q2 (*)",
-                "Tổng bài báo Q1–Q2",
-                "Tổng số bài báo (*)",
-                "Tỷ lệ N3.03 (%)",
-                "Tỷ lệ N3.08 (%)"
+                "Năm học",
+                "Số bài báo Scopus/WoS",
+                "Số bài báo Q1",
+                "Số bài báo Q2",
+                "Tổng số bài báo"
             };
-            int[] widths = {2200, 4800, 6200, 5000, 5000, 5400, 5400, 4800, 4800};
+            int[] widths = {2200, 4800, 6200, 5000, 5000, 5400};
             for (int i = 0; i < headers.length; i++) {
                 Cell hc = hdr.createCell(i);
                 hc.setCellValue(headers[i]);
@@ -245,7 +242,6 @@ public class KpiN308Controller {
 
             for (int i = 0; i < years.length; i++) {
                 int rIdx = 4 + i;
-                int excelRow = rIdx + 1;
                 Row r = sheet.createRow(rIdx);
                 r.setHeightInPoints(22);
 
@@ -266,32 +262,16 @@ public class KpiN308Controller {
                 Cell q2Cell = r.createCell(4);
                 q2Cell.setCellStyle(numCell);
 
-                Cell q12Cell = r.createCell(5);
-                q12Cell.setCellFormula("IF(OR(ISNUMBER(D" + excelRow + "),ISNUMBER(E" + excelRow + ")),SUM(D" + excelRow + ":E" + excelRow + "),\"\")");
-                q12Cell.setCellStyle(formulaCell);
-
-                Cell totCell = r.createCell(6);
+                Cell totCell = r.createCell(5);
                 totCell.setCellStyle(numCell);
-
-                Cell n303RateCell = r.createCell(7);
-                n303RateCell.setCellFormula(
-                    "IF(AND(ISNUMBER(G" + excelRow + "),G" + excelRow + ">0,ISNUMBER(C" + excelRow + ")),ROUND(C" + excelRow + "/G" + excelRow + "*100,2),\"\")"
-                );
-                n303RateCell.setCellStyle(formulaCell);
-
-                Cell n308RateCell = r.createCell(8);
-                n308RateCell.setCellFormula(
-                    "IF(AND(ISNUMBER(G" + excelRow + "),G" + excelRow + ">0,ISNUMBER(F" + excelRow + ")),ROUND(F" + excelRow + "/G" + excelRow + "*100,2),\"\")"
-                );
-                n308RateCell.setCellStyle(formulaCell);
             }
 
-            XSSFSheet info = wb.createSheet("Huong dan");
+            XSSFSheet info = wb.createSheet("Huongdan");
             info.setColumnWidth(0, 28000);
             String[] lines = {
                 "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU KPI N3.03 & N3.08 (P. QLKHCN & HTQT - CHU KỲ NĂM HỌC)",
                 "1. Nhập Số bài báo Scopus/WoS (cho N3.03), Số bài báo Q1, Số bài báo Q2 (cho N3.08) và Tổng số bài báo (mẫu số chung) theo từng năm học.",
-                "2. Các cột 'Tổng bài báo Q1–Q2', 'Tỷ lệ N3.03 (%)' và 'Tỷ lệ N3.08 (%)' có công thức tự động, không cần nhập tay.",
+                "2. Tỷ lệ N3.03 (%) và N3.08 (%) được hệ thống tự động tính khi tải lên tệp Excel.",
                 "3. Điều kiện hợp lệ: Tổng số bài báo > 0; Số bài báo Scopus/WoS ≥ 0 và ≤ Tổng số bài báo; Q1 ≥ 0, Q2 ≥ 0 và (Q1 + Q2) ≤ Tổng số bài báo.",
                 "4. Tải lên file Excel trên hệ thống QA-IMS để lưu và đồng bộ đồng thời KPI N3.03 và N3.08. Dữ liệu nhập thủ công sẽ được ưu tiên và khóa tự động ghi đè từ OpenAlex/Scopus/WoS/SCImago cho năm học tương ứng."
             };

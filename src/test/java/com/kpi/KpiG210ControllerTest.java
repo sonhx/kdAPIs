@@ -85,10 +85,11 @@ class KpiG210ControllerTest {
             Sheet sheet = wb.getSheetAt(0);
             Row hdr = sheet.getRow(3);
             assertNotNull(hdr);
-            assertEquals(6, hdr.getLastCellNum());
+            assertEquals(4, hdr.getLastCellNum());
             assertTrue(hdr.getCell(1).getStringCellValue().contains("Năm học"));
             assertTrue(hdr.getCell(2).getStringCellValue().contains("FTE GV"));
             assertTrue(hdr.getCell(3).getStringCellValue().contains("FTE SV"));
+            assertNull(hdr.getCell(4));
         }
     }
 

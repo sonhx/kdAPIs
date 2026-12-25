@@ -54,8 +54,118 @@ class KpiD807ControllerTest {
     }
 
     @Test
-    void templateHasThreeStandardSheetsHeadersAndStatusDropdown() throws Exception {
+    void shortFormTemplateHasTwoSheetsAndThreePureInputColumns() throws Exception {
         MvcResult res = mockMvc.perform(get("/kpi/d807/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(res.getResponse().getContentAsByteArray()))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            assertEquals("Tong hop", wb.getSheetName(0));
+            assertEquals("Huongdan", wb.getSheetName(1));
+
+            Sheet summarySheet = wb.getSheetAt(0);
+            assertEquals("Biểu mẫu nhập liệu KPI D8.07 — TỶ LỆ HỒ SƠ QA ĐƯỢC SỐ HÓA",
+                    summarySheet.getRow(1).getCell(0).getStringCellValue());
+            Row header = summarySheet.getRow(3);
+            assertNotNull(header);
+            assertEquals("Năm học", header.getCell(0).getStringCellValue());
+            assertEquals("Tổng hồ sơ QA", header.getCell(1).getStringCellValue());
+            assertEquals("Hồ sơ đã số hóa", header.getCell(2).getStringCellValue());
+            assertTrue(header.getCell(3) == null || header.getCell(3).getStringCellValue().isEmpty());
+            assertEquals("2026-2027", summarySheet.getRow(4).getCell(0).getStringCellValue());
+            assertTrue(summarySheet.getRow(5) == null || summarySheet.getRow(5).getCell(0) == null || summarySheet.getRow(5).getCell(0).getStringCellValue().isEmpty());
+            assertTrue(summarySheet.getRow(6) == null || summarySheet.getRow(6).getCell(0) == null || summarySheet.getRow(6).getCell(0).getStringCellValue().isEmpty());
+            for (int r = 0; r <= summarySheet.getLastRowNum(); r++) {
+                Row row = summarySheet.getRow(r);
+                if (row == null) continue;
+                for (int c = 0; c < Math.max(row.getLastCellNum(), 0); c++) {
+                    Cell cell = row.getCell(c);
+                    assertFalse(cell != null && cell.getCellType() == CellType.FORMULA);
+                }
+            }
+
+            Sheet guideSheet = wb.getSheetAt(1);
+            StringBuilder guideText = new StringBuilder();
+            for (int r = 0; r <= guideSheet.getLastRowNum(); r++) {
+                Row row = guideSheet.getRow(r);
+                if (row == null) continue;
+                for (int c = 0; c < Math.max(row.getLastCellNum(), 0); c++) {
+                    Cell cell = row.getCell(c);
+                    if (cell != null && cell.getCellType() == CellType.STRING) {
+                        guideText.append(cell.getStringCellValue()).append('\n');
+                    }
+                }
+            }
+            assertTrue(guideText.toString().contains("Năm học"));
+            assertFalse(guideText.toString().contains("Danh sach ho so QA"));
+        }
+    }
+
+    @Test
+    void uploadShortFormSummaryWithSchoolYearSucceeds() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/d807/template"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet ws = wb.getSheet("Tong hop");
+            Row r = ws.getRow(4);
+            r.getCell(0).setCellValue("2025-2026");
+            Cell totalCell = r.getCell(1);
+            if (totalCell == null) totalCell = r.createCell(1);
+            totalCell.setCellValue(200);
+            Cell digCell = r.getCell(2);
+            if (digCell == null) digCell = r.createCell(2);
+            digCell.setCellValue(170);
+            wb.write(out);
+            filledBytes = out.toByteArray();
+        }
+
+        Map<String, Object> summaryRow = new LinkedHashMap<>();
+        summaryRow.put("id", 4L);
+        summaryRow.put("period_code", "SCHOOLYEAR_2025-2026");
+        summaryRow.put("report_period_label", "2025-2026");
+        summaryRow.put("row_order", 1);
+        summaryRow.put("total_qa_records", 200);
+        summaryRow.put("digitized_records", 170);
+        summaryRow.put("in_progress_records", 0);
+        summaryRow.put("not_digitized_records", 30);
+        summaryRow.put("digitization_rate", 85.00);
+        summaryRow.put("source_mode", "EXCEL_UPLOAD");
+        summaryRow.put("validation_status", "OK");
+        summaryRow.put("file_name", "d807_2025_2026.xlsx");
+        summaryRow.put("batch_id", "D807_SY_1");
+
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_d807_digitized_records_summary ORDER BY")))
+                .thenReturn(List.of(summaryRow));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.kpi_d807_digitized_records_details WHERE period_code = ?"), eq("SCHOOLYEAR_2025-2026")))
+                .thenReturn(Collections.emptyList());
+
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "d807_2025_2026.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/d807/upload")
+                        .file(file)
+                        .param("period", "SCHOOLYEAR_2025-2026"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_period").value("SCHOOLYEAR_2025-2026"))
+                .andExpect(jsonPath("$.active_value").value(85.0));
+
+        verify(jdbcTemplate, atLeastOnce()).update(contains("INSERT INTO dbo.kpi_d807_digitized_records_summary"), any(Object[].class));
+    }
+
+    @Test
+    void templateHasThreeStandardSheetsHeadersAndStatusDropdown() throws Exception {
+        MvcResult res = mockMvc.perform(get("/kpi/d807/template?long_form=true"))
                 .andExpect(status().isOk())
                 .andReturn();
 
@@ -84,7 +194,7 @@ class KpiD807ControllerTest {
 
     @Test
     void uploadDetailSheetAggregatesPersistsAndSyncs() throws Exception {
-        byte[] templateBytes = mockMvc.perform(get("/kpi/d807/template"))
+        byte[] templateBytes = mockMvc.perform(get("/kpi/d807/template?long_form=true"))
                 .andExpect(status().isOk())
                 .andReturn()
                 .getResponse()
