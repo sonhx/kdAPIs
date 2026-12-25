@@ -383,6 +383,13 @@ public class KpiShortFormController {
     @Autowired
     private KpiSourcePrecedenceService sourcePrecedenceService;
 
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
+
+    private KpiBatchLedgerService ledger() {
+        return batchLedgerService != null ? batchLedgerService : new KpiBatchLedgerService(jdbcTemplate);
+    }
+
     @PostConstruct
     public void ensureShortFormTableExists() {
         if (jdbcTemplate == null) return;
@@ -434,6 +441,8 @@ public class KpiShortFormController {
         JSONObject res = new JSONObject();
         JSONArray items = new JSONArray();
         for (ShortKpiSpec s : SPECS.values()) {
+            KpiBatchPolicyRegistry.AccumulationPolicy policy =
+                    KpiBatchPolicyRegistry.getPolicy(s.kpiCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT);
             JSONObject item = new JSONObject();
             item.put("kpi_code", s.kpiCode);
             item.put("title", s.title);
@@ -444,6 +453,10 @@ public class KpiShortFormController {
             item.put("denominator_label", s.denominatorLabel != null ? s.denominatorLabel : JSONObject.NULL);
             item.put("unit", s.unit);
             item.put("dual_or_combined", s.dualOrCombined);
+            item.put("accumulation_policy", policy.name());
+            item.put("accumulation_policy_label", KpiBatchPolicyRegistry.getPolicyLabelVi(policy));
+            item.put("append_allowed", KpiBatchPolicyRegistry.isAppendAllowed(
+                    s.kpiCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT, false));
             items.put(item);
         }
         res.put("status", "SUCCESS");
@@ -516,7 +529,17 @@ public class KpiShortFormController {
         String periodRaw = body != null && body.get("period") != null ? String.valueOf(body.get("period")).trim() : null;
         PeriodInfo periodInfo = normalizePeriod(periodRaw, spec.cycleType);
         boolean confirmOverride = parseBoolean(body != null ? body.get("confirm_override") : null);
+        boolean dryRun = parseBoolean(body != null ? body.get("dry_run") : null);
+        boolean confirmWarnings = parseBoolean(body != null ? body.get("confirm_warnings") : null);
+        boolean sharedDenominator = parseBoolean(body != null ? body.get("shared_denominator") : null);
+        Integer sampleSize = parseIntObj(body != null ? body.get("sample_size") : null);
         Integer actorId = parseIntObj(body != null ? (body.get("uploaded_by") != null ? body.get("uploaded_by") : body.get("user_id")) : null);
+        String actorName = body != null && body.get("uploaded_by_name") != null ? String.valueOf(body.get("uploaded_by_name")).trim() : null;
+        String batchLabel = body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")).trim() : null;
+        String sourceOrgId = body != null && body.get("source_org_id") != null ? String.valueOf(body.get("source_org_id")).trim() : null;
+        String sourceOrgName = body != null && body.get("source_org_name") != null ? String.valueOf(body.get("source_org_name")).trim() : null;
+        String uploadModeRaw = body != null && body.get("upload_mode") != null ? String.valueOf(body.get("upload_mode")).trim() : null;
+        String targetBatchId = body != null && body.get("target_batch_id") != null ? String.valueOf(body.get("target_batch_id")).trim() : null;
         String userNotes = body != null && body.get("notes") != null ? String.valueOf(body.get("notes")).trim() : "";
 
         ParsedValues parsed = extractValuesFromPayload(spec, body);
@@ -524,39 +547,18 @@ public class KpiShortFormController {
             return jsonError(HttpStatus.BAD_REQUEST, parsed.error);
         }
 
-        // Phase 3 conflict guard against existing DEPT_LONG submission
-        KpiSourcePrecedenceService.ConflictCheckResult conflict = sourcePrecedenceService.checkConflict(
-                spec.kpiCode,
-                periodInfo.periodCode,
-                KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
-                confirmOverride
-        );
-        if (conflict.conflict) {
-            return jsonConflict(conflict, periodInfo.periodCode);
-        }
-
-        String autoNote = buildCalcNote(spec, parsed, "Nhập trực tiếp");
-        String finalNotes = userNotes.isEmpty() ? autoNote : (userNotes + " | " + autoNote);
-
-        upsertShortEntry(spec, periodInfo, parsed, "MANUAL_DIRECT", null, finalNotes, actorId);
-        KpiSourcePrecedenceService.SyncOutcome syncOutcome = sourcePrecedenceService.applyShortFormValue(
-                spec.kpiCode,
-                periodInfo.periodCode,
-                parsed.computedValue,
-                finalNotes,
-                "ADMIN_SHORT_MANUAL",
-                actorId
+        KpiBatchLedgerService.IncomingBatch incoming = buildIncomingBatch(
+                spec, periodInfo, parsed, sampleSize, sharedDenominator,
+                "MANUAL_DIRECT", batchLabel, sourceOrgId, sourceOrgName,
+                null, null, userNotes, actorId, actorName
         );
 
-        JSONObject payload = buildDataResponse(spec, periodInfo.periodCode);
-        payload.put("status", "SUCCESS");
-        payload.put("active_value", parsed.computedValue);
-        payload.put("calc_note", autoNote);
-        payload.put("overrode_dept_long", syncOutcome.overrodeDeptLong);
-        payload.put("message", syncOutcome.overrodeDeptLong
-                ? "Đã lưu số liệu cho " + spec.kpiCode + " (đã bảo lưu dữ liệu của đơn vị)."
-                : "Đã lưu số liệu cho " + spec.kpiCode + ".");
-        return jsonOk(payload);
+        return processBatchSubmission(
+                spec, periodInfo, incoming,
+                KpiBatchLedgerService.UploadMode.parse(uploadModeRaw),
+                targetBatchId, dryRun, confirmWarnings, confirmOverride,
+                "ADMIN_SHORT_MANUAL", "Nhập trực tiếp"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -569,6 +571,16 @@ public class KpiShortFormController {
             @RequestParam(value = "period", required = false) String periodParam,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
             @RequestParam(value = "user_id", required = false) Integer userId,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "sample_size", required = false) Integer sampleSizeParam,
+            @RequestParam(value = "shared_denominator", defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", defaultValue = "false") boolean confirmWarnings,
             @RequestParam(value = "confirm_override", defaultValue = "false") boolean confirmOverride) {
 
         ShortKpiSpec spec = resolveSpec(kpiCode);
@@ -607,42 +619,21 @@ public class KpiShortFormController {
 
             PeriodInfo targetPeriod = excel.periodInfo;
             Integer actorId = uploadedBy != null ? uploadedBy : userId;
+            Integer effectiveSampleSize = sampleSizeParam != null ? sampleSizeParam : excel.sampleSize;
+            String sha256 = KpiBatchLedgerService.computeSha256(bytes);
 
-            // 4. Enforce Phase 3 conflict protection (HTTP 409 if overriding DEPT_LONG without confirmation)
-            KpiSourcePrecedenceService.ConflictCheckResult conflict = sourcePrecedenceService.checkConflict(
-                    spec.kpiCode,
-                    targetPeriod.periodCode,
-                    KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
-                    confirmOverride
-            );
-            if (conflict.conflict) {
-                return jsonConflict(conflict, targetPeriod.periodCode);
-            }
-
-            String autoNote = buildCalcNote(spec, excel.values, "Tải lên Excel");
-            String finalNotes = excel.notes != null && !excel.notes.isEmpty()
-                    ? (excel.notes + " | " + autoNote)
-                    : autoNote;
-
-            upsertShortEntry(spec, targetPeriod, excel.values, "EXCEL_UPLOAD", file.getOriginalFilename(), finalNotes, actorId);
-            KpiSourcePrecedenceService.SyncOutcome syncOutcome = sourcePrecedenceService.applyShortFormValue(
-                    spec.kpiCode,
-                    targetPeriod.periodCode,
-                    excel.values.computedValue,
-                    finalNotes,
-                    "ADMIN_SHORT_EXCEL",
-                    actorId
+            KpiBatchLedgerService.IncomingBatch incoming = buildIncomingBatch(
+                    spec, targetPeriod, excel.values, effectiveSampleSize, sharedDenominator,
+                    "EXCEL_UPLOAD", batchLabel, sourceOrgId, sourceOrgName,
+                    file.getOriginalFilename(), sha256, excel.notes, actorId, uploadedByName
             );
 
-            JSONObject payload = buildDataResponse(spec, targetPeriod.periodCode);
-            payload.put("status", "SUCCESS");
-            payload.put("active_value", excel.values.computedValue);
-            payload.put("calc_note", autoNote);
-            payload.put("overrode_dept_long", syncOutcome.overrodeDeptLong);
-            payload.put("message", syncOutcome.overrodeDeptLong
-                    ? "Đã tải lên số liệu cho " + spec.kpiCode + " (đã bảo lưu dữ liệu của đơn vị)."
-                    : "Đã tải lên thành công số liệu cho " + spec.kpiCode + ".");
-            return jsonOk(payload);
+            return processBatchSubmission(
+                    spec, targetPeriod, incoming,
+                    KpiBatchLedgerService.UploadMode.parse(uploadModeParam),
+                    targetBatchId, dryRun, confirmWarnings, confirmOverride,
+                    "ADMIN_SHORT_EXCEL", "Tải lên Excel"
+            );
         } catch (Exception e) {
             log.error("Error uploading short-form Excel for {}: {}", spec.kpiCode, e.getMessage(), e);
             return jsonError(HttpStatus.INTERNAL_SERVER_ERROR, "Không thể đọc tệp Excel: " + e.getMessage());
@@ -650,13 +641,14 @@ public class KpiShortFormController {
     }
 
     // -------------------------------------------------------------------------
-    // 5. DELETE /kpi/short/{kpiCode}/data
+    // 5. DELETE /kpi/short/{kpiCode}/data (Soft-delete all active batches in period)
     // -------------------------------------------------------------------------
     @DeleteMapping(value = "/{kpiCode}/data", produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> deleteShortData(
             @PathVariable("kpiCode") String kpiCode,
             @RequestParam("period") String periodParam,
-            @RequestParam(value = "actor_id", required = false) Integer actorId) {
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
 
         ShortKpiSpec spec = resolveSpec(kpiCode);
         if (spec == null) {
@@ -664,6 +656,22 @@ public class KpiShortFormController {
         }
 
         PeriodInfo targetPeriod = normalizePeriod(periodParam, spec.cycleType);
+        KpiBatchLedgerService svc = ledger();
+        if (svc.isPeriodApproved(spec.kpiCode, targetPeriod.periodCode)) {
+            return jsonPeriodApprovedError(spec.kpiCode, targetPeriod.periodCode);
+        }
+
+        ensureLegacySeededIfNeeded(spec, targetPeriod.periodCode);
+        KpiBatchLedgerService.MutationOutcome delOutcome = svc.deleteAllBatches(
+                spec.kpiCode,
+                targetPeriod.periodCode,
+                KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
+                spec.shape,
+                actorId,
+                actorName,
+                "Xóa toàn bộ các đợt dữ liệu trong kỳ"
+        );
+
         jdbcTemplate.update(
                 "DELETE FROM dbo.kpi_short_form_entries WHERE kpi_code = ? AND period_code = ?",
                 spec.kpiCode, targetPeriod.periodCode
@@ -677,13 +685,449 @@ public class KpiShortFormController {
 
         JSONObject payload = buildDataResponse(spec, targetPeriod.periodCode);
         payload.put("status", "SUCCESS");
+        payload.put("operation_id", delOutcome.operationId != null ? delOutcome.operationId : JSONObject.NULL);
         payload.put("restored_dept_long", revert.restoredDeptLong);
         payload.put("restored_value", revert.restoredValue != null ? revert.restoredValue : JSONObject.NULL);
         payload.put("active_input_profile", revert.activeProfile);
         payload.put("message", revert.restoredDeptLong
                 ? "Đã xóa bản ghi ghi đè của Quản trị viên và khôi phục dữ liệu của đơn vị (" + formatNum(revert.restoredValue) + ")."
-                : "Đã xóa dữ liệu cho " + spec.kpiCode + " (" + targetPeriod.label + ").");
+                : "Đã xóa dữ liệu cho " + spec.kpiCode + " (" + targetPeriod.label + "). Có thể khôi phục từ Lịch sử đợt tải lên.");
         return jsonOk(payload);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. DELETE /kpi/short/{kpiCode}/batches/{batchId} (Delete single batch & recompute)
+    // -------------------------------------------------------------------------
+    @DeleteMapping(value = "/{kpiCode}/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatch(
+            @PathVariable("kpiCode") String kpiCode,
+            @PathVariable("batchId") String batchId,
+            @RequestParam("period") String periodParam,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+
+        ShortKpiSpec spec = resolveSpec(kpiCode);
+        if (spec == null) {
+            return jsonError(HttpStatus.NOT_FOUND, "Chỉ số KPI '" + kpiCode + "' chưa hỗ trợ nhập liệu trên biểu mẫu này.");
+        }
+
+        PeriodInfo targetPeriod = normalizePeriod(periodParam, spec.cycleType);
+        KpiBatchLedgerService svc = ledger();
+        if (svc.isPeriodApproved(spec.kpiCode, targetPeriod.periodCode)) {
+            return jsonPeriodApprovedError(spec.kpiCode, targetPeriod.periodCode);
+        }
+
+        ensureLegacySeededIfNeeded(spec, targetPeriod.periodCode);
+        KpiBatchLedgerService.MutationOutcome outcome = svc.deleteBatch(
+                spec.kpiCode,
+                targetPeriod.periodCode,
+                KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
+                spec.shape,
+                batchId,
+                actorId,
+                actorName,
+                null
+        );
+
+        if (outcome.error != null) {
+            return jsonError(HttpStatus.NOT_FOUND, outcome.error);
+        }
+
+        JSONObject payload;
+        if (outcome.activeBatches.isEmpty()) {
+            jdbcTemplate.update(
+                    "DELETE FROM dbo.kpi_short_form_entries WHERE kpi_code = ? AND period_code = ?",
+                    spec.kpiCode, targetPeriod.periodCode
+            );
+            KpiSourcePrecedenceService.SyncOutcome revert = sourcePrecedenceService.revertShortFormOverride(
+                    spec.kpiCode, targetPeriod.periodCode, actorId
+            );
+            payload = buildDataResponse(spec, targetPeriod.periodCode);
+            payload.put("status", "SUCCESS");
+            payload.put("operation_id", outcome.operationId);
+            payload.put("restored_dept_long", revert.restoredDeptLong);
+            payload.put("restored_value", revert.restoredValue != null ? revert.restoredValue : JSONObject.NULL);
+            payload.put("active_value", revert.restoredDeptLong && revert.restoredValue != null ? revert.restoredValue : JSONObject.NULL);
+            payload.put("message", revert.restoredDeptLong
+                    ? "Đã xóa đợt cuối cùng và khôi phục dữ liệu của đơn vị (" + formatNum(revert.restoredValue) + ")."
+                    : "Đã xóa đợt cuối cùng của kỳ " + targetPeriod.label + ".");
+        } else {
+            String note = materializeAggregateToSummaryAndKpi(spec, targetPeriod, outcome.aggregate, outcome.activeBatches, actorId);
+            payload = buildDataResponse(spec, targetPeriod.periodCode);
+            payload.put("status", "SUCCESS");
+            payload.put("operation_id", outcome.operationId);
+            payload.put("active_value", outcome.aggregate.computedValue);
+            payload.put("calc_note", note);
+            payload.put("message", "Đã xóa đợt dữ liệu và tự động tính lại tổng hợp từ "
+                    + outcome.activeBatches.size() + " đợt còn lại (" + formatNum(outcome.aggregate.computedValue) + ").");
+        }
+        return jsonOk(payload);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. PATCH /kpi/short/{kpiCode}/batches/{batchId} (Rename batch label / notes)
+    // -------------------------------------------------------------------------
+    @PatchMapping(value = "/{kpiCode}/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> updateBatchLabel(
+            @PathVariable("kpiCode") String kpiCode,
+            @PathVariable("batchId") String batchId,
+            @RequestBody Map<String, Object> body) {
+
+        ShortKpiSpec spec = resolveSpec(kpiCode);
+        if (spec == null) {
+            return jsonError(HttpStatus.NOT_FOUND, "Chỉ số KPI '" + kpiCode + "' chưa hỗ trợ nhập liệu trên biểu mẫu này.");
+        }
+        String periodRaw = body != null && body.get("period") != null ? String.valueOf(body.get("period")).trim() : null;
+        PeriodInfo targetPeriod = normalizePeriod(periodRaw, spec.cycleType);
+        String newLabel = body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")).trim() : null;
+        String newNotes = body != null && body.get("notes") != null ? String.valueOf(body.get("notes")).trim() : null;
+
+        boolean ok = ledger().updateBatchMetadata(
+                spec.kpiCode, targetPeriod.periodCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
+                batchId, newLabel, newNotes
+        );
+        if (!ok) {
+            return jsonError(HttpStatus.NOT_FOUND, "Không tìm thấy đợt dữ liệu để cập nhật.");
+        }
+        JSONObject payload = buildDataResponse(spec, targetPeriod.periodCode);
+        payload.put("status", "SUCCESS");
+        payload.put("message", "Đã cập nhật thông tin đợt dữ liệu.");
+        return jsonOk(payload);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. POST /kpi/short/{kpiCode}/batches/restore (Atomic Undo / Restore)
+    // -------------------------------------------------------------------------
+    @PostMapping(value = "/{kpiCode}/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatch(
+            @PathVariable("kpiCode") String kpiCode,
+            @RequestBody Map<String, Object> body) {
+
+        ShortKpiSpec spec = resolveSpec(kpiCode);
+        if (spec == null) {
+            return jsonError(HttpStatus.NOT_FOUND, "Chỉ số KPI '" + kpiCode + "' chưa hỗ trợ nhập liệu trên biểu mẫu này.");
+        }
+
+        String periodRaw = body != null && body.get("period") != null ? String.valueOf(body.get("period")).trim() : null;
+        PeriodInfo targetPeriod = normalizePeriod(periodRaw, spec.cycleType);
+        KpiBatchLedgerService svc = ledger();
+        if (svc.isPeriodApproved(spec.kpiCode, targetPeriod.periodCode)) {
+            return jsonPeriodApprovedError(spec.kpiCode, targetPeriod.periodCode);
+        }
+
+        String opId = body != null && body.get("operation_id") != null ? String.valueOf(body.get("operation_id")).trim() : null;
+        String batchId = body != null && body.get("batch_id") != null ? String.valueOf(body.get("batch_id")).trim() : null;
+        Integer actorId = parseIntObj(body != null ? (body.get("actor_id") != null ? body.get("actor_id") : body.get("user_id")) : null);
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")).trim() : null;
+
+        KpiBatchLedgerService.MutationOutcome outcome = svc.restoreBatchOrOperation(
+                spec.kpiCode, targetPeriod.periodCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
+                spec.shape, opId, batchId, actorId, actorName
+        );
+        if (outcome.error != null) {
+            return jsonError(HttpStatus.BAD_REQUEST, outcome.error);
+        }
+
+        String note = materializeAggregateToSummaryAndKpi(spec, targetPeriod, outcome.aggregate, outcome.activeBatches, actorId);
+        JSONObject payload = buildDataResponse(spec, targetPeriod.periodCode);
+        payload.put("status", "SUCCESS");
+        payload.put("operation_id", outcome.operationId);
+        payload.put("active_value", outcome.aggregate.computedValue);
+        payload.put("calc_note", note);
+        payload.put("message", "Đã khôi phục thành công dữ liệu từ lịch sử (" + outcome.activeBatches.size()
+                + " đợt đang hoạt động, giá trị: " + formatNum(outcome.aggregate.computedValue) + ").");
+        return jsonOk(payload);
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Multi-Batch Submission Pipeline (Dry-Run + Guardrails + Commit)
+    // -------------------------------------------------------------------------
+    private KpiBatchLedgerService.IncomingBatch buildIncomingBatch(
+            ShortKpiSpec spec,
+            PeriodInfo periodInfo,
+            ParsedValues parsed,
+            Integer sampleSize,
+            boolean sharedDenominator,
+            String sourceMode,
+            String batchLabel,
+            String sourceOrgId,
+            String sourceOrgName,
+            String fileName,
+            String fileSha256,
+            String notes,
+            Integer actorId,
+            String actorName) {
+        KpiBatchLedgerService.IncomingBatch in = new KpiBatchLedgerService.IncomingBatch();
+        in.kpiCode = spec.kpiCode;
+        in.periodCode = periodInfo.periodCode;
+        in.reportPeriodLabel = periodInfo.label;
+        in.inputProfile = KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT;
+        in.shortShape = spec.shape;
+        in.numerator = parsed.numerator;
+        in.denominator = parsed.denominator;
+        in.scoreValue = parsed.scoreValue;
+        in.sampleSize = sampleSize != null && sampleSize > 0 ? sampleSize : null;
+        in.sharedDenominator = sharedDenominator;
+        in.computedValue = parsed.computedValue;
+        in.rowCount = 1;
+        in.sourceMode = sourceMode;
+        in.batchLabel = batchLabel;
+        in.sourceOrgId = sourceOrgId;
+        in.sourceOrgName = sourceOrgName;
+        in.fileName = fileName;
+        in.fileSha256 = fileSha256;
+        in.notes = notes;
+        in.uploadedBy = actorId;
+        in.uploadedByName = actorName;
+        return in;
+    }
+
+    private ResponseEntity<String> processBatchSubmission(
+            ShortKpiSpec spec,
+            PeriodInfo periodInfo,
+            KpiBatchLedgerService.IncomingBatch incoming,
+            KpiBatchLedgerService.UploadMode requestedMode,
+            String targetBatchId,
+            boolean dryRun,
+            boolean confirmWarnings,
+            boolean confirmOverride,
+            String entrySource,
+            String sourceLabel) {
+
+        KpiBatchLedgerService svc = ledger();
+
+        // 0. Block mutations on approved/locked periods
+        if (!dryRun && svc.isPeriodApproved(spec.kpiCode, periodInfo.periodCode)) {
+            return jsonPeriodApprovedError(spec.kpiCode, periodInfo.periodCode);
+        }
+
+        // 1. Lazily seed pre-V109 entry into batch ledger if needed
+        ensureLegacySeededIfNeeded(spec, periodInfo.periodCode);
+
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = svc.listBatches(
+                spec.kpiCode, periodInfo.periodCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT, false
+        );
+
+        // 2. Evaluate preview & all 6-layer guardrails
+        KpiBatchLedgerService.PreviewReport preview = svc.evaluatePreview(
+                incoming, requestedMode, targetBatchId, activeBatches
+        );
+
+        // Also check V108 DEPT_LONG conflict so preview modal can surface it upfront
+        KpiSourcePrecedenceService.ConflictCheckResult deptConflict = sourcePrecedenceService.checkConflict(
+                spec.kpiCode,
+                periodInfo.periodCode,
+                KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
+                confirmOverride
+        );
+
+        // 3. Dry-run returns full non-mutating projection & guardrail warnings
+        if (dryRun) {
+            JSONObject out = new JSONObject();
+            out.put("status", "PREVIEW");
+            out.put("kpi_code", spec.kpiCode);
+            out.put("period_code", periodInfo.periodCode);
+            out.put("report_period_label", periodInfo.label);
+            out.put("unit", spec.unit);
+            out.put("is_period_approved", svc.isPeriodApproved(spec.kpiCode, periodInfo.periodCode));
+            out.put("preview", KpiBatchLedgerService.previewToJson(preview));
+            out.put("requires_confirm_override", deptConflict.conflict);
+            if (deptConflict.conflict) {
+                out.put("dept_long_conflict_message", deptConflict.message);
+                out.put("existing_profile", deptConflict.existingProfile);
+                out.put("existing_value", deptConflict.existingValue != null ? deptConflict.existingValue : JSONObject.NULL);
+            }
+            return jsonOk(out);
+        }
+
+        // 4. Explicit Intent Gate: >= 1 active batch exists and upload_mode omitted -> HTTP 409 MODE_REQUIRED
+        if (preview.requiresModeSelection) {
+            JSONObject body = new JSONObject();
+            body.put("status", "CONFLICT");
+            body.put("conflict_type", "MODE_REQUIRED");
+            body.put("period_code", periodInfo.periodCode);
+            body.put("message", "Kỳ này đã có " + activeBatches.size()
+                    + " đợt dữ liệu. Vui lòng chọn rõ chế độ Cộng dồn thêm đợt mới, Thay thế 1 đợt, hoặc Ghi đè toàn bộ kỳ.");
+            body.put("preview", KpiBatchLedgerService.previewToJson(preview));
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                    .body(body.toString());
+        }
+
+        // 5. Hard validation errors (e.g. APPEND on REPLACE_ONLY, num > den, missing sample_size)
+        if (preview.hasHardErrors()) {
+            JSONObject body = new JSONObject();
+            body.put("status", "ERROR");
+            body.put("message", preview.hardErrors.get(0).message);
+            body.put("preview", KpiBatchLedgerService.previewToJson(preview));
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                    .body(body.toString());
+        }
+
+        // 6. Soft warnings require explicit confirmation (duplicate SHA-256, filename/org collision, denominator trap, etc.)
+        if (preview.hasWarnings() && !confirmWarnings) {
+            JSONObject body = new JSONObject();
+            body.put("status", "CONFLICT");
+            body.put("conflict_type", "WARNINGS_REQUIRE_CONFIRMATION");
+            body.put("period_code", periodInfo.periodCode);
+            body.put("message", preview.warnings.get(0).message);
+            body.put("preview", KpiBatchLedgerService.previewToJson(preview));
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                    .body(body.toString());
+        }
+
+        // 7. V108 source precedence guard (overriding DEPT_LONG without confirm_override)
+        if (deptConflict.conflict) {
+            return jsonConflict(deptConflict, periodInfo.periodCode);
+        }
+
+        // 8. Commit batch to ledger, materialize summary, and sync kpi_data_points
+        List<String> ackCodes = new ArrayList<>();
+        for (KpiBatchLedgerService.GuardrailIssue w : preview.warnings) {
+            ackCodes.add(w.code);
+        }
+        KpiBatchLedgerService.CommitOutcome committed = svc.commitBatch(
+                incoming, preview.effectiveMode, targetBatchId, ackCodes
+        );
+
+        KpiBatchLedgerService.AggregateSnapshot agg = committed.aggregate;
+        String effectiveSourceLabel = committed.activeBatches.size() > 1
+                ? ("Tổng hợp từ " + committed.activeBatches.size() + " đợt")
+                : sourceLabel;
+        ParsedValues aggValues = new ParsedValues(
+                agg.numerator, agg.denominator, agg.scoreValue, agg.computedValue, null
+        );
+        String autoNote = buildCalcNote(spec, aggValues, effectiveSourceLabel);
+        String finalNotes = (incoming.notes != null && !incoming.notes.isEmpty())
+                ? (incoming.notes + " | " + autoNote)
+                : autoNote;
+
+        String latestFileName = committed.activeBatches.size() == 1
+                ? incoming.fileName
+                : (committed.activeBatches.size() + " đợt dữ liệu");
+        upsertShortEntry(
+                spec, periodInfo, aggValues,
+                incoming.sourceMode, latestFileName, finalNotes,
+                incoming.uploadedBy, committed.activeBatches.size(), agg.sampleSize, agg.sharedDenominator
+        );
+
+        KpiSourcePrecedenceService.SyncOutcome syncOutcome = sourcePrecedenceService.applyShortFormValue(
+                spec.kpiCode,
+                periodInfo.periodCode,
+                agg.computedValue,
+                finalNotes,
+                entrySource,
+                incoming.uploadedBy
+        );
+
+        JSONObject payload = buildDataResponse(spec, periodInfo.periodCode);
+        payload.put("status", "SUCCESS");
+        payload.put("operation_id", committed.operationId);
+        payload.put("upload_mode", committed.uploadMode.name());
+        payload.put("created_batch", KpiBatchLedgerService.batchToJson(committed.createdBatch));
+        payload.put("active_batch_count", committed.activeBatches.size());
+        payload.put("active_value", agg.computedValue);
+        payload.put("calc_note", autoNote);
+        payload.put("overrode_dept_long", syncOutcome.overrodeDeptLong);
+        payload.put("message", buildCommitMessage(spec, committed, syncOutcome.overrodeDeptLong));
+        return jsonOk(payload);
+    }
+
+    private String buildCommitMessage(
+            ShortKpiSpec spec,
+            KpiBatchLedgerService.CommitOutcome committed,
+            boolean overrodeDeptLong) {
+        String suffix = overrodeDeptLong ? " (đã bảo lưu dữ liệu của đơn vị)." : ".";
+        if (committed.uploadMode == KpiBatchLedgerService.UploadMode.REPLACE_BATCH) {
+            return "Đã thay thế Đợt #" + committed.createdBatch.batchNo + " cho " + spec.kpiCode
+                    + " — tổng hợp hiện tại: " + formatNum(committed.aggregate.computedValue) + suffix;
+        }
+        if (committed.uploadMode == KpiBatchLedgerService.UploadMode.REPLACE_ALL && !committed.archivedBatchIds.isEmpty()) {
+            return "Đã ghi đè toàn bộ " + committed.archivedBatchIds.size() + " đợt cũ cho " + spec.kpiCode
+                    + " (các đợt cũ đã lưu trong Lịch sử để khôi phục nếu cần)" + suffix;
+        }
+        if (committed.activeBatches.size() > 1) {
+            return "Đã cộng dồn Đợt #" + committed.createdBatch.batchNo + " cho " + spec.kpiCode
+                    + " (tổng hợp " + committed.activeBatches.size() + " đợt = "
+                    + formatNum(committed.aggregate.computedValue) + ")" + suffix;
+        }
+        return "Đã lưu số liệu cho " + spec.kpiCode + suffix;
+    }
+
+    private String materializeAggregateToSummaryAndKpi(
+            ShortKpiSpec spec,
+            PeriodInfo periodInfo,
+            KpiBatchLedgerService.AggregateSnapshot agg,
+            List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            Integer actorId) {
+        ParsedValues aggValues = new ParsedValues(
+                agg.numerator, agg.denominator, agg.scoreValue, agg.computedValue, null
+        );
+        String sourceLabel = activeBatches.size() > 1
+                ? ("Tổng hợp từ " + activeBatches.size() + " đợt")
+                : "Tổng hợp đợt đang hoạt động";
+        String autoNote = buildCalcNote(spec, aggValues, sourceLabel);
+        String fileSummary = activeBatches.size() == 1
+                ? activeBatches.get(0).fileName
+                : (activeBatches.size() + " đợt dữ liệu");
+        String sourceMode = activeBatches.size() == 1 && activeBatches.get(0).sourceMode != null
+                ? activeBatches.get(0).sourceMode
+                : "EXCEL_UPLOAD";
+
+        upsertShortEntry(
+                spec, periodInfo, aggValues, sourceMode, fileSummary, autoNote,
+                actorId, activeBatches.size(), agg.sampleSize, agg.sharedDenominator
+        );
+        sourcePrecedenceService.applyShortFormValue(
+                spec.kpiCode, periodInfo.periodCode, agg.computedValue, autoNote, "ADMIN_SHORT_BATCH_RECOMPUTE", actorId
+        );
+        return autoNote;
+    }
+
+    private void ensureLegacySeededIfNeeded(ShortKpiSpec spec, String periodCode) {
+        if (jdbcTemplate == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 period_code, report_period_label, numerator, denominator, score_value, "
+                            + "computed_value, source_mode, file_name, notes, updated_by "
+                            + "FROM dbo.kpi_short_form_entries WHERE kpi_code = ? AND period_code = ?",
+                    spec.kpiCode, periodCode
+            );
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            Double computed = r.get("computed_value") instanceof Number ? ((Number) r.get("computed_value")).doubleValue() : null;
+            if (computed == null) return;
+            ledger().ensureLegacyShortFormSeeded(
+                    spec.kpiCode,
+                    periodCode,
+                    r.get("report_period_label") != null ? String.valueOf(r.get("report_period_label")) : periodCode,
+                    spec.shape,
+                    r.get("numerator") instanceof Number ? ((Number) r.get("numerator")).doubleValue() : null,
+                    r.get("denominator") instanceof Number ? ((Number) r.get("denominator")).doubleValue() : null,
+                    r.get("score_value") instanceof Number ? ((Number) r.get("score_value")).doubleValue() : null,
+                    computed,
+                    r.get("source_mode") != null ? String.valueOf(r.get("source_mode")) : "MANUAL_DIRECT",
+                    r.get("file_name") != null ? String.valueOf(r.get("file_name")) : null,
+                    r.get("notes") != null ? String.valueOf(r.get("notes")) : null,
+                    r.get("updated_by") instanceof Number ? ((Number) r.get("updated_by")).intValue() : null
+            );
+        } catch (Exception e) {
+            log.debug("ensureLegacySeededIfNeeded skipped for {} ({}): {}", spec.kpiCode, periodCode, e.getMessage());
+        }
+    }
+
+    private ResponseEntity<String> jsonPeriodApprovedError(String kpiCode, String periodCode) {
+        JSONObject body = new JSONObject();
+        body.put("status", "CONFLICT");
+        body.put("conflict_type", "PERIOD_APPROVED");
+        body.put("period_code", periodCode);
+        body.put("message", "Chỉ số " + kpiCode + " (" + periodCode
+                + ") đã được phê duyệt/khóa. Vui lòng mở khóa trước khi thêm, thay thế, xóa hoặc khôi phục đợt dữ liệu.");
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(body.toString());
     }
 
     // -------------------------------------------------------------------------
@@ -723,19 +1167,21 @@ public class KpiShortFormController {
         final PeriodInfo periodInfo;
         final ParsedValues values;
         final List<String> discoveredPeriods;
+        final Integer sampleSize;
         final String notes;
         final String error;
 
-        ExcelParseResult(PeriodInfo periodInfo, ParsedValues values, List<String> discoveredPeriods, String notes, String error) {
+        ExcelParseResult(PeriodInfo periodInfo, ParsedValues values, List<String> discoveredPeriods, Integer sampleSize, String notes, String error) {
             this.periodInfo = periodInfo;
             this.values = values;
             this.discoveredPeriods = discoveredPeriods;
+            this.sampleSize = sampleSize;
             this.notes = notes;
             this.error = error;
         }
 
         static ExcelParseResult error(String msg) {
-            return new ExcelParseResult(null, null, List.of(), null, msg);
+            return new ExcelParseResult(null, null, List.of(), null, null, msg);
         }
     }
 
@@ -793,13 +1239,13 @@ public class KpiShortFormController {
 
             int headerRowIdx = -1;
             int colTerm = -1, colQuarter = -1, colPeriod = -1;
-            int colNum = -1, colDen = -1, colNotes = -1;
+            int colNum = -1, colDen = -1, colSample = -1, colNotes = -1;
 
             int maxScan = Math.min(10, dataSheet.getLastRowNum());
             for (int r = 0; r <= maxScan; r++) {
                 Row row = dataSheet.getRow(r);
                 if (row == null) continue;
-                int rTerm = -1, rQuarter = -1, rPeriod = -1, rNum = -1, rDen = -1, rNotes = -1;
+                int rTerm = -1, rQuarter = -1, rPeriod = -1, rNum = -1, rDen = -1, rSample = -1, rNotes = -1;
                 for (int c = 0; c < row.getLastCellNum(); c++) {
                     String h = normalizeText(getCellString(row.getCell(c), evaluator));
                     if (h.isEmpty() || h.equals("stt")) continue;
@@ -812,6 +1258,9 @@ public class KpiShortFormController {
                         rPeriod = c;
                     } else if (rNotes < 0 && h.contains("ghi chu")) {
                         rNotes = c;
+                    } else if (spec.shape == ShortShape.SCORE && rSample < 0
+                            && (h.contains("so phieu") || h.contains("co mau") || h.contains("luot khao sat") || h.contains("so nguoi"))) {
+                        rSample = c;
                     } else {
                         if (rDen < 0 && matchesAny(h, spec.denominatorKeywords)) {
                             rDen = c;
@@ -830,6 +1279,7 @@ public class KpiShortFormController {
                     colPeriod = rPeriod;
                     colNum = rNum;
                     colDen = rDen;
+                    colSample = rSample;
                     colNotes = rNotes;
                     break;
                 }
@@ -843,6 +1293,7 @@ public class KpiShortFormController {
             List<String> discoveredPeriods = new ArrayList<>();
             PeriodInfo selectedPeriod = null;
             ParsedValues parsedValues = null;
+            Integer parsedSampleSize = null;
             String parsedNotes = "";
 
             for (int r = headerRowIdx + 1; r <= dataSheet.getLastRowNum(); r++) {
@@ -859,6 +1310,7 @@ public class KpiShortFormController {
                 String periodRaw = colPeriod >= 0 ? getCellString(row.getCell(colPeriod), evaluator) : "";
                 Double numVal = parseDoubleCell(row.getCell(colNum), evaluator);
                 Double denVal = colDen >= 0 ? parseDoubleCell(row.getCell(colDen), evaluator) : null;
+                Double sampleVal = colSample >= 0 ? parseDoubleCell(row.getCell(colSample), evaluator) : null;
 
                 // Skip empty rows (or pre-filled cycle rows with no numeric input)
                 if (numVal == null && denVal == null) {
@@ -886,6 +1338,9 @@ public class KpiShortFormController {
 
                 selectedPeriod = pi;
                 parsedValues = pv;
+                if (sampleVal != null && sampleVal > 0) {
+                    parsedSampleSize = (int) Math.round(sampleVal);
+                }
                 if (colNotes >= 0) {
                     parsedNotes = getCellString(row.getCell(colNotes), evaluator);
                 }
@@ -895,7 +1350,7 @@ public class KpiShortFormController {
                 return ExcelParseResult.error("Không tìm thấy dòng số liệu nào đã được điền trong tệp Excel.");
             }
 
-            return new ExcelParseResult(selectedPeriod, parsedValues, discoveredPeriods, parsedNotes, null);
+            return new ExcelParseResult(selectedPeriod, parsedValues, discoveredPeriods, parsedSampleSize, parsedNotes, null);
         }
     }
 
@@ -906,36 +1361,19 @@ public class KpiShortFormController {
             String sourceMode,
             String fileName,
             String notes,
-            Integer actorId) {
+            Integer actorId,
+            int activeBatchCount,
+            Integer sampleSize,
+            boolean sharedDenominator) {
 
-        int updated = jdbcTemplate.update(
-                "UPDATE dbo.kpi_short_form_entries "
-                        + "SET report_period_label = ?, short_shape = ?, numerator = ?, denominator = ?, "
-                        + "    score_value = ?, computed_value = ?, source_mode = ?, file_name = ?, "
-                        + "    notes = ?, updated_by = ?, updated_at = SYSDATETIME() "
-                        + "WHERE kpi_code = ? AND period_code = ?",
-                period.label,
-                spec.shape.name(),
-                vals.numerator,
-                vals.denominator,
-                vals.scoreValue,
-                vals.computedValue,
-                sourceMode,
-                fileName,
-                notes,
-                actorId,
-                spec.kpiCode,
-                period.periodCode
-        );
-
-        if (updated == 0) {
-            jdbcTemplate.update(
-                    "INSERT INTO dbo.kpi_short_form_entries "
-                            + "(kpi_code, period_code, report_period_label, short_shape, numerator, denominator, "
-                            + " score_value, computed_value, source_mode, file_name, notes, updated_by, updated_at) "
-                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSDATETIME())",
-                    spec.kpiCode,
-                    period.periodCode,
+        try {
+            int updated = jdbcTemplate.update(
+                    "UPDATE dbo.kpi_short_form_entries "
+                            + "SET report_period_label = ?, short_shape = ?, numerator = ?, denominator = ?, "
+                            + "    score_value = ?, computed_value = ?, source_mode = ?, file_name = ?, "
+                            + "    notes = ?, updated_by = ?, updated_at = SYSDATETIME(), "
+                            + "    active_batch_count = ?, sample_size = ?, shared_denominator = ? "
+                            + "WHERE kpi_code = ? AND period_code = ?",
                     period.label,
                     spec.shape.name(),
                     vals.numerator,
@@ -945,8 +1383,80 @@ public class KpiShortFormController {
                     sourceMode,
                     fileName,
                     notes,
-                    actorId
+                    actorId,
+                    activeBatchCount,
+                    sampleSize,
+                    sharedDenominator ? 1 : 0,
+                    spec.kpiCode,
+                    period.periodCode
             );
+
+            if (updated == 0) {
+                jdbcTemplate.update(
+                        "INSERT INTO dbo.kpi_short_form_entries "
+                                + "(kpi_code, period_code, report_period_label, short_shape, numerator, denominator, "
+                                + " score_value, computed_value, source_mode, file_name, notes, updated_by, updated_at, "
+                                + " active_batch_count, sample_size, shared_denominator) "
+                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSDATETIME(), ?, ?, ?)",
+                        spec.kpiCode,
+                        period.periodCode,
+                        period.label,
+                        spec.shape.name(),
+                        vals.numerator,
+                        vals.denominator,
+                        vals.scoreValue,
+                        vals.computedValue,
+                        sourceMode,
+                        fileName,
+                        notes,
+                        actorId,
+                        activeBatchCount,
+                        sampleSize,
+                        sharedDenominator ? 1 : 0
+                );
+            }
+        } catch (Exception e) {
+            // Graceful fallback before V109 columns are applied on kpi_short_form_entries
+            int updated = jdbcTemplate.update(
+                    "UPDATE dbo.kpi_short_form_entries "
+                            + "SET report_period_label = ?, short_shape = ?, numerator = ?, denominator = ?, "
+                            + "    score_value = ?, computed_value = ?, source_mode = ?, file_name = ?, "
+                            + "    notes = ?, updated_by = ?, updated_at = SYSDATETIME() "
+                            + "WHERE kpi_code = ? AND period_code = ?",
+                    period.label,
+                    spec.shape.name(),
+                    vals.numerator,
+                    vals.denominator,
+                    vals.scoreValue,
+                    vals.computedValue,
+                    sourceMode,
+                    fileName,
+                    notes,
+                    actorId,
+                    spec.kpiCode,
+                    period.periodCode
+            );
+
+            if (updated == 0) {
+                jdbcTemplate.update(
+                        "INSERT INTO dbo.kpi_short_form_entries "
+                                + "(kpi_code, period_code, report_period_label, short_shape, numerator, denominator, "
+                                + " score_value, computed_value, source_mode, file_name, notes, updated_by, updated_at) "
+                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSDATETIME())",
+                        spec.kpiCode,
+                        period.periodCode,
+                        period.label,
+                        spec.shape.name(),
+                        vals.numerator,
+                        vals.denominator,
+                        vals.scoreValue,
+                        vals.computedValue,
+                        sourceMode,
+                        fileName,
+                        notes,
+                        actorId
+                );
+            }
         }
     }
 
@@ -961,6 +1471,41 @@ public class KpiShortFormController {
         out.put("unit", spec.unit);
         out.put("template_filename", spec.templateFilename);
         out.put("active_period_code", activePeriodCode);
+
+        KpiBatchPolicyRegistry.AccumulationPolicy policy =
+                KpiBatchPolicyRegistry.getPolicy(spec.kpiCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT);
+        out.put("accumulation_policy", policy.name());
+        out.put("accumulation_policy_label", KpiBatchPolicyRegistry.getPolicyLabelVi(policy));
+
+        ensureLegacySeededIfNeeded(spec, activePeriodCode);
+
+        KpiBatchLedgerService svc = ledger();
+        List<KpiBatchLedgerService.BatchRecord> allBatches = svc.listBatches(
+                spec.kpiCode, activePeriodCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT, true
+        );
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = new ArrayList<>();
+        JSONArray activeBatchesArr = new JSONArray();
+        JSONArray archivedBatchesArr = new JSONArray();
+        for (KpiBatchLedgerService.BatchRecord b : allBatches) {
+            if (KpiBatchLedgerService.STATUS_ACTIVE.equals(b.status)) {
+                activeBatches.add(b);
+                activeBatchesArr.put(KpiBatchLedgerService.batchToJson(b));
+            } else {
+                archivedBatchesArr.put(KpiBatchLedgerService.batchToJson(b));
+            }
+        }
+        boolean allActiveHaveSample = !activeBatches.isEmpty()
+                && activeBatches.stream().allMatch(b -> b.sampleSize != null && b.sampleSize > 0);
+        boolean appendAllowed = KpiBatchPolicyRegistry.isAppendAllowed(
+                spec.kpiCode, KpiSourcePrecedenceService.PROFILE_ADMIN_SHORT,
+                activeBatches.isEmpty() || allActiveHaveSample
+        );
+        out.put("append_allowed", appendAllowed);
+        out.put("append_disabled_reason", appendAllowed ? JSONObject.NULL : KpiBatchPolicyRegistry.getAppendDisabledReason(policy));
+        out.put("is_period_approved", svc.isPeriodApproved(spec.kpiCode, activePeriodCode));
+        out.put("active_batch_count", activeBatches.size());
+        out.put("batches", activeBatchesArr);
+        out.put("archived_batches", archivedBatchesArr);
 
         List<Map<String, Object>> dbRows = Collections.emptyList();
         try {
