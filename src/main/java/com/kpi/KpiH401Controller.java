@@ -17,6 +17,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -48,6 +49,9 @@ public class KpiH401Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -224,7 +228,16 @@ public class KpiH401Controller {
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "kpi_code", defaultValue = "H4.01") String kpiCode,
             @RequestParam(value = "separate", defaultValue = "false") boolean separate,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "shared_denominator", required = false, defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
         JSONObject result = new JSONObject();
         String activeKpi = normalizeKpiCode(kpiCode);
         String kpiLabel = separate ? activeKpi : "H4.01 & H4.06";
@@ -240,11 +253,12 @@ public class KpiH401Controller {
                     : TEMPLATE_FILENAME;
             String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : defaultFilename;
             String batchId = UUID.randomUUID().toString();
+            byte[] fileBytes = file.getBytes();
 
             Map<String, StudentSupportRecord> parsedMap = new LinkedHashMap<>();
             List<String> validationErrors = new ArrayList<>();
 
-            try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
+            try (InputStream is = new ByteArrayInputStream(fileBytes); Workbook workbook = WorkbookFactory.create(is)) {
                 FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
                 Sheet dataSheet = findDataSheet(workbook);
                 if (dataSheet == null) {
@@ -273,6 +287,32 @@ public class KpiH401Controller {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            if (batchLedgerService != null && !separate && parsedMap.size() == 1) {
+                StudentSupportRecord rec = parsedMap.values().iterator().next();
+                int primaryNum = rec.advisingStudents != null ? rec.advisingStudents : (rec.clubStudents != null ? rec.clubStudents : 0);
+                double primaryRate = rec.advisingRate != null ? rec.advisingRate : (rec.clubRate != null ? rec.clubRate : 0.0);
+                JSONObject mj = new JSONObject()
+                    .put("total_students", rec.totalStudents)
+                    .put("advising_students", rec.advisingStudents != null ? rec.advisingStudents : JSONObject.NULL)
+                    .put("club_students", rec.clubStudents != null ? rec.clubStudents : JSONObject.NULL);
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = "H4.01"; incoming.periodCode = rec.periodCode;
+                incoming.reportPeriodLabel = rec.semester + " (" + rec.schoolYear + ")";
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG; incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+                incoming.numerator = (double) primaryNum; incoming.denominator = (double) rec.totalStudents;
+                incoming.sharedDenominator = sharedDenominator; incoming.computedValue = primaryRate; incoming.rowCount = 1;
+                incoming.metricsJson = mj.toString();
+                incoming.sourceMode = "EXCEL_UPLOAD"; incoming.batchLabel = batchLabel; incoming.sourceOrgId = sourceOrgId;
+                incoming.sourceOrgName = sourceOrgName; incoming.fileName = originalFilename;
+                incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes); incoming.notes = rec.notes;
+                incoming.uploadedBy = uploadedBy; incoming.uploadedByName = uploadedByName;
+                return batchLedgerService.executeSummaryMultiBatchUpload(
+                    incoming, KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    dryRun, confirmWarnings, "%", () -> ensureLegacySeededH401(rec.periodCode),
+                    committed -> recomputeH401FromActiveBatches(rec.periodCode, committed.activeBatches, committed.aggregate, uploadedBy),
+                    () -> buildDataResponse(rec.periodCode, activeKpi));
             }
 
             String lastPeriodCode = null;
@@ -573,10 +613,21 @@ public class KpiH401Controller {
     // 5. DELETE /kpi/h401/data & /kpi/h406/data
     // -------------------------------------------------------------------------
     @DeleteMapping("/data")
-    public ResponseEntity<String> deleteData(@RequestParam(value = "period", required = false) String period) {
+    public ResponseEntity<String> deleteData(
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "kpi_code", defaultValue = "H4.01") String kpiCode,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject res = new JSONObject();
         try {
             String normalizedPeriod = normalizePeriod(period, null);
+            String activeKpi = normalizeKpiCode(kpiCode);
+            if (batchLedgerService != null) {
+                return batchLedgerService.executeDeleteAllBatches("H4.01", normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    KpiShortFormController.ShortShape.RATIO, actorId, actorName, () -> ensureLegacySeededH401(normalizedPeriod),
+                    () -> { jdbcTemplate.update("DELETE FROM dbo.kpi_h401_h406_student_support WHERE period_code = ?", normalizedPeriod); invalidateKpiCache(); },
+                    () -> buildDataResponse(normalizedPeriod, activeKpi));
+            }
             int deleted = jdbcTemplate.update("DELETE FROM dbo.kpi_h401_h406_student_support WHERE period_code = ?", normalizedPeriod);
             res.put("status", "SUCCESS");
             res.put("deleted", deleted);
@@ -588,6 +639,99 @@ public class KpiH401Controller {
             res.put("message", "Lỗi xóa dữ liệu H4.01/H4.06: " + e.getMessage());
             return ResponseEntity.internalServerError().body(res.toString());
         }
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchH401(@PathVariable("batchId") String batchId, @RequestParam("period") String period,
+            @RequestParam(value = "kpi_code", defaultValue = "H4.01") String kpiCode,
+            @RequestParam(value = "actor_id", required = false) Integer actorId, @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(period, null);
+        String activeKpi = normalizeKpiCode(kpiCode);
+        return batchLedgerService.executeDeleteSingleBatch("H4.01", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            batchId, actorId, actorName, () -> ensureLegacySeededH401(p),
+            outcome -> recomputeH401FromActiveBatches(p, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(p, activeKpi));
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchH401(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        String activeKpi = normalizeKpiCode(body != null && body.get("kpi_code") != null ? String.valueOf(body.get("kpi_code")) : "H4.01");
+        return batchLedgerService.executeRenameBatch("H4.01", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildDataResponse(p, activeKpi));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchH401(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        String activeKpi = normalizeKpiCode(body != null && body.get("kpi_code") != null ? String.valueOf(body.get("kpi_code")) : "H4.01");
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        return batchLedgerService.executeRestoreBatch("H4.01", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            body, outcome -> recomputeH401FromActiveBatches(p, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(p, activeKpi));
+    }
+
+    private void ensureLegacySeededH401(String periodCode) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, semester, school_year, total_students, advising_students, advising_rate, club_students, source_mode, file_name, notes, uploaded_by, batch_id " +
+                "FROM dbo.kpi_h401_h406_student_support WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int adv = r.get("advising_students") instanceof Number ? ((Number) r.get("advising_students")).intValue() : 0;
+            int tot = r.get("total_students") instanceof Number ? ((Number) r.get("total_students")).intValue() : 0;
+            double rate = r.get("advising_rate") instanceof Number ? ((Number) r.get("advising_rate")).doubleValue() : 0.0;
+            String label = Objects.toString(r.get("semester"), "HK1") + " (" + Objects.toString(r.get("school_year"), "") + ")";
+            batchLedgerService.ensureLegacyRosterSeeded("H4.01", periodCode, label,
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, Objects.toString(r.get("batch_id"), "LEGACY_H401_" + periodCode),
+                KpiShortFormController.ShortShape.RATIO, (double) adv, (double) tot, rate, 1,
+                Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"), Objects.toString(r.get("file_name"), null),
+                Objects.toString(r.get("notes"), null), r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null);
+            JSONObject mj = new JSONObject()
+                .put("total_students", tot)
+                .put("advising_students", r.get("advising_students") != null ? ((Number) r.get("advising_students")).intValue() : JSONObject.NULL)
+                .put("club_students", r.get("club_students") != null ? ((Number) r.get("club_students")).intValue() : JSONObject.NULL);
+            jdbcTemplate.update("UPDATE dbo.kpi_upload_batches SET metrics_json = ? WHERE kpi_code = N'H4.01' AND period_code = ? AND input_profile = N'DEPT_LONG' AND upload_mode = N'LEGACY_SEED' AND metrics_json IS NULL",
+                mj.toString(), periodCode);
+        } catch (Exception e) { log.debug("ensureLegacySeededH401 notice: {}", e.getMessage()); }
+    }
+
+    private void recomputeH401FromActiveBatches(String periodCode, List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            KpiBatchLedgerService.AggregateSnapshot agg, Integer actorId) {
+        if (activeBatches == null || activeBatches.isEmpty() || agg == null || agg.denominator == null || agg.denominator <= 0) {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_h401_h406_student_support WHERE period_code = ?", periodCode);
+            invalidateKpiCache();
+            return;
+        }
+        int totalStudents = (int) Math.round(agg.denominator);
+        int sumAdv = 0, sumClub = 0; boolean hasAdv = false, hasClub = false;
+        for (KpiBatchLedgerService.BatchRecord b : activeBatches) {
+            if (b.metricsJson != null && !b.metricsJson.isEmpty()) {
+                try {
+                    JSONObject mj = new JSONObject(b.metricsJson);
+                    if (mj.has("advising_students") && !mj.isNull("advising_students")) { sumAdv += mj.optInt("advising_students", 0); hasAdv = true; }
+                    if (mj.has("club_students") && !mj.isNull("club_students")) { sumClub += mj.optInt("club_students", 0); hasClub = true; }
+                } catch (Exception ignore) {}
+            }
+        }
+        String[] semYear = extractSemesterAndYear(periodCode);
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        StudentSupportRecord rec = new StudentSupportRecord();
+        rec.periodCode = periodCode; rec.semester = semYear[0]; rec.schoolYear = semYear[1]; rec.rowOrder = 1;
+        rec.totalStudents = totalStudents;
+        if (hasAdv) { rec.advisingStudents = sumAdv; rec.advisingRate = Math.round(((double) sumAdv / totalStudents) * 10000.0) / 100.0; }
+        else if (agg.numerator != null) { rec.advisingStudents = (int) Math.round(agg.numerator); rec.advisingRate = agg.computedValue; }
+        if (hasClub) { rec.clubStudents = sumClub; rec.clubRate = Math.round(((double) sumClub / totalStudents) * 10000.0) / 100.0; }
+        rec.fileName = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+        rec.batchId = latest.batchId;
+        rec.notes = activeBatches.size() > 1
+            ? String.format("Tổng hợp từ %d đợt (%d tổng SV).", activeBatches.size(), totalStudents)
+            : (latest.notes != null ? latest.notes : "");
+        jdbcTemplate.update("DELETE FROM dbo.kpi_h401_h406_student_support WHERE period_code = ?", periodCode);
+        upsertRecord(rec, latest.sourceMode != null ? latest.sourceMode : "EXCEL_UPLOAD", actorId, false, false);
+        syncRecordToKpiDataPoints(rec, "EXCEL_UPLOAD", rec.fileName);
+        invalidateKpiCache();
     }
 
     private void upsertRecord(StudentSupportRecord rec, String sourceMode, Integer uploadedBy, boolean preserveOtherSide, boolean separateMode) {
@@ -833,6 +977,11 @@ public class KpiH401Controller {
         if (latestFileName != null && !latestFileName.isEmpty()) res.put("file_name", latestFileName);
         if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
         if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
+
+        if (batchLedgerService != null && targetPeriod != null && !targetPeriod.isEmpty()) {
+            ensureLegacySeededH401(targetPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(res, "H4.01", targetPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+        }
 
         return res;
     }

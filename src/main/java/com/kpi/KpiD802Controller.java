@@ -18,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -50,6 +51,9 @@ public class KpiD802Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -240,7 +244,16 @@ public class KpiD802Controller {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "kpi_code", required = false) String kpiCode,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "shared_denominator", required = false, defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
         JSONObject result = new JSONObject();
         String activeKpi = resolveKpiCode(request, kpiCode);
         boolean isD803 = "D8.03".equals(activeKpi);
@@ -253,11 +266,12 @@ public class KpiD802Controller {
 
             String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : getTemplateFilename(activeKpi);
             String batchId = UUID.randomUUID().toString();
+            byte[] fileBytes = file.getBytes();
 
             Map<String, LmsUsageRecord> mergedMap = new LinkedHashMap<>();
             List<String> validationErrors = new ArrayList<>();
 
-            try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
+            try (InputStream is = new ByteArrayInputStream(fileBytes); Workbook workbook = WorkbookFactory.create(is)) {
                 FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
 
                 String[] targetKeywords = isD803
@@ -297,6 +311,37 @@ public class KpiD802Controller {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            if (batchLedgerService != null && mergedMap.size() == 1) {
+                LmsUsageRecord rec = mergedMap.values().iterator().next();
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = activeKpi;
+                incoming.periodCode = rec.periodCode;
+                incoming.reportPeriodLabel = rec.semester + " (" + rec.schoolYear + ")";
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+                incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+                incoming.numerator = isD803 ? (rec.activeStudents != null ? (double) rec.activeStudents : 0.0)
+                                            : (rec.activeLecturers != null ? (double) rec.activeLecturers : 0.0);
+                incoming.denominator = isD803 ? (rec.totalStudents != null ? (double) rec.totalStudents : 0.0)
+                                              : (rec.totalLecturers != null ? (double) rec.totalLecturers : 0.0);
+                incoming.sharedDenominator = sharedDenominator;
+                incoming.computedValue = isD803 ? rec.studentRate : rec.lecturerRate;
+                incoming.rowCount = 1;
+                incoming.sourceMode = "EXCEL_UPLOAD";
+                incoming.batchLabel = batchLabel;
+                incoming.sourceOrgId = sourceOrgId;
+                incoming.sourceOrgName = sourceOrgName;
+                incoming.fileName = originalFilename;
+                incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+                incoming.notes = isD803 ? rec.studentNotes : rec.lecturerNotes;
+                incoming.uploadedBy = uploadedBy;
+                incoming.uploadedByName = uploadedByName;
+                return batchLedgerService.executeSummaryMultiBatchUpload(
+                    incoming, KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    dryRun, confirmWarnings, "%", () -> ensureLegacySeededD802(activeKpi, rec.periodCode),
+                    committed -> recomputeD802FromActiveBatches(activeKpi, rec.periodCode, committed.activeBatches, committed.aggregate, uploadedBy),
+                    () -> buildDataResponse(rec.periodCode, activeKpi));
             }
 
             String lastPeriodCode = null;
@@ -583,28 +628,21 @@ public class KpiD802Controller {
     public ResponseEntity<String> deleteUsageData(
             HttpServletRequest request,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "kpi_code", required = false) String kpiCode) {
+            @RequestParam(value = "kpi_code", required = false) String kpiCode,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject res = new JSONObject();
         String activeKpi = resolveKpiCode(request, kpiCode);
         boolean isD803 = "D8.03".equals(activeKpi);
         try {
             String normalizedPeriod = normalizePeriod(period, null);
-            int affected;
-            if (isD803) {
-                affected = jdbcTemplate.update(
-                        "UPDATE dbo.kpi_d802_d803_lms_usage SET total_students = NULL, active_students = NULL, student_rate = NULL, student_notes = NULL, updated_at = SYSDATETIME() WHERE period_code = ?",
-                        normalizedPeriod
-                );
-            } else {
-                affected = jdbcTemplate.update(
-                        "UPDATE dbo.kpi_d802_d803_lms_usage SET total_lecturers = NULL, active_lecturers = NULL, lecturer_rate = NULL, lecturer_notes = NULL, updated_at = SYSDATETIME() WHERE period_code = ?",
-                        normalizedPeriod
-                );
+            if (batchLedgerService != null) {
+                return batchLedgerService.executeDeleteAllBatches(activeKpi, normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    KpiShortFormController.ShortShape.RATIO, actorId, actorName, () -> ensureLegacySeededD802(activeKpi, normalizedPeriod),
+                    () -> { clearUsageSide(normalizedPeriod, isD803); invalidateKpiCache(); },
+                    () -> buildDataResponse(normalizedPeriod, activeKpi));
             }
-            jdbcTemplate.update(
-                    "DELETE FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ? AND total_lecturers IS NULL AND total_students IS NULL",
-                    normalizedPeriod
-            );
+            int affected = clearUsageSide(normalizedPeriod, isD803);
             res.put("status", "SUCCESS");
             res.put("kpi_code", activeKpi);
             res.put("deleted", affected);
@@ -616,6 +654,122 @@ public class KpiD802Controller {
             res.put("message", "Lỗi xóa dữ liệu " + activeKpi + ": " + e.getMessage());
             return ResponseEntity.internalServerError().body(res.toString());
         }
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchD802(HttpServletRequest request, @PathVariable("batchId") String batchId,
+            @RequestParam("period") String period, @RequestParam(value = "kpi_code", required = false) String kpiCode,
+            @RequestParam(value = "actor_id", required = false) Integer actorId, @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String activeKpi = resolveKpiCode(request, kpiCode);
+        String p = normalizePeriod(period, null);
+        return batchLedgerService.executeDeleteSingleBatch(activeKpi, p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            batchId, actorId, actorName, () -> ensureLegacySeededD802(activeKpi, p),
+            outcome -> recomputeD802FromActiveBatches(activeKpi, p, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(p, activeKpi));
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchD802(HttpServletRequest request, @PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String activeKpi = resolveKpiCode(request, body != null && body.get("kpi_code") != null ? String.valueOf(body.get("kpi_code")) : null);
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        return batchLedgerService.executeRenameBatch(activeKpi, p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildDataResponse(p, activeKpi));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchD802(HttpServletRequest request, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String activeKpi = resolveKpiCode(request, body != null && body.get("kpi_code") != null ? String.valueOf(body.get("kpi_code")) : null);
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        return batchLedgerService.executeRestoreBatch(activeKpi, p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            body, outcome -> recomputeD802FromActiveBatches(activeKpi, p, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(p, activeKpi));
+    }
+
+    private int clearUsageSide(String normalizedPeriod, boolean isD803) {
+        int affected;
+        if (isD803) {
+            affected = jdbcTemplate.update(
+                    "UPDATE dbo.kpi_d802_d803_lms_usage SET total_students = NULL, active_students = NULL, student_rate = NULL, student_notes = NULL, updated_at = SYSDATETIME() WHERE period_code = ?",
+                    normalizedPeriod
+            );
+        } else {
+            affected = jdbcTemplate.update(
+                    "UPDATE dbo.kpi_d802_d803_lms_usage SET total_lecturers = NULL, active_lecturers = NULL, lecturer_rate = NULL, lecturer_notes = NULL, updated_at = SYSDATETIME() WHERE period_code = ?",
+                    normalizedPeriod
+            );
+        }
+        jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ? AND total_lecturers IS NULL AND total_students IS NULL",
+                normalizedPeriod
+        );
+        return affected;
+    }
+
+    private void ensureLegacySeededD802(String activeKpi, String periodCode) {
+        if (batchLedgerService == null) return;
+        boolean isD803 = "D8.03".equals(activeKpi);
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, semester, school_year, total_lecturers, active_lecturers, lecturer_rate, lecturer_notes, " +
+                "total_students, active_students, student_rate, student_notes, source_mode, file_name, uploaded_by, batch_id " +
+                "FROM dbo.kpi_d802_d803_lms_usage WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            Object totObj = isD803 ? r.get("total_students") : r.get("total_lecturers");
+            if (totObj == null) return;
+            int tot = ((Number) totObj).intValue();
+            int act = (isD803 ? r.get("active_students") : r.get("active_lecturers")) instanceof Number
+                ? ((Number) (isD803 ? r.get("active_students") : r.get("active_lecturers"))).intValue() : 0;
+            double rate = (isD803 ? r.get("student_rate") : r.get("lecturer_rate")) instanceof Number
+                ? ((Number) (isD803 ? r.get("student_rate") : r.get("lecturer_rate"))).doubleValue() : 0.0;
+            String label = Objects.toString(r.get("semester"), "") + " (" + Objects.toString(r.get("school_year"), "") + ")";
+            batchLedgerService.ensureLegacyRosterSeeded(activeKpi, periodCode, label.trim(),
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, Objects.toString(r.get("batch_id"), "LEGACY_" + activeKpi + "_" + periodCode),
+                KpiShortFormController.ShortShape.RATIO, (double) act, (double) tot, rate, 1,
+                Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"), Objects.toString(r.get("file_name"), null),
+                Objects.toString(isD803 ? r.get("student_notes") : r.get("lecturer_notes"), null),
+                r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null);
+        } catch (Exception e) { log.debug("ensureLegacySeededD802 notice: {}", e.getMessage()); }
+    }
+
+    private void recomputeD802FromActiveBatches(String activeKpi, String periodCode, List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            KpiBatchLedgerService.AggregateSnapshot agg, Integer actorId) {
+        boolean isD803 = "D8.03".equals(activeKpi);
+        if (activeBatches == null || activeBatches.isEmpty() || agg == null || agg.computedValue == null) {
+            clearUsageSide(periodCode, isD803);
+            invalidateKpiCache();
+            return;
+        }
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        String[] parts = extractSemesterAndYear(periodCode);
+        LmsUsageRecord rec = new LmsUsageRecord();
+        rec.periodCode = periodCode;
+        rec.semester = parts[0];
+        rec.schoolYear = parts[1];
+        rec.rowOrder = 1;
+        int num = agg.numerator != null ? (int) Math.round(agg.numerator) : 0;
+        int den = agg.denominator != null ? (int) Math.round(agg.denominator) : 0;
+        String summaryNote = activeBatches.size() > 1
+            ? String.format("Tổng hợp từ %d đợt: %,d / %,d %s truy cập LMS > 1 lần/tuần (%.2f%%).",
+                activeBatches.size(), num, den, isD803 ? "SV" : "GV", agg.computedValue)
+            : (latest.notes != null ? latest.notes : "");
+        if (isD803) {
+            rec.activeStudents = num;
+            rec.totalStudents = den;
+            rec.studentRate = agg.computedValue;
+            rec.studentNotes = summaryNote;
+        } else {
+            rec.activeLecturers = num;
+            rec.totalLecturers = den;
+            rec.lecturerRate = agg.computedValue;
+            rec.lecturerNotes = summaryNote;
+        }
+        rec.fileName = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+        rec.batchId = latest.batchId;
+        upsertUsageRecord(rec, latest.sourceMode != null ? latest.sourceMode : "EXCEL_UPLOAD", actorId, true);
+        syncRecordToKpiDataPoints(rec, activeKpi, "EXCEL_UPLOAD", rec.fileName);
+        invalidateKpiCache();
     }
 
     private void upsertUsageRecord(LmsUsageRecord rec, String sourceMode, Integer uploadedBy, boolean preserveOtherSide) {
@@ -877,6 +1031,11 @@ public class KpiD802Controller {
         if (latestFileName != null && !latestFileName.isEmpty()) res.put("file_name", latestFileName);
         if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
         if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
+
+        if (batchLedgerService != null) {
+            ensureLegacySeededD802(activeKpi, targetPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(res, activeKpi, targetPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+        }
 
         return res;
     }

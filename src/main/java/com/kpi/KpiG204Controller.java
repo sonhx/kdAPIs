@@ -669,14 +669,14 @@ public class KpiG204Controller {
             centerStyle.cloneStyleFrom(dataStyle);
             centerStyle.setAlignment(HorizontalAlignment.CENTER);
 
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
             Row r0 = sheet.createRow(0);
             r0.setHeightInPoints(28);
             Cell c0 = r0.createCell(0);
-            c0.setCellValue("KÊ KHAI KPI G2.04 — TỶ LỆ GIẢNG VIÊN HƯỚNG DẪN ĐỒ ÁN TỐT NGHIỆP (THEO KHOA CHUYÊN MÔN)");
+            c0.setCellValue("KÊ KHAI KPI G2.04 — TỶ LỆ GIẢNG VIÊN HƯỚNG DẪN ĐỒ ÁN TỐT NGHIỆP");
             c0.setCellStyle(titleStyle);
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 6));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
             Row r1 = sheet.createRow(1);
             r1.setHeightInPoints(20);
             Cell c1 = r1.createCell(0);
@@ -687,10 +687,9 @@ public class KpiG204Controller {
             hdr.setHeightInPoints(32);
             String[] headers = {
                 "STT", "Năm học", "Mã Khoa", "Tên Khoa chuyên môn",
-                "Số GV hướng dẫn ĐATN", "Tổng GV cơ hữu của Khoa",
-                "Không áp dụng (N/A)"
+                "Số GV hướng dẫn ĐATN", "Tổng GV cơ hữu của Khoa"
             };
-            int[] widths = {2200, 4200, 3800, 10500, 6200, 6600, 5200};
+            int[] widths = {2200, 4200, 3800, 10500, 6200, 6600};
             for (int i = 0; i < headers.length; i++) {
                 sheet.setColumnWidth(i, widths[i]);
                 Cell cell = hdr.createCell(i);
@@ -739,7 +738,6 @@ public class KpiG204Controller {
 
                 row.createCell(4).setCellStyle(centerStyle);
                 row.createCell(5).setCellStyle(centerStyle);
-                row.createCell(6).setCellStyle(centerStyle);
             }
 
             if (!rowsToWrite.isEmpty()) {
@@ -764,9 +762,8 @@ public class KpiG204Controller {
                 "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU KPI G2.04 — TỶ LỆ GV HƯỚNG DẪN ĐATN (CHU KỲ NĂM HỌC)",
                 "1. Mỗi dòng tương ứng với 01 Khoa chuyên môn trong năm học cần kê khai.",
                 "2. Cột E (Số GV hướng dẫn ĐATN) và Cột F (Tổng GV cơ hữu của Khoa): nhập số nguyên, đảm bảo 0 ≤ Cột E ≤ Cột F và Cột F > 0.",
-                "3. Nếu Khoa không có sinh viên làm ĐATN trong năm học: để trống Cột E, F và nhập 'N/A' vào Cột G.",
-                "4. Các dòng Khoa chưa nhập số liệu (để trống Cột E, F, G) sẽ được hệ thống tự động bỏ qua khi tải lên.",
-                "5. Công thức toàn trường tính theo tỷ lệ có trọng số: (Σ GV hướng dẫn ÷ Σ Tổng GV cơ hữu các Khoa) × 100%."
+                "3. Các dòng Khoa chưa nhập số liệu (để trống Cột E, F) sẽ được hệ thống tự động bỏ qua khi tải lên.",
+                "4. Công thức toàn trường tính theo tỷ lệ có trọng số: (Σ GV hướng dẫn ÷ Σ Tổng GV cơ hữu các Khoa) × 100%."
             };
             for (int i = 0; i < lines.length; i++) {
                 guide.createRow(i).createCell(0).setCellValue(lines[i]);
@@ -1330,7 +1327,7 @@ public class KpiG204Controller {
             List<String> errors) {
 
         int headerRowIdx = -1;
-        int colYear = 1, colCode = 2, colName = 3, colSup = 4, colTotal = 5, colNa = 7, colNotes = -1;
+        int colYear = 1, colCode = 2, colName = 3, colSup = 4, colTotal = 5, colNa = -1, colNotes = -1;
 
         for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
             Row row = sheet.getRow(r);
@@ -1362,7 +1359,7 @@ public class KpiG204Controller {
             String normName = normalizeText(nameStr);
             if (normName.startsWith("tong hop") || normName.startsWith("tong cong")) continue;
 
-            String naStr = getCellString(row.getCell(colNa), evaluator);
+            String naStr = colNa >= 0 ? getCellString(row.getCell(colNa), evaluator) : "";
             Integer sup = parseNonNegativeInt(row.getCell(colSup), evaluator);
             Integer tot = parseNonNegativeInt(row.getCell(colTotal), evaluator);
             String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";

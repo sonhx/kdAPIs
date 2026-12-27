@@ -255,6 +255,11 @@ public class KpiShortFormController {
                 "Số GV được tập huấn QA/OBE", "Tổng số GV", "%",
                 List.of("tap huan"), List.of("tong so gv", "tong gv"), false);
 
+        reg(m, "G2.04", "Tỷ lệ GV hướng dẫn ĐATN", ShortShape.RATIO, "schoolyear",
+                "mau_g204_gv_huong_dan_datn.xlsx",
+                "Số GV hướng dẫn ĐATN", "Tổng GV cơ hữu", "%",
+                List.of("huong dan", "datn"), List.of("tong gv", "tong so gv", "co huu"), true);
+
         reg(m, "G2.05", "Số bài báo bình quân mỗi GV", ShortShape.AVG_RATIO, "schoolyear",
                 "mau_g205_bai_bao_binh_quan_gv.xlsx",
                 "Tổng số bài báo", "Tổng số GV cơ hữu", "bài/GV",
@@ -314,6 +319,12 @@ public class KpiShortFormController {
                 "mau_h407_hoat_dong_cong_dong_sv.xlsx",
                 "Số SV tham gia hoạt động cộng đồng", "Tổng số SV", "%",
                 List.of("cong dong"), List.of("tong so sv", "tong sv"), false);
+
+        reg(m, "H4.08", "Tỷ lệ SV có việc làm sau 12 tháng tốt nghiệp", ShortShape.RATIO, "annual",
+                "mau_h408_khao_sat_viec_lam_cuu_sv.xlsx",
+                "Số SV có việc làm trong 12 tháng", "Tổng SV khảo sát", "%",
+                List.of("co viec lam", "viec lam trong 12", "viec lam"),
+                List.of("tong sv khao sat", "tong so sv", "tong sv"), true);
 
         reg(m, "C5.05", "Mức độ hài lòng về phản hồi cải tiến", ShortShape.SCORE, "term",
                 "mau_c505_hai_long_phan_hoi_cai_tien.xlsx",
@@ -1219,6 +1230,18 @@ public class KpiShortFormController {
         if (den == null || den <= 0) {
             return ParsedValues.error("Vui lòng nhập " + spec.denominatorLabel + " hợp lệ (> 0).");
         }
+        if ("H4.08".equals(spec.kpiCode)) {
+            if (Math.floor(num) != num) {
+                return ParsedValues.error(spec.numeratorLabel + " phải là số nguyên không âm.");
+            }
+            if (Math.floor(den) != den) {
+                return ParsedValues.error(spec.denominatorLabel + " phải là số nguyên dương (> 0).");
+            }
+            if (den <= num) {
+                return ParsedValues.error(spec.denominatorLabel + " (" + formatNum(den) + ") phải lớn hơn "
+                        + spec.numeratorLabel + " (" + formatNum(num) + ").");
+            }
+        }
         if (spec.shape == ShortShape.RATIO && num > den) {
             return ParsedValues.error(spec.numeratorLabel + " (" + formatNum(num) + ") không được lớn hơn "
                     + spec.denominatorLabel + " (" + formatNum(den) + ").");
@@ -1315,6 +1338,17 @@ public class KpiShortFormController {
                 // Skip empty rows (or pre-filled cycle rows with no numeric input)
                 if (numVal == null && denVal == null) {
                     continue;
+                }
+
+                if ("H4.08".equals(spec.kpiCode)) {
+                    String trimmedYear = periodRaw != null ? periodRaw.trim() : "";
+                    if (!trimmedYear.matches("^\\d{4}$")) {
+                        return ExcelParseResult.error("Dòng " + (r + 1) + ": Cột Năm phải đúng định dạng yyyy (4 chữ số, ví dụ: 2026).");
+                    }
+                    int yrInt = Integer.parseInt(trimmedYear);
+                    if (yrInt < 2000 || yrInt > 2100) {
+                        return ExcelParseResult.error("Dòng " + (r + 1) + ": Cột Năm phải nằm trong khoảng 2000 đến 2100.");
+                    }
                 }
 
                 String combinedPeriod = combineCycleCells(termRaw, quarterRaw, periodRaw, fallbackPeriod);

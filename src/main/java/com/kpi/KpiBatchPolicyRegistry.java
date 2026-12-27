@@ -62,7 +62,7 @@ public final class KpiBatchPolicyRegistry {
         String code = normalizeCode(rawKpiCode);
         boolean isDeptLong = isDeptLongProfile(rawInputProfile);
 
-        if (DEDICATED_MULTI_SLOT_KPIS.contains(code)) {
+        if (DEDICATED_MULTI_SLOT_KPIS.contains(code) && (isDeptLong || !"G2.04".equals(code))) {
             return AccumulationPolicy.DEDICATED_MULTI_SLOT;
         }
         if (REPLACE_ONLY_KPIS.contains(code)) {

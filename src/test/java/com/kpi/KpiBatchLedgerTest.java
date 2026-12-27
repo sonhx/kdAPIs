@@ -317,6 +317,180 @@ class KpiBatchLedgerTest {
                 .andExpect(jsonPath("$.conflict_type").value("PERIOD_APPROVED"));
     }
 
+    // -------------------------------------------------------------------------
+    // 5. Phase 2 Wave 2A: Cross-Batch Roster Natural-Key Duplicate Detection
+    // -------------------------------------------------------------------------
+    @Test
+    void detectRosterOverlapIdentifiesDuplicateKeysAndSuggestsReplaceBatch() {
+        KpiBatchLedgerService realService = new KpiBatchLedgerService(null);
+        KpiBatchLedgerService.BatchRecord b1 = makeCountBatch("b-cntt", 1, 3.0);
+        b1.batchLabel = "Khoa CNTT";
+        KpiBatchLedgerService.BatchRecord b2 = makeCountBatch("b-dtvt", 2, 2.0);
+        b2.batchLabel = "Khoa ĐTVT";
+
+        Map<String, Set<String>> existingByBatch = new LinkedHashMap<>();
+        existingByBatch.put("b-cntt", Set.of("CODE:DT-001", "CODE:DT-002", "CODE:DT-003"));
+        existingByBatch.put("b-dtvt", Set.of("CODE:DT-101", "CODE:DT-102"));
+
+        Map<String, String> incomingKeys = new LinkedHashMap<>();
+        incomingKeys.put("CODE:DT-001", "DT-001");
+        incomingKeys.put("CODE:DT-002", "DT-002");
+        incomingKeys.put("CODE:DT-004", "DT-004");
+
+        // In APPEND mode (excludeBatchId = null): detects 2/3 duplicates pointing to Khoa CNTT
+        KpiBatchLedgerService.RosterOverlapResult overlap = KpiBatchLedgerService.detectRosterOverlap(
+                incomingKeys, existingByBatch, List.of(b1, b2), null
+        );
+        assertEquals(3, overlap.totalIncomingRows);
+        assertEquals(2, overlap.duplicateCount);
+        assertEquals(1, overlap.uniqueNewCount);
+        assertEquals("b-cntt", overlap.mostOverlappingBatchId);
+        assertTrue(overlap.mostOverlappingBatchLabel.contains("Khoa CNTT"));
+        assertTrue(overlap.duplicateKeys.contains("CODE:DT-001"));
+        assertTrue(overlap.duplicateKeys.contains("CODE:DT-002"));
+
+        // Attach to PreviewReport -> produces DUPLICATE_ROSTER_KEYS warning suggesting REPLACE_BATCH
+        KpiBatchLedgerService.IncomingBatch in = new KpiBatchLedgerService.IncomingBatch();
+        in.kpiCode = "N3.01";
+        in.periodCode = "SCHOOLYEAR_2025-2026";
+        in.inputProfile = "DEPT_LONG";
+        in.shortShape = KpiShortFormController.ShortShape.COUNT;
+        in.numerator = 1.0; // after skipping 2 duplicates
+        in.computedValue = 1.0;
+
+        KpiBatchLedgerService.PreviewReport preview = realService.evaluatePreview(
+                in, KpiBatchLedgerService.UploadMode.APPEND, null, List.of(b1, b2)
+        );
+        KpiBatchLedgerService.attachRosterOverlapWarning(preview, overlap, "đề tài NCKH");
+
+        assertTrue(preview.warnings.stream().anyMatch(w -> "DUPLICATE_ROSTER_KEYS".equals(w.code)
+                && "REPLACE_BATCH".equals(w.suggestedMode)
+                && "b-cntt".equals(w.suggestedTargetBatchId)));
+
+        JSONObject previewJson = KpiBatchLedgerService.previewToJson(preview);
+        assertEquals(2, previewJson.getJSONObject("roster_overlap").getInt("duplicate_count"));
+        assertEquals(1, previewJson.getJSONObject("roster_overlap").getInt("unique_new_count"));
+
+        // In REPLACE_BATCH targeting b-cntt (excludeBatchId = "b-cntt"): 0 overlaps!
+        KpiBatchLedgerService.RosterOverlapResult replaceOverlap = KpiBatchLedgerService.detectRosterOverlap(
+                incomingKeys, existingByBatch, List.of(b1, b2), "b-cntt"
+        );
+        assertEquals(0, replaceOverlap.duplicateCount);
+        assertEquals(3, replaceOverlap.uniqueNewCount);
+    }
+
+    @Test
+    void summaryFacadeEnforcesDryRunModeGateCommitAndApprovalLock() {
+        KpiBatchLedgerService spySvc = spy(new KpiBatchLedgerService(null));
+        KpiBatchLedgerService.BatchRecord b1 = makeRatioBatch("b-1", 1, "Cơ sở HN", 200.0, 400.0, false);
+        b1.kpiCode = "T1.02";
+        b1.periodCode = "SCHOOLYEAR_2025-2026";
+        b1.inputProfile = "DEPT_LONG";
+
+        doReturn(false).when(spySvc).isPeriodApproved("T1.02", "SCHOOLYEAR_2025-2026");
+        doReturn(List.of(b1)).when(spySvc).listBatches("T1.02", "SCHOOLYEAR_2025-2026", "DEPT_LONG", false);
+
+        KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+        incoming.kpiCode = "T1.02";
+        incoming.periodCode = "SCHOOLYEAR_2025-2026";
+        incoming.reportPeriodLabel = "2025-2026";
+        incoming.inputProfile = "DEPT_LONG";
+        incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+        incoming.numerator = 150.0;
+        incoming.denominator = 200.0;
+        incoming.computedValue = 75.0;
+        incoming.batchLabel = "Cơ sở TP.HCM";
+        incoming.fileName = "hcm.xlsx";
+
+        // 1. Dry-run returns PREVIEW with exact Before -> After diff (350/600 = 58.33%)
+        var dryRes = spySvc.executeSummaryMultiBatchUpload(
+                incoming, KpiBatchLedgerService.UploadMode.APPEND, null, true, false, "%", null, null, org.json.JSONObject::new);
+        assertEquals(200, dryRes.getStatusCode().value());
+        org.json.JSONObject dryJson = new org.json.JSONObject(dryRes.getBody());
+        assertEquals("PREVIEW", dryJson.getString("status"));
+        assertEquals(58.33, dryJson.getJSONObject("preview").getJSONObject("after").getDouble("computed_value"), 0.01);
+
+        // 2. Missing upload_mode when active batch exists -> 409 MODE_REQUIRED
+        var conflictRes = spySvc.executeSummaryMultiBatchUpload(
+                incoming, null, null, false, false, "%", null, null, org.json.JSONObject::new);
+        assertEquals(409, conflictRes.getStatusCode().value());
+        assertEquals("MODE_REQUIRED", new org.json.JSONObject(conflictRes.getBody()).getString("conflict_type"));
+
+        // 3. Approved period blocks mutation -> 409 PERIOD_APPROVED
+        doReturn(true).when(spySvc).isPeriodApproved("T1.02", "SCHOOLYEAR_2025-2026");
+        var lockedRes = spySvc.executeSummaryMultiBatchUpload(
+                incoming, KpiBatchLedgerService.UploadMode.APPEND, null, false, true, "%", null, null, org.json.JSONObject::new);
+        assertEquals(409, lockedRes.getStatusCode().value());
+        assertEquals("PERIOD_APPROVED", new org.json.JSONObject(lockedRes.getBody()).getString("conflict_type"));
+    }
+
+    @Test
+    void replaceOnlyAndWeightedScoreEnforceAccumulationPolicies() {
+        KpiBatchLedgerService realSvc = new KpiBatchLedgerService(null);
+
+        // 1. REPLACE_ONLY (K6.01, K6.02, D8.06): APPEND is blocked, REPLACE_ALL succeeds
+        for (String code : List.of("K6.01", "K6.02", "D8.06")) {
+            assertEquals(KpiBatchPolicyRegistry.AccumulationPolicy.REPLACE_ONLY,
+                    KpiBatchPolicyRegistry.getPolicy(code, "DEPT_LONG"));
+            assertFalse(KpiBatchPolicyRegistry.isAppendAllowed(code, "DEPT_LONG", true));
+
+            KpiBatchLedgerService.BatchRecord existing = makeCountBatch("b-" + code, 1, 3.0);
+            existing.kpiCode = code;
+            existing.periodCode = "ANNUAL_2026";
+            existing.inputProfile = "DEPT_LONG";
+
+            KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+            incoming.kpiCode = code;
+            incoming.periodCode = "ANNUAL_2026";
+            incoming.inputProfile = "DEPT_LONG";
+            incoming.shortShape = KpiShortFormController.ShortShape.COUNT;
+            incoming.numerator = 4.0;
+            incoming.computedValue = 4.0;
+
+            KpiBatchLedgerService.PreviewReport appendPreview =
+                    realSvc.evaluatePreview(incoming, KpiBatchLedgerService.UploadMode.APPEND, null, List.of(existing));
+            assertFalse(appendPreview.appendAllowed);
+            assertTrue(appendPreview.hasHardErrors());
+            assertTrue(appendPreview.hardErrors.stream().anyMatch(e -> "APPEND_NOT_ALLOWED".equals(e.code)));
+
+            KpiBatchLedgerService.PreviewReport replacePreview =
+                    realSvc.evaluatePreview(incoming, KpiBatchLedgerService.UploadMode.REPLACE_ALL, null, List.of(existing));
+            assertFalse(replacePreview.hasHardErrors());
+            assertEquals(4.0, replacePreview.after.computedValue, 0.001);
+        }
+
+        // 2. WEIGHTED_SCORE (T1.07): unweighted APPEND blocked; weighted APPEND computes exact mean
+        KpiBatchLedgerService.BatchRecord t1NoSample = makeScoreBatch("t1-a", 1, 4.0, null);
+        t1NoSample.kpiCode = "T1.07";
+        t1NoSample.inputProfile = "DEPT_LONG";
+
+        KpiBatchLedgerService.IncomingBatch inNoSample = new KpiBatchLedgerService.IncomingBatch();
+        inNoSample.kpiCode = "T1.07";
+        inNoSample.periodCode = "TERM_2025-2026_HK1";
+        inNoSample.inputProfile = "DEPT_LONG";
+        inNoSample.shortShape = KpiShortFormController.ShortShape.SCORE;
+        inNoSample.scoreValue = 4.8;
+        inNoSample.sampleSize = null;
+        inNoSample.computedValue = 4.8;
+
+        KpiBatchLedgerService.PreviewReport unweighted =
+                realSvc.evaluatePreview(inNoSample, KpiBatchLedgerService.UploadMode.APPEND, null, List.of(t1NoSample));
+        assertFalse(unweighted.appendAllowed);
+        assertTrue(unweighted.hasHardErrors());
+
+        KpiBatchLedgerService.BatchRecord t1WithSample = makeScoreBatch("t1-b", 1, 4.0, 100);
+        t1WithSample.kpiCode = "T1.07";
+        t1WithSample.inputProfile = "DEPT_LONG";
+        inNoSample.sampleSize = 300;
+
+        KpiBatchLedgerService.PreviewReport weighted =
+                realSvc.evaluatePreview(inNoSample, KpiBatchLedgerService.UploadMode.APPEND, null, List.of(t1WithSample));
+        assertTrue(weighted.appendAllowed);
+        assertFalse(weighted.hasHardErrors());
+        assertEquals(4.6, weighted.after.computedValue, 0.001);
+        assertEquals(400, weighted.after.sampleSize);
+    }
+
     // Helpers
     private static KpiBatchLedgerService.BatchRecord makeRatioBatch(
             String id, int no, String label, double num, double den, boolean sharedDen) {

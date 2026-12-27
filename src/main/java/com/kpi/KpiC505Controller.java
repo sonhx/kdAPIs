@@ -18,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -58,6 +59,9 @@ public class KpiC505Controller {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -237,7 +241,16 @@ public class KpiC505Controller {
     public ResponseEntity<String> uploadExcel(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "sample_size", required = false) Integer sampleSize,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
         JSONObject result = new JSONObject();
         try {
             if (file == null || file.isEmpty()) {
@@ -257,10 +270,11 @@ public class KpiC505Controller {
             }
 
             String batchId = UUID.randomUUID().toString();
+            byte[] fileBytes = file.getBytes();
             PeriodInfo defaultPeriod = normalizePeriod(period, null);
             Map<String, FeedbackSummaryRow> parsedByPeriod = new LinkedHashMap<>();
 
-            try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
+            try (InputStream is = new ByteArrayInputStream(fileBytes); Workbook workbook = WorkbookFactory.create(is)) {
                 FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
                 Sheet dataSheet = findDataSheet(workbook);
                 if (dataSheet == null) {
@@ -415,6 +429,34 @@ public class KpiC505Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
+            if (batchLedgerService != null && parsedByPeriod.size() == 1) {
+                FeedbackSummaryRow rec = parsedByPeriod.values().iterator().next();
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = "C5.05";
+                incoming.periodCode = rec.periodCode;
+                incoming.reportPeriodLabel = rec.reportPeriodLabel;
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+                incoming.shortShape = KpiShortFormController.ShortShape.SCORE;
+                incoming.scoreValue = rec.averageScore.doubleValue();
+                incoming.sampleSize = (sampleSize != null && sampleSize > 0) ? sampleSize : null;
+                incoming.computedValue = rec.averageScore.doubleValue();
+                incoming.rowCount = 1;
+                incoming.sourceMode = "EXCEL_UPLOAD";
+                incoming.batchLabel = batchLabel;
+                incoming.sourceOrgId = sourceOrgId;
+                incoming.sourceOrgName = sourceOrgName;
+                incoming.fileName = originalFilename;
+                incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+                incoming.notes = rec.notes;
+                incoming.uploadedBy = uploadedBy;
+                incoming.uploadedByName = uploadedByName;
+                return batchLedgerService.executeSummaryMultiBatchUpload(
+                    incoming, KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    dryRun, confirmWarnings, "Điểm", () -> ensureLegacySeededC505(rec.periodCode),
+                    committed -> recomputeC505FromActiveBatches(rec.periodCode, committed.activeBatches, committed.aggregate, uploadedBy),
+                    () -> buildDataResponse(rec.periodCode, true));
+            }
+
             // Persist parsed record(s)
             String activePeriod = defaultPeriod.periodCode;
             for (FeedbackSummaryRow rec : parsedByPeriod.values()) {
@@ -492,7 +534,10 @@ public class KpiC505Controller {
     // 4. DELETE /kpi/c505/data
     // -------------------------------------------------------------------------
     @DeleteMapping("/data")
-    public ResponseEntity<String> deleteData(@RequestParam("period") String period) {
+    public ResponseEntity<String> deleteData(
+            @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject res = new JSONObject();
         try {
             if (period == null || period.trim().isEmpty()) {
@@ -502,6 +547,12 @@ public class KpiC505Controller {
             }
 
             PeriodInfo target = normalizePeriod(period, null);
+            if (batchLedgerService != null) {
+                return batchLedgerService.executeDeleteAllBatches("C5.05", target.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    KpiShortFormController.ShortShape.SCORE, actorId, actorName, () -> ensureLegacySeededC505(target.periodCode),
+                    () -> deleteExistingPeriodRows(target.periodCode),
+                    () -> buildDataResponse(target.periodCode, true));
+            }
             int deleted = deleteExistingPeriodRows(target.periodCode);
 
             JSONObject dataRes = buildDataResponse(target.periodCode, true);
@@ -515,6 +566,85 @@ public class KpiC505Controller {
             res.put("message", "Lỗi xóa dữ liệu C5.05: " + e.getMessage());
             return ResponseEntity.internalServerError().body(res.toString());
         }
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchC505(@PathVariable("batchId") String batchId, @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId, @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo target = normalizePeriod(period, null);
+        return batchLedgerService.executeDeleteSingleBatch("C5.05", target.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.SCORE,
+            batchId, actorId, actorName, () -> ensureLegacySeededC505(target.periodCode),
+            outcome -> recomputeC505FromActiveBatches(target.periodCode, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(target.periodCode, true));
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchC505(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo target = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        return batchLedgerService.executeRenameBatch("C5.05", target.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildDataResponse(target.periodCode, true));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchC505(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo target = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        return batchLedgerService.executeRestoreBatch("C5.05", target.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.SCORE,
+            body, outcome -> recomputeC505FromActiveBatches(target.periodCode, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(target.periodCode, true));
+    }
+
+    private void ensureLegacySeededC505(String periodCode) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, report_period_label, average_score, source_mode, file_name, notes, uploaded_by, batch_id " +
+                "FROM dbo.kpi_c505_feedback_summary WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            double score = r.get("average_score") instanceof Number ? ((Number) r.get("average_score")).doubleValue() : 0.0;
+            batchLedgerService.ensureLegacyRosterSeeded("C5.05", periodCode, Objects.toString(r.get("report_period_label"), periodCode),
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, Objects.toString(r.get("batch_id"), "LEGACY_C505_" + periodCode),
+                KpiShortFormController.ShortShape.SCORE, score, null, score, 1,
+                Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"), Objects.toString(r.get("file_name"), null),
+                Objects.toString(r.get("notes"), null), r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null);
+        } catch (Exception e) { log.debug("ensureLegacySeededC505 notice: {}", e.getMessage()); }
+    }
+
+    private void recomputeC505FromActiveBatches(String periodCode, List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            KpiBatchLedgerService.AggregateSnapshot agg, Integer actorId) {
+        if (activeBatches == null || activeBatches.isEmpty() || agg == null || agg.computedValue == null) {
+            deleteExistingPeriodRows(periodCode);
+            return;
+        }
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        PeriodInfo pi = normalizePeriod(periodCode, null);
+        BigDecimal avgScore = BigDecimal.valueOf(agg.computedValue).setScale(2, RoundingMode.HALF_UP);
+        String fileName = activeBatches.size() == 1 ? latest.fileName : (activeBatches.size() + " đợt khảo sát (TB gia quyền)");
+        deleteExistingPeriodRows(periodCode);
+        jdbcTemplate.update(
+            "INSERT INTO dbo.kpi_c505_feedback_summary " +
+            "(period_code, report_period_label, row_order, average_score, source_mode, validation_status, " +
+            "notes, file_name, uploaded_by, uploaded_at, updated_at, batch_id) " +
+            "VALUES (?, ?, 1, ?, N'EXCEL_UPLOAD', N'OK', ?, ?, ?, SYSDATETIME(), SYSDATETIME(), ?)",
+            ps -> {
+                ps.setString(1, periodCode);
+                ps.setString(2, pi.label);
+                ps.setBigDecimal(3, avgScore);
+                if (latest.notes == null || latest.notes.trim().isEmpty()) ps.setNull(4, Types.NVARCHAR);
+                else ps.setString(4, latest.notes.trim());
+                if (fileName == null || fileName.trim().isEmpty()) ps.setNull(5, Types.NVARCHAR);
+                else ps.setString(5, fileName);
+                if (actorId != null) ps.setInt(6, actorId);
+                else ps.setNull(6, Types.INTEGER);
+                ps.setString(7, latest.batchId);
+            }
+        );
+        String syncNote = String.format(
+            "[Từ \"%s\"]: Kỳ %s — Điểm trung bình hài lòng về phản hồi cải tiến (C5.05) = %.2f / 5.00.",
+            fileName != null ? fileName : "Excel", pi.label, avgScore.doubleValue()
+        );
+        syncToKpiDataPoints(periodCode, pi.label, avgScore, syncNote, "EXCEL_UPLOAD");
     }
 
     // -------------------------------------------------------------------------
@@ -622,6 +752,11 @@ public class KpiC505Controller {
             res.put("active_row", JSONObject.NULL);
             res.put("active_report_label", targetPeriod != null ? KpiPeriodValidationHelper.formatDisplayLabel(targetPeriod) : "");
             res.put("active_value", JSONObject.NULL);
+        }
+
+        if (batchLedgerService != null && targetPeriod != null && !targetPeriod.isBlank()) {
+            ensureLegacySeededC505(targetPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(res, "C5.05", targetPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
         }
 
         return res;

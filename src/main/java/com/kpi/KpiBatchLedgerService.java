@@ -6,6 +6,9 @@ import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,6 +19,8 @@ import java.security.MessageDigest;
 import java.sql.Types;
 import java.text.Normalizer;
 import java.util.*;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Shared Multi-Batch Upload Ledger & Safeguard Service (V109).
@@ -197,6 +202,35 @@ public class KpiBatchLedgerService {
         }
     }
 
+    public static final class RosterOverlapResult {
+        public final int totalIncomingRows;
+        public final int duplicateCount;
+        public final int uniqueNewCount;
+        public final Set<String> duplicateKeys;
+        public final List<String> sampleDuplicateLabels;
+        public final String mostOverlappingBatchId;
+        public final String mostOverlappingBatchLabel;
+        public final int mostOverlappingCount;
+
+        public RosterOverlapResult(
+                int totalIncomingRows,
+                int duplicateCount,
+                Set<String> duplicateKeys,
+                List<String> sampleDuplicateLabels,
+                String mostOverlappingBatchId,
+                String mostOverlappingBatchLabel,
+                int mostOverlappingCount) {
+            this.totalIncomingRows = totalIncomingRows;
+            this.duplicateCount = duplicateCount;
+            this.uniqueNewCount = Math.max(0, totalIncomingRows - duplicateCount);
+            this.duplicateKeys = Collections.unmodifiableSet(duplicateKeys);
+            this.sampleDuplicateLabels = Collections.unmodifiableList(sampleDuplicateLabels);
+            this.mostOverlappingBatchId = mostOverlappingBatchId;
+            this.mostOverlappingBatchLabel = mostOverlappingBatchLabel;
+            this.mostOverlappingCount = mostOverlappingCount;
+        }
+    }
+
     public static final class PreviewReport {
         public boolean requiresModeSelection;
         public UploadMode effectiveMode;
@@ -209,6 +243,7 @@ public class KpiBatchLedgerService {
         public AggregateSnapshot after;
         public AggregateSnapshot appendProjection;
         public AggregateSnapshot replaceAllProjection;
+        public RosterOverlapResult rosterOverlap;
         public final List<GuardrailIssue> hardErrors = new ArrayList<>();
         public final List<GuardrailIssue> warnings = new ArrayList<>();
         public final List<BatchRecord> activeBatches = new ArrayList<>();
@@ -479,6 +514,272 @@ public class KpiBatchLedgerService {
         } catch (Exception e) {
             log.debug("ensureLegacyShortFormSeeded skipped for {} ({}): {}", kpiCode, periodCode, e.getMessage());
         }
+    }
+
+    /**
+     * Generalized lazy seed for pre-V109 long-form / per-KPI controllers.
+     * Preserves the existing table rows' `legacyBatchId` verbatim so pre-existing detail rows
+     * become Batch #1 with zero data movement.
+     */
+    public void ensureLegacyRosterSeeded(
+            String kpiCode,
+            String periodCode,
+            String reportPeriodLabel,
+            String inputProfile,
+            String legacyBatchId,
+            KpiShortFormController.ShortShape shape,
+            Double numerator,
+            Double denominator,
+            Double computedValue,
+            int rowCount,
+            String sourceMode,
+            String fileName,
+            String notes,
+            Integer uploadedBy) {
+        if (jdbcTemplate == null || computedValue == null) return;
+        List<BatchRecord> existingAll = listBatches(kpiCode, periodCode, inputProfile, true);
+        if (!existingAll.isEmpty()) return;
+
+        String effectiveBatchId = (legacyBatchId != null && !legacyBatchId.trim().isEmpty())
+                ? legacyBatchId.trim()
+                : UUID.randomUUID().toString();
+        String opId = UUID.randomUUID().toString();
+        String label = (fileName != null && !fileName.trim().isEmpty())
+                ? "Đợt 1 (" + fileName.trim() + ")"
+                : "Đợt 1 (Dữ liệu đã lưu)";
+
+        try {
+            jdbcTemplate.update(
+                    "INSERT INTO dbo.kpi_upload_batches "
+                            + "(batch_id, kpi_code, period_code, report_period_label, input_profile, batch_no, batch_label, "
+                            + " source_mode, upload_mode, status, short_shape, numerator, denominator, score_value, "
+                            + " sample_size, shared_denominator, computed_value, row_count, file_name, notes, operation_id, uploaded_by) "
+                            + "VALUES (?, ?, ?, ?, ?, 1, ?, ?, N'LEGACY_SEED', N'ACTIVE', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?)",
+                    effectiveBatchId,
+                    kpiCode,
+                    periodCode,
+                    reportPeriodLabel,
+                    inputProfile,
+                    label,
+                    sourceMode != null ? sourceMode : "EXCEL_UPLOAD",
+                    shape != null ? shape.name() : "COUNT",
+                    numerator,
+                    denominator,
+                    computedValue,
+                    rowCount > 0 ? rowCount : 1,
+                    fileName,
+                    notes,
+                    opId,
+                    uploadedBy
+            );
+        } catch (Exception e) {
+            log.debug("ensureLegacyRosterSeeded skipped for {} ({}): {}", kpiCode, periodCode, e.getMessage());
+        }
+    }
+
+    /**
+     * Cross-batch natural-key duplicate detection for ROSTER_UNION KPIs.
+     * Excludes `excludeBatchId` (used when replacing a specific batch).
+     */
+    public static RosterOverlapResult detectRosterOverlap(
+            Map<String, String> incomingKeyToLabel,
+            Map<String, Set<String>> existingKeysByBatchId,
+            List<BatchRecord> activeBatches,
+            String excludeBatchId) {
+        if (incomingKeyToLabel == null || incomingKeyToLabel.isEmpty() || existingKeysByBatchId == null || existingKeysByBatchId.isEmpty()) {
+            return new RosterOverlapResult(
+                    incomingKeyToLabel != null ? incomingKeyToLabel.size() : 0,
+                    0, Collections.emptySet(), Collections.emptyList(), null, null, 0
+            );
+        }
+
+        Map<String, BatchRecord> byId = new HashMap<>();
+        if (activeBatches != null) {
+            for (BatchRecord b : activeBatches) byId.put(b.batchId, b);
+        }
+
+        Map<String, Integer> overlapCountByBatch = new LinkedHashMap<>();
+        Set<String> duplicateKeys = new LinkedHashSet<>();
+        List<String> sampleLabels = new ArrayList<>();
+
+        for (Map.Entry<String, String> entry : incomingKeyToLabel.entrySet()) {
+            String key = entry.getKey();
+            if (key == null || key.isEmpty()) continue;
+            boolean matchedAny = false;
+            for (Map.Entry<String, Set<String>> bEntry : existingKeysByBatchId.entrySet()) {
+                String bId = bEntry.getKey();
+                if (excludeBatchId != null && excludeBatchId.equals(bId)) continue;
+                if (bEntry.getValue() != null && bEntry.getValue().contains(key)) {
+                    matchedAny = true;
+                    overlapCountByBatch.merge(bId, 1, Integer::sum);
+                }
+            }
+            if (matchedAny) {
+                duplicateKeys.add(key);
+                if (sampleLabels.size() < 8) {
+                    sampleLabels.add(entry.getValue() != null && !entry.getValue().isEmpty() ? entry.getValue() : key);
+                }
+            }
+        }
+
+        String topBatchId = null;
+        int topCount = 0;
+        for (Map.Entry<String, Integer> e : overlapCountByBatch.entrySet()) {
+            if (e.getValue() > topCount) {
+                topCount = e.getValue();
+                topBatchId = e.getKey();
+            }
+        }
+
+        String topLabel = null;
+        if (topBatchId != null) {
+            BatchRecord topBatch = byId.get(topBatchId);
+            if (topBatch != null) {
+                topLabel = "Đợt #" + topBatch.batchNo
+                        + (topBatch.batchLabel != null && !topBatch.batchLabel.isEmpty() ? " (" + topBatch.batchLabel + ")" : "");
+            }
+        }
+
+        return new RosterOverlapResult(
+                incomingKeyToLabel.size(),
+                duplicateKeys.size(),
+                duplicateKeys,
+                sampleLabels,
+                topBatchId,
+                topLabel,
+                topCount
+        );
+    }
+
+    /**
+     * Attach roster overlap warning onto PreviewReport (used by ROSTER_UNION controllers).
+     */
+    public static void attachRosterOverlapWarning(PreviewReport report, RosterOverlapResult overlap, String itemNoun) {
+        if (report == null || overlap == null || overlap.duplicateCount <= 0) return;
+        report.rosterOverlap = overlap;
+        String noun = itemNoun != null ? itemNoun : "bản ghi";
+        String sampleText = overlap.sampleDuplicateLabels.isEmpty()
+                ? ""
+                : " (VD: " + String.join(", ", overlap.sampleDuplicateLabels.subList(0, Math.min(3, overlap.sampleDuplicateLabels.size()))) + ")";
+        report.warnings.add(new GuardrailIssue(
+                "DUPLICATE_ROSTER_KEYS",
+                "HIGH",
+                "Phát hiện " + overlap.duplicateCount + "/" + overlap.totalIncomingRows + " " + noun
+                        + " bị trùng mã/tên với "
+                        + (overlap.mostOverlappingBatchLabel != null ? overlap.mostOverlappingBatchLabel : "đợt đã tải lên trước đó")
+                        + sampleText
+                        + ". Khi cộng dồn, hệ thống sẽ tự động bỏ qua dòng trùng — hoặc bạn có thể chuyển sang Thay thế đợt cũ.",
+                UploadMode.REPLACE_BATCH.name(),
+                overlap.mostOverlappingBatchId,
+                overlap.mostOverlappingBatchLabel
+        ));
+    }
+
+    public static List<String> extractActiveBatchIds(List<BatchRecord> activeBatches) {
+        if (activeBatches == null || activeBatches.isEmpty()) return Collections.emptyList();
+        List<String> ids = new ArrayList<>(activeBatches.size());
+        for (BatchRecord b : activeBatches) {
+            if (b.batchId != null && !b.batchId.isEmpty()) ids.add(b.batchId);
+        }
+        return ids;
+    }
+
+    public static String buildInPlaceholders(int count) {
+        if (count <= 0) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append("?");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Appends standard V109 multi-batch fields to any controller's `/data` JSON response.
+     */
+    public List<BatchRecord> appendBatchFieldsToDataResponse(
+            JSONObject out,
+            String kpiCode,
+            String periodCode,
+            String inputProfile) {
+        KpiBatchPolicyRegistry.AccumulationPolicy policy =
+                KpiBatchPolicyRegistry.getPolicy(kpiCode, inputProfile);
+        out.put("accumulation_policy", policy.name());
+        out.put("accumulation_policy_label", KpiBatchPolicyRegistry.getPolicyLabelVi(policy));
+
+        List<BatchRecord> all = listBatches(kpiCode, periodCode, inputProfile, true);
+        List<BatchRecord> active = new ArrayList<>();
+        JSONArray activeArr = new JSONArray();
+        JSONArray archivedArr = new JSONArray();
+        for (BatchRecord b : all) {
+            if (STATUS_ACTIVE.equals(b.status)) {
+                active.add(b);
+                activeArr.put(batchToJson(b));
+            } else {
+                archivedArr.put(batchToJson(b));
+            }
+        }
+        boolean appendAllowed = KpiBatchPolicyRegistry.isAppendAllowed(kpiCode, inputProfile, true);
+        out.put("append_allowed", appendAllowed);
+        out.put("append_disabled_reason", appendAllowed ? JSONObject.NULL : KpiBatchPolicyRegistry.getAppendDisabledReason(policy));
+        out.put("is_period_approved", isPeriodApproved(kpiCode, periodCode));
+        out.put("active_batch_count", active.size());
+        out.put("batches", activeArr);
+        out.put("archived_batches", archivedArr);
+        return active;
+    }
+
+    // Standardized HTTP Response Builders for Multi-Batch Endpoints
+    public static ResponseEntity<String> buildPreviewResponse(
+            String kpiCode, String periodCode, String periodLabel, String unit, boolean isPeriodApproved, PreviewReport preview) {
+        JSONObject out = new JSONObject();
+        out.put("status", "PREVIEW");
+        out.put("kpi_code", kpiCode);
+        out.put("period_code", periodCode);
+        out.put("report_period_label", periodLabel);
+        out.put("unit", unit != null ? unit : "");
+        out.put("is_period_approved", isPeriodApproved);
+        out.put("preview", previewToJson(preview));
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(out.toString());
+    }
+
+    public static ResponseEntity<String> buildModeRequiredResponse(String periodCode, int activeCount, PreviewReport preview) {
+        JSONObject body = new JSONObject();
+        body.put("status", "CONFLICT");
+        body.put("conflict_type", "MODE_REQUIRED");
+        body.put("period_code", periodCode);
+        body.put("message", "Kỳ này đã có " + activeCount
+                + " đợt dữ liệu. Vui lòng chọn rõ chế độ Cộng dồn thêm đợt mới, Thay thế 1 đợt, hoặc Ghi đè toàn bộ kỳ.");
+        body.put("preview", previewToJson(preview));
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(body.toString());
+    }
+
+    public static ResponseEntity<String> buildWarningsConflictResponse(String periodCode, PreviewReport preview) {
+        JSONObject body = new JSONObject();
+        body.put("status", "CONFLICT");
+        body.put("conflict_type", "WARNINGS_REQUIRE_CONFIRMATION");
+        body.put("period_code", periodCode);
+        body.put("message", preview.warnings.isEmpty() ? "Cần xác nhận cảnh báo an toàn trước khi lưu." : preview.warnings.get(0).message);
+        body.put("preview", previewToJson(preview));
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(body.toString());
+    }
+
+    public static ResponseEntity<String> buildPeriodApprovedResponse(String kpiCode, String periodCode) {
+        JSONObject body = new JSONObject();
+        body.put("status", "CONFLICT");
+        body.put("conflict_type", "PERIOD_APPROVED");
+        body.put("period_code", periodCode);
+        body.put("message", "Chỉ số " + kpiCode + " (" + periodCode
+                + ") đã được phê duyệt/khóa. Vui lòng mở khóa trước khi thêm, thay thế, xóa hoặc khôi phục đợt dữ liệu.");
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(body.toString());
     }
 
     // -------------------------------------------------------------------------
@@ -1352,6 +1653,18 @@ public class KpiBatchLedgerService {
         JSONArray activeArr = new JSONArray();
         for (BatchRecord b : p.activeBatches) activeArr.put(batchToJson(b));
         jo.put("active_batches", activeArr);
+
+        if (p.rosterOverlap != null) {
+            JSONObject ro = new JSONObject();
+            ro.put("total_incoming_rows", p.rosterOverlap.totalIncomingRows);
+            ro.put("duplicate_count", p.rosterOverlap.duplicateCount);
+            ro.put("unique_new_count", p.rosterOverlap.uniqueNewCount);
+            ro.put("sample_duplicate_labels", new JSONArray(p.rosterOverlap.sampleDuplicateLabels));
+            ro.put("most_overlapping_batch_id", p.rosterOverlap.mostOverlappingBatchId != null ? p.rosterOverlap.mostOverlappingBatchId : JSONObject.NULL);
+            ro.put("most_overlapping_batch_label", p.rosterOverlap.mostOverlappingBatchLabel != null ? p.rosterOverlap.mostOverlappingBatchLabel : JSONObject.NULL);
+            ro.put("most_overlapping_count", p.rosterOverlap.mostOverlappingCount);
+            jo.put("roster_overlap", ro);
+        }
         return jo;
     }
 
@@ -1469,6 +1782,205 @@ public class KpiBatchLedgerService {
 
     private static double round2(double v) {
         return BigDecimal.valueOf(v).setScale(2, RoundingMode.HALF_UP).doubleValue();
+    }
+
+    // -------------------------------------------------------------------------
+    // Reusable Summary-Controller Multi-Batch Facade Helpers (Phase 3)
+    // -------------------------------------------------------------------------
+    public ResponseEntity<String> executeSummaryMultiBatchUpload(
+            IncomingBatch incoming,
+            UploadMode requestedMode,
+            String targetBatchId,
+            boolean dryRun,
+            boolean confirmWarnings,
+            String unitLabel,
+            Runnable ensureLegacySeeded,
+            Consumer<CommitOutcome> onCommitted,
+            Supplier<JSONObject> responseSupplier) {
+        if (!dryRun && isPeriodApproved(incoming.kpiCode, incoming.periodCode)) {
+            return buildPeriodApprovedResponse(incoming.kpiCode, incoming.periodCode);
+        }
+        if (ensureLegacySeeded != null) {
+            ensureLegacySeeded.run();
+        }
+        List<BatchRecord> activeBatches = listBatches(incoming.kpiCode, incoming.periodCode, incoming.inputProfile, false);
+        PreviewReport preview = evaluatePreview(incoming, requestedMode, targetBatchId, activeBatches);
+        if (dryRun) {
+            return buildPreviewResponse(
+                    incoming.kpiCode, incoming.periodCode,
+                    incoming.reportPeriodLabel != null ? incoming.reportPeriodLabel : incoming.periodCode,
+                    unitLabel != null ? unitLabel : "%",
+                    isPeriodApproved(incoming.kpiCode, incoming.periodCode),
+                    preview);
+        }
+        if (preview.requiresModeSelection) {
+            return buildModeRequiredResponse(incoming.periodCode, activeBatches.size(), preview);
+        }
+        if (preview.hasHardErrors()) {
+            return ResponseEntity.badRequest()
+                    .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                    .body(new JSONObject()
+                            .put("status", "ERROR")
+                            .put("message", preview.hardErrors.get(0).message)
+                            .put("preview", previewToJson(preview))
+                            .toString());
+        }
+        if (preview.hasWarnings() && !confirmWarnings) {
+            return buildWarningsConflictResponse(incoming.periodCode, preview);
+        }
+
+        List<String> ackCodes = new ArrayList<>();
+        for (GuardrailIssue w : preview.warnings) {
+            ackCodes.add(w.code);
+        }
+        CommitOutcome committed = commitBatch(incoming, preview.effectiveMode, targetBatchId, ackCodes);
+        if (onCommitted != null) {
+            onCommitted.accept(committed);
+        }
+
+        JSONObject payload = responseSupplier != null ? responseSupplier.get() : new JSONObject();
+        payload.put("status", "SUCCESS");
+        payload.put("operation_id", committed.operationId);
+        payload.put("upload_mode", committed.uploadMode.name());
+        payload.put("active_batch_count", committed.activeBatches.size());
+        payload.put("uploaded_count", 1);
+        payload.put("batch_id", committed.createdBatch.batchId);
+        if (incoming.fileName != null) {
+            payload.put("file_name", incoming.fileName);
+        }
+        String u = unitLabel != null ? unitLabel : "%";
+        String valStr = committed.aggregate != null && committed.aggregate.computedValue != null
+                ? formatNum(committed.aggregate.computedValue) + (u.equals("%") ? "%" : (" " + u))
+                : "";
+        payload.put("message", committed.activeBatches.size() > 1
+                ? String.format("Đã cập nhật Đợt #%d cho %s (tổng hợp %d đợt = %s).",
+                        committed.createdBatch.batchNo, incoming.kpiCode, committed.activeBatches.size(), valStr)
+                : String.format("Tải lên và đồng bộ dữ liệu KPI %s thành công (%s).", incoming.kpiCode, valStr));
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(payload.toString());
+    }
+
+    public ResponseEntity<String> executeDeleteAllBatches(
+            String kpiCode,
+            String periodCode,
+            String inputProfile,
+            KpiShortFormController.ShortShape shape,
+            Integer actorId,
+            String actorName,
+            Runnable ensureLegacySeeded,
+            Runnable onCleared,
+            Supplier<JSONObject> responseSupplier) {
+        if (isPeriodApproved(kpiCode, periodCode)) {
+            return buildPeriodApprovedResponse(kpiCode, periodCode);
+        }
+        if (ensureLegacySeeded != null) {
+            ensureLegacySeeded.run();
+        }
+        deleteAllBatches(kpiCode, periodCode, inputProfile, shape, actorId, actorName,
+                "Xóa toàn bộ các đợt dữ liệu " + kpiCode + " trong kỳ");
+        if (onCleared != null) {
+            onCleared.run();
+        }
+        JSONObject payload = responseSupplier != null ? responseSupplier.get() : new JSONObject();
+        payload.put("status", "SUCCESS");
+        payload.put("period_code", periodCode);
+        payload.put("message", "Đã xóa toàn bộ các đợt dữ liệu " + kpiCode + " (có thể khôi phục từ Lịch sử).");
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(payload.toString());
+    }
+
+    public ResponseEntity<String> executeDeleteSingleBatch(
+            String kpiCode,
+            String periodCode,
+            String inputProfile,
+            KpiShortFormController.ShortShape shape,
+            String batchId,
+            Integer actorId,
+            String actorName,
+            Runnable ensureLegacySeeded,
+            Consumer<MutationOutcome> onMutated,
+            Supplier<JSONObject> responseSupplier) {
+        if (isPeriodApproved(kpiCode, periodCode)) {
+            return buildPeriodApprovedResponse(kpiCode, periodCode);
+        }
+        if (ensureLegacySeeded != null) {
+            ensureLegacySeeded.run();
+        }
+        MutationOutcome outcome = deleteBatch(kpiCode, periodCode, inputProfile, shape, batchId, actorId, actorName, null);
+        if (outcome.error != null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                    .body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        if (onMutated != null) {
+            onMutated.accept(outcome);
+        }
+        JSONObject payload = responseSupplier != null ? responseSupplier.get() : new JSONObject();
+        payload.put("status", "SUCCESS");
+        payload.put("operation_id", outcome.operationId);
+        payload.put("message", outcome.activeBatches.isEmpty()
+                ? "Đã xóa đợt cuối cùng của " + kpiCode + "."
+                : "Đã xóa đợt dữ liệu và tính lại chỉ số " + kpiCode + ".");
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(payload.toString());
+    }
+
+    public ResponseEntity<String> executeRenameBatch(
+            String kpiCode,
+            String periodCode,
+            String inputProfile,
+            String batchId,
+            Map<String, Object> body,
+            Supplier<JSONObject> responseSupplier) {
+        String label = body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")) : null;
+        String notes = body != null && body.get("notes") != null ? String.valueOf(body.get("notes")) : null;
+        boolean ok = updateBatchMetadata(kpiCode, periodCode, inputProfile, batchId, label, notes);
+        if (!ok) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                    .body(new JSONObject().put("status", "ERROR").put("message", "Không tìm thấy đợt dữ liệu.").toString());
+        }
+        JSONObject payload = responseSupplier != null ? responseSupplier.get() : new JSONObject();
+        payload.put("status", "SUCCESS");
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(payload.toString());
+    }
+
+    public ResponseEntity<String> executeRestoreBatch(
+            String kpiCode,
+            String periodCode,
+            String inputProfile,
+            KpiShortFormController.ShortShape shape,
+            Map<String, Object> body,
+            Consumer<MutationOutcome> onMutated,
+            Supplier<JSONObject> responseSupplier) {
+        if (isPeriodApproved(kpiCode, periodCode)) {
+            return buildPeriodApprovedResponse(kpiCode, periodCode);
+        }
+        String opId = body != null && body.get("operation_id") != null ? String.valueOf(body.get("operation_id")) : null;
+        String batchId = body != null && body.get("batch_id") != null ? String.valueOf(body.get("batch_id")) : null;
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")) : null;
+        MutationOutcome outcome = restoreBatchOrOperation(kpiCode, periodCode, inputProfile, shape, opId, batchId, actorId, actorName);
+        if (outcome.error != null) {
+            return ResponseEntity.badRequest()
+                    .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                    .body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        if (onMutated != null) {
+            onMutated.accept(outcome);
+        }
+        JSONObject payload = responseSupplier != null ? responseSupplier.get() : new JSONObject();
+        payload.put("status", "SUCCESS");
+        payload.put("operation_id", outcome.operationId);
+        payload.put("message", "Đã khôi phục thành công dữ liệu " + kpiCode + " từ lịch sử.");
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(payload.toString());
     }
 
     private static String formatNum(Double v) {

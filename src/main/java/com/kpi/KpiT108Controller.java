@@ -60,6 +60,9 @@ public class KpiT108Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
+
     @PostConstruct
     public void initTable() {
         // Table dbo.kpi_t108_academic_warning_data is managed via migration V52.
@@ -210,7 +213,7 @@ public class KpiT108Controller {
                 }
             }
         }
-        return 4; // Standard Row 5 (0-based 4)
+        return 3; // Standard Row 4 (0-based 3)
     }
 
     private byte[] adaptTemplateToSingleTerm(byte[] rawBytes, String targetTerm, String targetSchoolYear) throws Exception {
@@ -222,11 +225,11 @@ public class KpiT108Controller {
             Sheet sheet = findDataSheet(workbook);
             if (sheet != null) {
                 int headerRowIdx = findHeaderRowIndex(sheet, evaluator);
-                int colStt = 0;
-                int colSemester = 1;
-                int colYear = 2;
-                int colViolating = 3;
-                int colWarned = 4;
+                int colStt = -1;
+                int colSemester = 0;
+                int colYear = 1;
+                int colViolating = 2;
+                int colWarned = 3;
 
                 Row headerRow = sheet.getRow(headerRowIdx);
                 if (headerRow != null) {
@@ -247,20 +250,22 @@ public class KpiT108Controller {
                     dataRow = sheet.createRow(firstDataRowIdx);
                 }
 
-                Cell sttCell = dataRow.getCell(colStt) != null ? dataRow.getCell(colStt) : dataRow.createCell(colStt);
-                sttCell.setCellValue(1);
+                if (colStt >= 0 && colStt != colSemester && colStt != colYear) {
+                    Cell sttCell = dataRow.getCell(colStt) != null ? dataRow.getCell(colStt) : dataRow.createCell(colStt);
+                    KpiTemplateProfileHelper.setCellNumericSafely(sttCell, 1);
+                }
 
                 Cell semCell = dataRow.getCell(colSemester) != null ? dataRow.getCell(colSemester) : dataRow.createCell(colSemester);
-                semCell.setCellValue(targetTerm);
+                KpiTemplateProfileHelper.setCellStringSafely(semCell, targetTerm);
 
                 Cell yearCell = dataRow.getCell(colYear) != null ? dataRow.getCell(colYear) : dataRow.createCell(colYear);
-                yearCell.setCellValue(targetSchoolYear);
+                KpiTemplateProfileHelper.setCellStringSafely(yearCell, targetSchoolYear);
 
                 Cell violatingCell = dataRow.getCell(colViolating);
-                if (violatingCell != null) violatingCell.setBlank();
+                KpiTemplateProfileHelper.setCellBlankSafely(violatingCell);
 
                 Cell warnedCell = dataRow.getCell(colWarned);
-                if (warnedCell != null) warnedCell.setBlank();
+                KpiTemplateProfileHelper.setCellBlankSafely(warnedCell);
 
                 // Remove any merged regions located below firstDataRowIdx
                 for (int i = sheet.getNumMergedRegions() - 1; i >= 0; i--) {
@@ -287,16 +292,14 @@ public class KpiT108Controller {
     private byte[] buildFallbackWorkbook(String targetTerm, String targetSchoolYear) throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet ws = wb.createSheet("Nhập liệu T1.08");
-            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 4));
+            ws.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
             ws.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
-            ws.addMergedRegion(new CellRangeAddress(1, 1, 0, 4));
+            ws.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
             ws.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI T1.08 — TỶ LỆ SINH VIÊN ĐƯỢC CẢNH BÁO HỌC TẬP ĐÚNG HẠN");
-            ws.addMergedRegion(new CellRangeAddress(2, 2, 0, 4));
-            ws.createRow(2).createCell(0).setCellValue("Công thức: T1.08 = (Số SV được cảnh báo đúng hạn / Tổng SV vi phạm ngưỡng) × 100%");
 
-            Row hdr = ws.createRow(4);
+            Row hdr = ws.createRow(3);
             String[] headers = {
-                    "STT", "Học kỳ", "Năm học",
+                    "Học kỳ", "Năm học",
                     "Tổng SV vi phạm ngưỡng\n(người)",
                     "Số SV được cảnh báo đúng hạn\n(người)"
             };
@@ -304,16 +307,15 @@ public class KpiT108Controller {
                 hdr.createCell(i).setCellValue(headers[i]);
             }
 
-            Row row = ws.createRow(5);
-            row.createCell(0).setCellValue(1);
-            row.createCell(1).setCellValue(targetTerm);
-            row.createCell(2).setCellValue(targetSchoolYear);
+            Row row = ws.createRow(4);
+            row.createCell(0).setCellValue(targetTerm);
+            row.createCell(1).setCellValue(targetSchoolYear);
+            row.createCell(2);
             row.createCell(3);
-            row.createCell(4);
 
             DataValidationHelper dvHelper = ws.getDataValidationHelper();
             DataValidationConstraint semConstraint = dvHelper.createExplicitListConstraint(VALID_SEMESTERS);
-            CellRangeAddressList semRange = new CellRangeAddressList(5, 5, 1, 1);
+            CellRangeAddressList semRange = new CellRangeAddressList(4, 4, 0, 0);
             DataValidation semValidation = dvHelper.createValidation(semConstraint, semRange);
             semValidation.setErrorStyle(DataValidation.ErrorStyle.STOP);
             semValidation.setShowErrorBox(true);
@@ -386,7 +388,16 @@ public class KpiT108Controller {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "period_code", required = false) String periodCodeParam,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "shared_denominator", required = false, defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
 
         JSONObject result = new JSONObject();
 
@@ -406,7 +417,16 @@ public class KpiT108Controller {
 
         String effectivePeriodParam = (period != null && !period.isBlank()) ? period : periodCodeParam;
 
-        try (InputStream is = file.getInputStream();
+        byte[] fileBytes;
+        try {
+            fileBytes = file.getBytes();
+        } catch (Exception e) {
+            result.put("status", "ERROR");
+            result.put("message", "Không thể đọc tệp Excel: " + e.getMessage());
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        try (InputStream is = new ByteArrayInputStream(fileBytes);
              Workbook workbook = WorkbookFactory.create(is)) {
 
             FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
@@ -420,11 +440,11 @@ public class KpiT108Controller {
 
             // Locate header row (contains "Học kỳ" or "Năm học")
             int headerRowIdx = findHeaderRowIndex(sheet, evaluator);
-            int colStt = 0;
-            int colSemester = 1;
-            int colYear = 2;
-            int colViolating = 3;
-            int colWarned = 4;
+            int colStt = -1;
+            int colSemester = 0;
+            int colYear = 1;
+            int colViolating = 2;
+            int colWarned = 3;
             int colDeadline = -1;
             int colNotes = -1;
 
@@ -453,7 +473,7 @@ public class KpiT108Controller {
                 if (row == null) continue;
 
                 int excelRowNum = r + 1;
-                String sttRaw = getCellString(row.getCell(colStt), evaluator);
+                String sttRaw = colStt >= 0 ? getCellString(row.getCell(colStt), evaluator) : "";
                 String semRaw = getCellString(row.getCell(colSemester), evaluator);
                 String yearRaw = getCellString(row.getCell(colYear), evaluator);
 
@@ -502,7 +522,7 @@ public class KpiT108Controller {
 
                 Integer violatingVal = parseNonNegativeInt(row.getCell(colViolating), evaluator);
                 Integer warnedVal = parseNonNegativeInt(row.getCell(colWarned), evaluator);
-                Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
+                Integer sttVal = colStt >= 0 ? parseNonNegativeInt(row.getCell(colStt), evaluator) : null;
                 String deadlineNote = colDeadline >= 0 ? getCellString(row.getCell(colDeadline), evaluator) : "";
                 String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
 
@@ -559,6 +579,37 @@ public class KpiT108Controller {
             }
 
             List<WarningRow> parsedRows = new ArrayList<>(parsedByPeriod.values());
+
+            if (batchLedgerService != null && parsedRows.size() == 1) {
+                WarningRow wr = parsedRows.get(0);
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = "T1.08";
+                incoming.periodCode = wr.periodCode;
+                incoming.reportPeriodLabel = wr.semester + " (" + wr.schoolYear + ")";
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+                incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+                incoming.numerator = (double) wr.warnedStudents;
+                incoming.denominator = (double) wr.thresholdViolatingStudents;
+                incoming.sharedDenominator = sharedDenominator;
+                incoming.computedValue = wr.warningRate;
+                incoming.rowCount = 1;
+                incoming.sourceMode = "EXCEL_UPLOAD";
+                incoming.batchLabel = batchLabel;
+                incoming.sourceOrgId = sourceOrgId;
+                incoming.sourceOrgName = sourceOrgName;
+                incoming.fileName = originalFilename;
+                incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+                incoming.notes = wr.notes;
+                incoming.uploadedBy = uploadedBy;
+                incoming.uploadedByName = uploadedByName;
+                return batchLedgerService.executeSummaryMultiBatchUpload(
+                    incoming, KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    dryRun, confirmWarnings, "%",
+                    () -> ensureLegacySeededT108(wr.periodCode),
+                    committed -> recomputeT108FromActiveBatches(wr.periodCode, committed.activeBatches, committed.aggregate, uploadedBy),
+                    () -> buildDataResponse(wr.periodCode, true)
+                );
+            }
 
             for (WarningRow wr : parsedRows) {
                 jdbcTemplate.update("DELETE FROM dbo.kpi_t108_academic_warning_data WHERE period_code = ?", wr.periodCode);
@@ -647,6 +698,113 @@ public class KpiT108Controller {
             err.put("message", "Lỗi tải dữ liệu T1.08: " + e.getMessage());
             return ResponseEntity.internalServerError().body(err.toString());
         }
+    }
+
+    @DeleteMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteAcademicWarningData(
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        String p = normalizePeriod(period, null);
+        if (batchLedgerService != null && p != null) {
+            return batchLedgerService.executeDeleteAllBatches(
+                "T1.08", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, actorId, actorName,
+                () -> ensureLegacySeededT108(p),
+                () -> {
+                    jdbcTemplate.update("DELETE FROM dbo.kpi_t108_academic_warning_data WHERE period_code = ?", p);
+                    if (kpiExtendService != null) { try { kpiExtendService.invalidateKpisWithAssignmentsCache(); } catch (Exception ignore) {} }
+                },
+                () -> buildDataResponse(p, true)
+            );
+        }
+        int deleted = p != null ? jdbcTemplate.update("DELETE FROM dbo.kpi_t108_academic_warning_data WHERE period_code = ?", p) : 0;
+        return ResponseEntity.ok(new JSONObject().put("status", "SUCCESS").put("deleted", deleted).toString());
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchT108(
+            @PathVariable("batchId") String batchId, @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(period, null);
+        return batchLedgerService.executeDeleteSingleBatch(
+            "T1.08", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            batchId, actorId, actorName, () -> ensureLegacySeededT108(p),
+            outcome -> recomputeT108FromActiveBatches(p, outcome.activeBatches, outcome.aggregate, actorId),
+            () -> buildDataResponse(p, true)
+        );
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchT108(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        return batchLedgerService.executeRenameBatch("T1.08", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildDataResponse(p, true));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchT108(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        return batchLedgerService.executeRestoreBatch(
+            "T1.08", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            body, outcome -> recomputeT108FromActiveBatches(p, outcome.activeBatches, outcome.aggregate, actorId),
+            () -> buildDataResponse(p, true)
+        );
+    }
+
+    private void ensureLegacySeededT108(String periodCode) {
+        if (batchLedgerService == null || periodCode == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, semester, school_year, threshold_violating_students, warned_students, warning_rate, file_name, notes, uploaded_by, batch_id " +
+                "FROM dbo.kpi_t108_academic_warning_data WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int viol = r.get("threshold_violating_students") instanceof Number ? ((Number) r.get("threshold_violating_students")).intValue() : 0;
+            int warn = r.get("warned_students") instanceof Number ? ((Number) r.get("warned_students")).intValue() : 0;
+            double rate = r.get("warning_rate") instanceof Number ? ((Number) r.get("warning_rate")).doubleValue() : 0.0;
+            String label = Objects.toString(r.get("semester"), "HK1") + " (" + Objects.toString(r.get("school_year"), "") + ")";
+            batchLedgerService.ensureLegacyRosterSeeded(
+                "T1.08", periodCode, label, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                Objects.toString(r.get("batch_id"), "LEGACY_T108_" + periodCode),
+                KpiShortFormController.ShortShape.RATIO, (double) warn, (double) viol, rate, 1,
+                "EXCEL_UPLOAD", Objects.toString(r.get("file_name"), null), Objects.toString(r.get("notes"), null),
+                r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null
+            );
+        } catch (Exception e) { log.debug("ensureLegacySeededT108 notice: {}", e.getMessage()); }
+    }
+
+    private void recomputeT108FromActiveBatches(String periodCode, List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            KpiBatchLedgerService.AggregateSnapshot agg, Integer actorId) {
+        jdbcTemplate.update("DELETE FROM dbo.kpi_t108_academic_warning_data WHERE period_code = ?", periodCode);
+        if (activeBatches == null || activeBatches.isEmpty()) {
+            if (kpiExtendService != null) { try { kpiExtendService.invalidateKpisWithAssignmentsCache(); } catch (Exception ignore) {} }
+            return;
+        }
+        int warned = agg != null && agg.numerator != null ? (int) Math.round(agg.numerator) : 0;
+        int violating = agg != null && agg.denominator != null ? (int) Math.round(agg.denominator) : 0;
+        double rate = violating == 0 ? 100.0 : (agg != null && agg.computedValue != null ? agg.computedValue : Math.round(((double) warned / violating) * 10000.0) / 100.0);
+        String[] target = resolveTargetTermAndYear(periodCode);
+        String sem = target[0];
+        String sy = target[1];
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        String fileSummary = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+        String note = activeBatches.size() > 1
+            ? String.format("Tổng hợp từ %d đợt: %s (%s) có %,d / %,d SV vi phạm ngưỡng được cảnh báo đúng hạn → Tỷ lệ T1.08: %.2f%%.",
+                activeBatches.size(), sem, sy, warned, violating, rate)
+            : (latest.notes != null ? latest.notes : "");
+        jdbcTemplate.update(
+            "INSERT INTO dbo.kpi_t108_academic_warning_data " +
+            "(period_code, semester, school_year, row_order, threshold_violating_students, warned_students, warning_rate, warning_deadline_note, validation_status, notes, file_name, uploaded_by, batch_id) " +
+            "VALUES (?, ?, ?, 1, ?, ?, ?, N'', N'OK', ?, ?, ?, ?)",
+            periodCode, sem, sy, violating, warned, BigDecimal.valueOf(rate), note, fileSummary, actorId, latest.batchId
+        );
+        syncToKpiDataPoints(periodCode, rate, activeBatches.size() > 1 ? note : String.format("[Từ tệp \"%s\"]: %s (%s) có %,d / %,d SV vi phạm ngưỡng được cảnh báo đúng hạn → Tỷ lệ T1.08: %.2f%%.", fileSummary, sem, sy, warned, violating, rate));
+        if (kpiExtendService != null) { try { kpiExtendService.invalidateKpisWithAssignmentsCache(); } catch (Exception ignore) {} }
     }
 
     private JSONObject buildDataResponse(String targetPeriod, boolean exactOnly) {
@@ -743,6 +901,11 @@ public class KpiT108Controller {
                 if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
                 if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
             }
+        }
+
+        if (batchLedgerService != null && targetPeriod != null && !targetPeriod.isEmpty()) {
+            ensureLegacySeededT108(targetPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(res, "T1.08", targetPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
         }
 
         return res;

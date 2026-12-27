@@ -21,7 +21,12 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.*;
@@ -90,20 +95,40 @@ class KpiT105ControllerTest {
             assertTrue(wb.getSheetName(0).contains("T1.05"));
             Row headerRow = sheet.getRow(3);
             assertNotNull(headerRow);
-            assertEquals(4, headerRow.getLastCellNum());
-            assertTrue(headerRow.getCell(2).getStringCellValue().contains("thôi học"));
-            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Tổng SV"));
-            assertNull(headerRow.getCell(4));
+            assertEquals(3, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(0).getStringCellValue().contains("Năm học"));
+            assertTrue(headerRow.getCell(1).getStringCellValue().contains("thôi học"));
+            assertTrue(headerRow.getCell(2).getStringCellValue().contains("Tổng SV"));
+            assertNull(headerRow.getCell(3));
 
             Row dataRow = sheet.getRow(4); // Excel row 5
             assertNotNull(dataRow);
-            assertEquals(1.0, dataRow.getCell(0).getNumericCellValue());
-            assertEquals("2024-2025", dataRow.getCell(1).getStringCellValue());
-            assertNull(dataRow.getCell(4));
+            assertEquals("2024-2025", dataRow.getCell(0).getStringCellValue());
+            assertNull(dataRow.getCell(3));
 
             // No extra school-year row at Excel row 6 (index 5)
             Row row6 = sheet.getRow(5);
-            assertTrue(row6 == null || row6.getCell(1) == null || row6.getCell(1).toString().trim().isEmpty());
+            assertTrue(row6 == null || row6.getCell(0) == null || row6.getCell(0).toString().trim().isEmpty());
+        }
+
+        // Guard against Apache POI inlineStr corruption (<c t="s"><v>...</v><is>...</is></c>)
+        String sheet1Xml = null;
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(bytes))) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if ("xl/worksheets/sheet1.xml".equals(entry.getName())) {
+                    sheet1Xml = new String(zis.readAllBytes(), StandardCharsets.UTF_8);
+                    break;
+                }
+            }
+        }
+        assertNotNull(sheet1Xml, "xl/worksheets/sheet1.xml must exist in T1.05 template");
+        Matcher cellMatcher = Pattern.compile("<c\\b([^>]*)>([\\s\\S]*?)</c>").matcher(sheet1Xml);
+        while (cellMatcher.find()) {
+            String cellBody = cellMatcher.group(2);
+            boolean hasV = Pattern.compile("<v\\b[^>]*>").matcher(cellBody).find();
+            boolean hasIs = Pattern.compile("<is\\b[^>]*>").matcher(cellBody).find();
+            assertFalse(hasV && hasIs, "Corrupt OOXML cell contains both <v> and <is>: " + cellMatcher.group(0));
         }
     }
 
@@ -121,11 +146,11 @@ class KpiT105ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheetAt(0);
             Row row = sheet.getRow(4); // Excel row 5 (single row stamped with 2025-2026)
-            assertEquals("2025-2026", row.getCell(1).getStringCellValue());
+            assertEquals("2025-2026", row.getCell(0).getStringCellValue());
+            if (row.getCell(1) == null) row.createCell(1);
             if (row.getCell(2) == null) row.createCell(2);
-            if (row.getCell(3) == null) row.createCell(3);
-            row.getCell(2).setCellValue(450);   // dropout / suspended
-            row.getCell(3).setCellValue(15000); // initial -> 3.00%
+            row.getCell(1).setCellValue(450);   // dropout / suspended
+            row.getCell(2).setCellValue(15000); // initial -> 3.00%
             wb.write(out);
             filledBytes = out.toByteArray();
         }

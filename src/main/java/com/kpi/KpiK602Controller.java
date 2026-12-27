@@ -15,6 +15,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.*;
@@ -37,6 +38,9 @@ public class KpiK602Controller {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -209,9 +213,21 @@ public class KpiK602Controller {
     @PostMapping("/upload")
     public ResponseEntity<String> uploadBenchmarkingData(
             @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "period_code", defaultValue = "SCHOOLYEAR_2025-2026") String periodCode,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "period_code", required = false) String periodCodeParam,
+            @RequestParam(value = "period", required = false) String periodParam,
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
 
+        String periodCode = (periodParam != null && !periodParam.isBlank())
+                ? periodParam
+                : (periodCodeParam != null && !periodCodeParam.isBlank() ? periodCodeParam : "SCHOOLYEAR_2025-2026");
         JSONObject result = new JSONObject();
 
         if (file == null || file.isEmpty()) {
@@ -220,22 +236,26 @@ public class KpiK602Controller {
             return ResponseEntity.badRequest().body(result.toString());
         }
 
-        try (InputStream is = file.getInputStream();
+        byte[] fileBytes;
+        try {
+            fileBytes = file.getBytes();
+        } catch (Exception e) {
+            result.put("status", "ERROR");
+            result.put("message", "Khong the doc tep tai len: " + e.getMessage());
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        try (InputStream is = new ByteArrayInputStream(fileBytes);
              Workbook workbook = WorkbookFactory.create(is)) {
 
             Sheet sheet = workbook.getSheet("Danh sach CTDT");
             if (sheet == null) sheet = workbook.getSheetAt(0);
 
             DataFormatter formatter = new DataFormatter();
-            UUID batchId = UUID.randomUUID();
             String normalizedPeriod = normalizePeriod(periodCode);
+            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : "mau_k602_doi_sanh_ctdt.xlsx";
 
-            // Delete previous batch for this period
-            jdbcTemplate.update(
-                "DELETE FROM kpi_k602_benchmarking_data WHERE period_code = ? OR period_code = ?",
-                normalizedPeriod, periodCode
-            );
-
+            List<K602Row> parsedRows = new ArrayList<>();
             int totalRows = 0;
             int benchmarkedCount = 0;
             int qsAsiaCount = 0;
@@ -278,18 +298,12 @@ public class KpiK602Controller {
                     }
                 }
 
-                jdbcTemplate.update(
-                    "INSERT INTO kpi_k602_benchmarking_data " +
-                    "(period_code, program_id, program_name, program_code, benchmark_standard, uploaded_by, batch_id) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    normalizedPeriod,
-                    programId,
-                    programName.isEmpty() ? programCode : programName,
-                    programCode.isEmpty() ? null : programCode,
-                    benchStd,
-                    uploadedBy,
-                    batchId.toString()
-                );
+                K602Row rec = new K602Row();
+                rec.programId = programId;
+                rec.programCode = programCode.isEmpty() ? null : programCode;
+                rec.programName = programName.isEmpty() ? programCode : programName;
+                rec.benchmarkStandard = benchStd;
+                parsedRows.add(rec);
 
                 totalRows++;
                 if (benchStd != null) {
@@ -308,9 +322,72 @@ public class KpiK602Controller {
                 }
             }
 
-            double ratio = totalRows > 0
-                ? Math.round((benchmarkedCount * 100.0 / totalRows) * 100.0) / 100.0
-                : 0.0;
+            if (totalRows == 0) {
+                result.put("status", "ERROR");
+                result.put("message", "Không tìm thấy dòng chương trình đào tạo hợp lệ nào trong tệp Excel K6.02.");
+                return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            double ratio = Math.round((benchmarkedCount * 100.0 / totalRows) * 100.0) / 100.0;
+
+            if (batchLedgerService != null) {
+                final int fTotal = totalRows;
+                final int fBench = benchmarkedCount;
+                final String fPeriod = normalizedPeriod;
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = "K6.02";
+                incoming.periodCode = normalizedPeriod;
+                incoming.reportPeriodLabel = normalizedPeriod;
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+                incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+                incoming.numerator = (double) fBench;
+                incoming.denominator = (double) fTotal;
+                incoming.sharedDenominator = false;
+                incoming.computedValue = ratio;
+                incoming.rowCount = fTotal;
+                incoming.sourceMode = "EXCEL_UPLOAD";
+                incoming.batchLabel = batchLabel;
+                incoming.sourceOrgId = sourceOrgId;
+                incoming.sourceOrgName = sourceOrgName;
+                incoming.fileName = originalFilename;
+                incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+                incoming.uploadedBy = uploadedBy;
+                incoming.uploadedByName = uploadedByName;
+
+                return batchLedgerService.executeSummaryMultiBatchUpload(
+                    incoming, KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    dryRun, confirmWarnings, "%", () -> ensureLegacySeededK602(fPeriod),
+                    committed -> {
+                        String newBatchId = committed.createdBatch.batchId;
+                        for (K602Row rec : parsedRows) {
+                            jdbcTemplate.update(
+                                "INSERT INTO kpi_k602_benchmarking_data " +
+                                "(period_code, program_id, program_name, program_code, benchmark_standard, uploaded_by, batch_id) " +
+                                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                fPeriod, rec.programId, rec.programName, rec.programCode,
+                                rec.benchmarkStandard, uploadedBy, newBatchId
+                            );
+                        }
+                    },
+                    () -> buildK602DataResponse(fPeriod));
+            }
+
+            UUID batchId = UUID.randomUUID();
+            // Delete previous batch for this period
+            jdbcTemplate.update(
+                "DELETE FROM kpi_k602_benchmarking_data WHERE period_code = ? OR period_code = ?",
+                normalizedPeriod, periodCode
+            );
+
+            for (K602Row rec : parsedRows) {
+                jdbcTemplate.update(
+                    "INSERT INTO kpi_k602_benchmarking_data " +
+                    "(period_code, program_id, program_name, program_code, benchmark_standard, uploaded_by, batch_id) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    normalizedPeriod, rec.programId, rec.programName, rec.programCode,
+                    rec.benchmarkStandard, uploadedBy, batchId.toString()
+                );
+            }
 
             result.put("status", "SUCCESS");
             result.put("period_code", normalizedPeriod);
@@ -334,6 +411,78 @@ public class KpiK602Controller {
         }
     }
 
+    private static class K602Row {
+        Long programId;
+        String programCode;
+        String programName;
+        String benchmarkStandard;
+    }
+
+    @DeleteMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteData(
+            @RequestParam(value = "period", defaultValue = "SCHOOLYEAR_2025-2026") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        String normalizedPeriod = normalizePeriod(period);
+        if (batchLedgerService != null) {
+            return batchLedgerService.executeDeleteAllBatches("K6.02", normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, actorId, actorName, () -> ensureLegacySeededK602(normalizedPeriod),
+                () -> {}, () -> buildK602DataResponse(normalizedPeriod));
+        }
+        int deleted = jdbcTemplate.update("DELETE FROM kpi_k602_benchmarking_data WHERE period_code = ? OR period_code = ?", normalizedPeriod, period);
+        return ResponseEntity.ok(new JSONObject().put("status", "SUCCESS").put("deleted", deleted).toString());
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchK602(@PathVariable("batchId") String batchId, @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId, @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(period);
+        return batchLedgerService.executeDeleteSingleBatch("K6.02", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+            KpiShortFormController.ShortShape.RATIO, batchId, actorId, actorName, () -> ensureLegacySeededK602(p),
+            outcome -> {}, () -> buildK602DataResponse(p));
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchK602(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null);
+        return batchLedgerService.executeRenameBatch("K6.02", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildK602DataResponse(p));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchK602(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null);
+        return batchLedgerService.executeRestoreBatch("K6.02", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+            KpiShortFormController.ShortShape.RATIO, body, outcome -> {}, () -> buildK602DataResponse(p));
+    }
+
+    private void ensureLegacySeededK602(String normalizedPeriod) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT benchmark_standard, batch_id, uploaded_by FROM kpi_k602_benchmarking_data WHERE period_code = ?",
+                normalizedPeriod);
+            if (rows.isEmpty()) return;
+            int total = rows.size();
+            int bench = 0;
+            String batchId = null;
+            Integer uploadedBy = null;
+            for (Map<String, Object> r : rows) {
+                String b = r.get("benchmark_standard") != null ? r.get("benchmark_standard").toString().trim() : "";
+                if (!b.isEmpty()) bench++;
+                if (batchId == null && r.get("batch_id") != null) batchId = r.get("batch_id").toString();
+                if (uploadedBy == null && r.get("uploaded_by") instanceof Number) uploadedBy = ((Number) r.get("uploaded_by")).intValue();
+            }
+            double ratio = total > 0 ? Math.round((bench * 100.0 / total) * 100.0) / 100.0 : 0.0;
+            batchLedgerService.ensureLegacyRosterSeeded("K6.02", normalizedPeriod, normalizedPeriod,
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId != null ? batchId : ("LEGACY_K602_" + normalizedPeriod),
+                KpiShortFormController.ShortShape.RATIO, (double) bench, (double) total, ratio, total,
+                "EXCEL_UPLOAD", null, null, uploadedBy);
+        } catch (Exception e) { log.debug("ensureLegacySeededK602 notice: {}", e.getMessage()); }
+    }
+
     // -------------------------------------------------------------------------
     // 3. GET /kpi/k602/data?period=SCHOOLYEAR_2025-2026
     // -------------------------------------------------------------------------
@@ -341,62 +490,89 @@ public class KpiK602Controller {
     public ResponseEntity<String> getBenchmarkingData(
             @RequestParam(value = "period", defaultValue = "SCHOOLYEAR_2025-2026") String period) {
 
-        JSONObject result = new JSONObject();
         try {
             String normalizedPeriod = normalizePeriod(period);
-
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT id, program_id, program_name, program_code, benchmark_standard, uploaded_at " +
-                "FROM kpi_k602_benchmarking_data WHERE period_code = ? OR period_code = ? " +
-                "ORDER BY program_code, program_name",
-                normalizedPeriod, period
-            );
-
-            int total = rows.size();
-            int benchmarked = 0;
-            int qsAsia = 0;
-            int other = 0;
-
-            JSONArray arr = new JSONArray();
-            for (Map<String, Object> row : rows) {
-                JSONObject obj = new JSONObject();
-                obj.put("id", row.get("id"));
-                obj.put("programId", row.get("program_id"));
-                obj.put("programName", row.get("program_name") != null ? row.get("program_name").toString() : "");
-                obj.put("programCode", row.get("program_code") != null ? row.get("program_code").toString() : "");
-                String benchStd = row.get("benchmark_standard") != null ? row.get("benchmark_standard").toString().trim() : "";
-                obj.put("benchmarkStandard", benchStd);
-                if (!benchStd.isEmpty()) {
-                    benchmarked++;
-                    String upper = benchStd.toUpperCase();
-                    if (upper.contains("QS")) qsAsia++;
-                    if (hasOtherStandard(benchStd)) other++;
-                }
-                obj.put("uploadedAt", row.get("uploaded_at") != null ? row.get("uploaded_at").toString() : "");
-                arr.put(obj);
-            }
-
-            double ratio = total > 0 ? Math.round((benchmarked * 100.0 / total) * 100.0) / 100.0 : 0.0;
-
+            JSONObject result = buildK602DataResponse(normalizedPeriod);
             result.put("status", "SUCCESS");
-            result.put("period_code", normalizedPeriod);
-            result.put("total", total);
-            result.put("benchmarked", benchmarked);
-            result.put("not_benchmarked", total - benchmarked);
-            result.put("qs_asia_count", qsAsia);
-            result.put("other_count", other);
-            result.put("ratio", ratio);
-            result.put("count", total);
-            result.put("rows", arr);
-            result.put("data", arr);
             return ResponseEntity.ok(result.toString());
-
         } catch (Exception e) {
             log.error("Error fetching K6.02 data for period {}", period, e);
+            JSONObject result = new JSONObject();
             result.put("status", "ERROR");
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
+    }
+
+    private JSONObject buildK602DataResponse(String normalizedPeriod) {
+        JSONObject result = new JSONObject();
+        List<Map<String, Object>> rows;
+        if (batchLedgerService != null) {
+            ensureLegacySeededK602(normalizedPeriod);
+            List<KpiBatchLedgerService.BatchRecord> active = batchLedgerService.listBatches(
+                "K6.02", normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false);
+            if (!active.isEmpty()) {
+                String activeBatchId = active.get(active.size() - 1).batchId;
+                rows = jdbcTemplate.queryForList(
+                    "SELECT id, program_id, program_name, program_code, benchmark_standard, uploaded_at " +
+                    "FROM kpi_k602_benchmarking_data WHERE period_code = ? AND batch_id = ? " +
+                    "ORDER BY program_code, program_name",
+                    normalizedPeriod, activeBatchId
+                );
+            } else {
+                rows = Collections.emptyList();
+            }
+        } else {
+            rows = jdbcTemplate.queryForList(
+                "SELECT id, program_id, program_name, program_code, benchmark_standard, uploaded_at " +
+                "FROM kpi_k602_benchmarking_data WHERE period_code = ? " +
+                "ORDER BY program_code, program_name",
+                normalizedPeriod
+            );
+        }
+
+        int total = rows.size();
+        int benchmarked = 0;
+        int qsAsia = 0;
+        int other = 0;
+
+        JSONArray arr = new JSONArray();
+        for (Map<String, Object> row : rows) {
+            JSONObject obj = new JSONObject();
+            obj.put("id", row.get("id"));
+            obj.put("programId", row.get("program_id"));
+            obj.put("programName", row.get("program_name") != null ? row.get("program_name").toString() : "");
+            obj.put("programCode", row.get("program_code") != null ? row.get("program_code").toString() : "");
+            String benchStd = row.get("benchmark_standard") != null ? row.get("benchmark_standard").toString().trim() : "";
+            obj.put("benchmarkStandard", benchStd);
+            if (!benchStd.isEmpty()) {
+                benchmarked++;
+                String upper = benchStd.toUpperCase();
+                if (upper.contains("QS")) qsAsia++;
+                if (hasOtherStandard(benchStd)) other++;
+            }
+            obj.put("uploadedAt", row.get("uploaded_at") != null ? row.get("uploaded_at").toString() : "");
+            arr.put(obj);
+        }
+
+        double ratio = total > 0 ? Math.round((benchmarked * 100.0 / total) * 100.0) / 100.0 : 0.0;
+
+        result.put("period_code", normalizedPeriod);
+        result.put("total", total);
+        result.put("benchmarked", benchmarked);
+        result.put("not_benchmarked", total - benchmarked);
+        result.put("qs_asia_count", qsAsia);
+        result.put("other_count", other);
+        result.put("ratio", ratio);
+        result.put("active_rate", total > 0 ? ratio : JSONObject.NULL);
+        result.put("count", total);
+        result.put("rows", arr);
+        result.put("data", arr);
+
+        if (batchLedgerService != null) {
+            batchLedgerService.appendBatchFieldsToDataResponse(result, "K6.02", normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+        }
+        return result;
     }
 
     // -------------------------------------------------------------------------

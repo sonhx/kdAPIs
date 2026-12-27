@@ -54,6 +54,9 @@ public class KpiT110Controller {
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
 
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
+
     @PostConstruct
     public void initTable() {
         // Tables dbo.kpi_t110_award_summary and dbo.kpi_t110_award_details are managed via migration V79.
@@ -140,8 +143,8 @@ public class KpiT110Controller {
             Sheet dataSheet = wb.getNumberOfSheets() > 0 ? wb.getSheetAt(0) : null;
             if (dataSheet != null) {
                 int headerRowIdx = -1;
-                int colStt = 0;
-                int colYear = 1;
+                int colStt = -1;
+                int colYear = 0;
                 for (int r = 0; r <= Math.min(12, dataSheet.getLastRowNum()); r++) {
                     Row row = dataSheet.getRow(r);
                     if (row == null) continue;
@@ -172,13 +175,15 @@ public class KpiT110Controller {
                 Row dataRow = dataSheet.getRow(dataRowIdx);
                 if (dataRow == null) dataRow = dataSheet.createRow(dataRowIdx);
 
-                Cell sttCell = dataRow.getCell(colStt);
-                if (sttCell == null) sttCell = dataRow.createCell(colStt);
-                sttCell.setCellValue(1);
+                if (colStt >= 0 && colStt != colYear) {
+                    Cell sttCell = dataRow.getCell(colStt);
+                    if (sttCell == null) sttCell = dataRow.createCell(colStt);
+                    KpiTemplateProfileHelper.setCellNumericSafely(sttCell, 1);
+                }
 
                 Cell yearCell = dataRow.getCell(colYear);
                 if (yearCell == null) yearCell = dataRow.createCell(colYear);
-                yearCell.setCellValue(targetSchoolYear);
+                KpiTemplateProfileHelper.setCellStringSafely(yearCell, targetSchoolYear);
 
                 for (int i = dataSheet.getNumMergedRegions() - 1; i >= 0; i--) {
                     CellRangeAddress region = dataSheet.getMergedRegion(i);
@@ -251,7 +256,16 @@ public class KpiT110Controller {
     public ResponseEntity<String> uploadAwardData(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "shared_denominator", defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", defaultValue = "false") boolean confirmWarnings) {
 
         JSONObject result = new JSONObject();
 
@@ -264,136 +278,130 @@ public class KpiT110Controller {
         String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
         String batchId = UUID.randomUUID().toString();
 
-        try (InputStream is = file.getInputStream();
-             Workbook workbook = WorkbookFactory.create(is)) {
-
-            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
-            Sheet summarySheet = workbook.getNumberOfSheets() > 0 ? workbook.getSheetAt(0) : null;
-
-            if (summarySheet == null) {
-                result.put("status", "ERROR");
-                result.put("message", "Tệp Excel không chứa sheet dữ liệu hợp lệ.");
-                return ResponseEntity.badRequest().body(result.toString());
-            }
-
-            // Locate header row in Sheet 1 (contains "Năm học")
-            int headerRowIdx = -1;
-            int colStt = 0;
-            int colYear = -1;
-            int colAwardStudents = -1;
-            int colTotalStudents = -1;
-            int colNotes = -1;
-
-            for (int r = 0; r <= Math.min(15, summarySheet.getLastRowNum()); r++) {
-                Row row = summarySheet.getRow(r);
-                if (row == null) continue;
-                int foundYear = -1;
-                for (int c = 0; c < row.getLastCellNum(); c++) {
-                    String val = normalizeText(getCellString(row.getCell(c), evaluator));
-                    if (val.contains("nam hoc")) {
-                        foundYear = c;
-                        break;
-                    }
-                }
-                if (foundYear >= 0) {
-                    headerRowIdx = r;
-                    colYear = foundYear;
-                    for (int c = 0; c < row.getLastCellNum(); c++) {
-                        String val = normalizeText(getCellString(row.getCell(c), evaluator));
-                        if (val.isEmpty()) continue;
-                        if (val.equals("stt")) {
-                            colStt = c;
-                        } else if (val.contains("ty le") || val.contains("%")) {
-                            // Never confuse the calculated rate column with Số SV đạt giải
-                            continue;
-                        } else if (val.contains("sv dat giai") || val.contains("sinh vien dat giai") || val.contains("tu so")) {
-                            colAwardStudents = c;
-                        } else if (val.contains("tong sv") || val.contains("tong so sv") || val.contains("mau so")) {
-                            colTotalStudents = c;
-                        } else if (val.contains("ghi chu")) {
-                            colNotes = c;
-                        }
-                    }
-                    break;
-                }
-            }
-
-            if (headerRowIdx < 0) {
-                headerRowIdx = 3; // Fallback row 4 (0-based 3)
-            }
-            if (colYear < 0) {
-                colYear = 1;
-            }
-            if (colAwardStudents < 0) {
-                colAwardStudents = 2;
-            }
-            if (colTotalStudents < 0) {
-                colTotalStudents = 3;
-            }
-
+        try {
+            byte[] fileBytes = file.getBytes();
             List<AwardSummaryRow> parsedSummaries = new ArrayList<>();
             List<String> validationErrors = new ArrayList<>();
 
-            for (int r = headerRowIdx + 1; r <= summarySheet.getLastRowNum(); r++) {
-                Row row = summarySheet.getRow(r);
-                if (row == null) continue;
+            try (InputStream is = new ByteArrayInputStream(fileBytes);
+                 Workbook workbook = WorkbookFactory.create(is)) {
 
-                String yearRaw = getCellString(row.getCell(colYear), evaluator);
-                String sttRaw = getCellString(row.getCell(colStt), evaluator);
-                String sttNorm = normalizeText(sttRaw);
-                String yearNorm = normalizeText(yearRaw);
-                if (sttNorm.startsWith("ghi chu") || yearNorm.startsWith("ghi chu")
-                        || sttNorm.startsWith("luu y") || yearNorm.startsWith("luu y")) {
-                    break;
+                FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+                Sheet summarySheet = workbook.getNumberOfSheets() > 0 ? workbook.getSheetAt(0) : null;
+
+                if (summarySheet == null) {
+                    result.put("status", "ERROR");
+                    result.put("message", "Tệp Excel không chứa sheet dữ liệu hợp lệ.");
+                    return ResponseEntity.badRequest().body(result.toString());
                 }
 
-                String schoolYear = normalizeSchoolYear(yearRaw);
-                if (schoolYear == null) continue;
+                // Locate header row in Sheet 1 (contains "Năm học")
+                int headerRowIdx = -1;
+                int colStt = 0;
+                int colYear = -1;
+                int colAwardStudents = -1;
+                int colTotalStudents = -1;
+                int colNotes = -1;
 
-                String totalSvStr = getCellString(row.getCell(colTotalStudents), evaluator);
-                String awardSvStr = getCellString(row.getCell(colAwardStudents), evaluator);
-
-                if (totalSvStr.isEmpty() && awardSvStr.isEmpty()) {
-                    continue;
+                for (int r = 0; r <= Math.min(15, summarySheet.getLastRowNum()); r++) {
+                    Row row = summarySheet.getRow(r);
+                    if (row == null) continue;
+                    int foundYear = -1;
+                    for (int c = 0; c < row.getLastCellNum(); c++) {
+                        String val = normalizeText(getCellString(row.getCell(c), evaluator));
+                        if (val.contains("nam hoc")) {
+                            foundYear = c;
+                            break;
+                        }
+                    }
+                    if (foundYear >= 0) {
+                        headerRowIdx = r;
+                        colYear = foundYear;
+                        for (int c = 0; c < row.getLastCellNum(); c++) {
+                            String val = normalizeText(getCellString(row.getCell(c), evaluator));
+                            if (val.isEmpty()) continue;
+                            if (val.equals("stt")) {
+                                colStt = c;
+                            } else if (val.contains("ty le") || val.contains("%")) {
+                                continue;
+                            } else if (val.contains("sv dat giai") || val.contains("sinh vien dat giai") || val.contains("tu so")) {
+                                colAwardStudents = c;
+                            } else if (val.contains("tong sv") || val.contains("tong so sv") || val.contains("mau so")) {
+                                colTotalStudents = c;
+                            } else if (val.contains("ghi chu")) {
+                                colNotes = c;
+                            }
+                        }
+                        break;
+                    }
                 }
 
-                Integer totalSvVal = parseNonNegativeInt(row.getCell(colTotalStudents), evaluator);
-                if (totalSvVal == null || totalSvVal <= 0) {
-                    validationErrors.add("Năm học " + schoolYear + ": Tổng SV toàn trường (mẫu số) phải là số nguyên dương (> 0).");
-                    continue;
+                if (headerRowIdx < 0) headerRowIdx = 3;
+                if (colYear < 0) colYear = 1;
+                if (colAwardStudents < 0) colAwardStudents = 2;
+                if (colTotalStudents < 0) colTotalStudents = 3;
+
+                for (int r = headerRowIdx + 1; r <= summarySheet.getLastRowNum(); r++) {
+                    Row row = summarySheet.getRow(r);
+                    if (row == null) continue;
+
+                    String yearRaw = getCellString(row.getCell(colYear), evaluator);
+                    String sttRaw = getCellString(row.getCell(colStt), evaluator);
+                    String sttNorm = normalizeText(sttRaw);
+                    String yearNorm = normalizeText(yearRaw);
+                    if (sttNorm.startsWith("ghi chu") || yearNorm.startsWith("ghi chu")
+                            || sttNorm.startsWith("luu y") || yearNorm.startsWith("luu y")) {
+                        break;
+                    }
+
+                    String schoolYear = normalizeSchoolYear(yearRaw);
+                    if (schoolYear == null) continue;
+
+                    String totalSvStr = getCellString(row.getCell(colTotalStudents), evaluator);
+                    String awardSvStr = getCellString(row.getCell(colAwardStudents), evaluator);
+
+                    if (totalSvStr.isEmpty() && awardSvStr.isEmpty()) {
+                        continue;
+                    }
+
+                    Integer totalSvVal = parseNonNegativeInt(row.getCell(colTotalStudents), evaluator);
+                    if (totalSvVal == null || totalSvVal <= 0) {
+                        validationErrors.add("Năm học " + schoolYear + ": Tổng SV toàn trường (mẫu số) phải là số nguyên dương (> 0).");
+                        continue;
+                    }
+
+                    Integer awardSvVal = awardSvStr.isEmpty() ? null : parseNonNegativeInt(row.getCell(colAwardStudents), evaluator);
+                    if (awardSvVal == null) {
+                        validationErrors.add("Năm học " + schoolYear + ": Số SV đạt giải không hợp lệ hoặc bị bỏ trống.");
+                        continue;
+                    }
+
+                    if (awardSvVal > totalSvVal) {
+                        validationErrors.add("Năm học " + schoolYear + ": Số SV đạt giải (" + awardSvVal + ") vượt quá Tổng SV toàn trường (" + totalSvVal + ").");
+                        continue;
+                    }
+
+                    double rate = Math.round(((double) awardSvVal / totalSvVal) * 10000.0) / 100.0;
+                    Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
+                    String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
+
+                    AwardSummaryRow sr = new AwardSummaryRow();
+                    sr.rowOrder = sttVal != null ? sttVal : 1;
+                    sr.schoolYear = schoolYear;
+                    sr.periodCode = "SCHOOLYEAR_" + schoolYear;
+                    sr.totalStudents = totalSvVal;
+                    sr.awardWinningStudents = awardSvVal;
+                    sr.totalAwards = 0;
+                    sr.internationalAwards = 0;
+                    sr.nationalAwards = 0;
+                    sr.universityAwards = 0;
+                    sr.awardRate = rate;
+                    sr.validationStatus = "OK";
+                    sr.notes = notes;
+                    sr.fileName = originalFilename;
+                    sr.batchId = batchId;
+                    parsedSummaries.add(sr);
                 }
-
-                Integer awardSvVal = awardSvStr.isEmpty() ? null : parseNonNegativeInt(row.getCell(colAwardStudents), evaluator);
-                if (awardSvVal == null) {
-                    validationErrors.add("Năm học " + schoolYear + ": Số SV đạt giải không hợp lệ hoặc bị bỏ trống.");
-                    continue;
-                }
-
-                if (awardSvVal > totalSvVal) {
-                    validationErrors.add("Năm học " + schoolYear + ": Số SV đạt giải (" + awardSvVal + ") vượt quá Tổng SV toàn trường (" + totalSvVal + ").");
-                    continue;
-                }
-
-                double rate = Math.round(((double) awardSvVal / totalSvVal) * 10000.0) / 100.0;
-                Integer sttVal = parseNonNegativeInt(row.getCell(colStt), evaluator);
-                String notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
-
-                AwardSummaryRow sr = new AwardSummaryRow();
-                sr.rowOrder = sttVal != null ? sttVal : 1;
-                sr.schoolYear = schoolYear;
-                sr.periodCode = "SCHOOLYEAR_" + schoolYear;
-                sr.totalStudents = totalSvVal;
-                sr.awardWinningStudents = awardSvVal;
-                sr.totalAwards = 0;
-                sr.internationalAwards = 0;
-                sr.nationalAwards = 0;
-                sr.universityAwards = 0;
-                sr.awardRate = rate;
-                sr.validationStatus = "OK";
-                sr.notes = notes;
-                sr.fileName = originalFilename;
-                sr.batchId = batchId;
-                parsedSummaries.add(sr);
             }
 
             if (!validationErrors.isEmpty()) {
@@ -426,8 +434,17 @@ public class KpiT110Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            // Persist single summary row (replace per school_year)
             AwardSummaryRow sr = parsedSummaries.get(0);
+
+            if (batchLedgerService != null) {
+                return handleMultiBatchUploadT110(
+                        sr, fileBytes, originalFilename, uploadedBy, uploadedByName,
+                        KpiBatchLedgerService.UploadMode.parse(uploadModeParam),
+                        targetBatchId, batchLabel, sourceOrgId, sourceOrgName,
+                        sharedDenominator, dryRun, confirmWarnings
+                );
+            }
+
             jdbcTemplate.update("DELETE FROM dbo.kpi_t110_award_summary WHERE school_year = ?", sr.schoolYear);
             jdbcTemplate.update("DELETE FROM dbo.kpi_t110_award_details WHERE school_year = ?", sr.schoolYear);
 
@@ -495,6 +512,292 @@ public class KpiT110Controller {
             result.put("message", "Lỗi đọc tệp Excel: " + e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3b. V109 Multi-Batch Lifecycle Endpoints (DELETE / PATCH / RESTORE)
+    // -------------------------------------------------------------------------
+    @DeleteMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteAllT110(
+            @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        String pCode = normalizePeriod(period, null);
+        String sy = normalizeSchoolYear(pCode);
+        if (batchLedgerService != null) {
+            if (batchLedgerService.isPeriodApproved("T1.10", pCode)) {
+                return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.10", pCode);
+            }
+            ensureLegacySeededT110(pCode);
+            batchLedgerService.deleteAllBatches(
+                    "T1.10", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    KpiShortFormController.ShortShape.RATIO, actorId, actorName,
+                    "Xóa toàn bộ các đợt dữ liệu T1.10 trong kỳ"
+            );
+        }
+        if (sy != null) {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_t110_award_summary WHERE school_year = ? OR period_code = ?", sy, pCode);
+        } else {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_t110_award_summary WHERE period_code = ?", pCode);
+        }
+        JSONObject res = buildDataResponse(pCode);
+        res.put("status", "SUCCESS");
+        res.put("message", "Đã xóa toàn bộ các đợt dữ liệu KPI T1.10 (có thể khôi phục từ Lịch sử).");
+        return ResponseEntity.ok(res.toString());
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchT110(
+            @PathVariable("batchId") String batchId,
+            @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String pCode = normalizePeriod(period, null);
+        if (batchLedgerService.isPeriodApproved("T1.10", pCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.10", pCode);
+        }
+        ensureLegacySeededT110(pCode);
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.deleteBatch(
+                "T1.10", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, batchId, actorId, actorName, null
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        recomputeSummaryFromActiveBatchesT110(pCode, outcome.activeBatches, outcome.aggregate, actorId);
+        JSONObject res = buildDataResponse(pCode);
+        res.put("status", "SUCCESS");
+        res.put("operation_id", outcome.operationId);
+        res.put("message", outcome.activeBatches.isEmpty()
+                ? "Đã xóa đợt cuối cùng của KPI T1.10."
+                : "Đã xóa đợt dữ liệu và tự động tính lại tỷ lệ T1.10 từ " + outcome.activeBatches.size() + " đợt còn lại.");
+        return ResponseEntity.ok(res.toString());
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchT110(
+            @PathVariable("batchId") String batchId,
+            @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String pCode = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        String label = body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")) : null;
+        String notes = body != null && body.get("notes") != null ? String.valueOf(body.get("notes")) : null;
+        boolean ok = batchLedgerService.updateBatchMetadata("T1.10", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, label, notes);
+        if (!ok) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", "Không tìm thấy đợt dữ liệu.").toString());
+        }
+        JSONObject res = buildDataResponse(pCode);
+        res.put("status", "SUCCESS");
+        return ResponseEntity.ok(res.toString());
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchT110(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String pCode = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        if (batchLedgerService.isPeriodApproved("T1.10", pCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.10", pCode);
+        }
+        String opId = body != null && body.get("operation_id") != null ? String.valueOf(body.get("operation_id")) : null;
+        String batchId = body != null && body.get("batch_id") != null ? String.valueOf(body.get("batch_id")) : null;
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")) : null;
+
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.restoreBatchOrOperation(
+                "T1.10", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, opId, batchId, actorId, actorName
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        recomputeSummaryFromActiveBatchesT110(pCode, outcome.activeBatches, outcome.aggregate, actorId);
+        JSONObject res = buildDataResponse(pCode);
+        res.put("status", "SUCCESS");
+        res.put("operation_id", outcome.operationId);
+        res.put("message", "Đã khôi phục thành công dữ liệu T1.10 từ lịch sử.");
+        return ResponseEntity.ok(res.toString());
+    }
+
+    private ResponseEntity<String> handleMultiBatchUploadT110(
+            AwardSummaryRow sr,
+            byte[] fileBytes,
+            String originalFilename,
+            Integer uploadedBy,
+            String uploadedByName,
+            KpiBatchLedgerService.UploadMode requestedMode,
+            String targetBatchId,
+            String batchLabel,
+            String sourceOrgId,
+            String sourceOrgName,
+            boolean sharedDenominator,
+            boolean dryRun,
+            boolean confirmWarnings) {
+
+        String pCode = sr.periodCode;
+        if (!dryRun && batchLedgerService.isPeriodApproved("T1.10", pCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.10", pCode);
+        }
+
+        ensureLegacySeededT110(pCode);
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = batchLedgerService.listBatches(
+                "T1.10", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false
+        );
+
+        KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+        incoming.kpiCode = "T1.10";
+        incoming.periodCode = pCode;
+        incoming.reportPeriodLabel = sr.schoolYear;
+        incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+        incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+        incoming.numerator = (double) sr.awardWinningStudents;
+        incoming.denominator = (double) sr.totalStudents;
+        incoming.sharedDenominator = sharedDenominator;
+        incoming.computedValue = sr.awardRate;
+        incoming.rowCount = 1;
+        incoming.sourceMode = "EXCEL_UPLOAD";
+        incoming.batchLabel = batchLabel;
+        incoming.sourceOrgId = sourceOrgId;
+        incoming.sourceOrgName = sourceOrgName;
+        incoming.fileName = originalFilename;
+        incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+        incoming.notes = sr.notes;
+        incoming.uploadedBy = uploadedBy;
+        incoming.uploadedByName = uploadedByName;
+
+        KpiBatchLedgerService.PreviewReport preview = batchLedgerService.evaluatePreview(
+                incoming, requestedMode, targetBatchId, activeBatches
+        );
+
+        if (dryRun) {
+            return KpiBatchLedgerService.buildPreviewResponse(
+                    "T1.10", pCode, sr.schoolYear, "%",
+                    batchLedgerService.isPeriodApproved("T1.10", pCode), preview
+            );
+        }
+        if (preview.requiresModeSelection) {
+            return KpiBatchLedgerService.buildModeRequiredResponse(pCode, activeBatches.size(), preview);
+        }
+        if (preview.hasHardErrors()) {
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", preview.hardErrors.get(0).message);
+            err.put("preview", KpiBatchLedgerService.previewToJson(preview));
+            return ResponseEntity.badRequest().body(err.toString());
+        }
+        if (preview.hasWarnings() && !confirmWarnings) {
+            return KpiBatchLedgerService.buildWarningsConflictResponse(pCode, preview);
+        }
+
+        List<String> ackCodes = new ArrayList<>();
+        for (KpiBatchLedgerService.GuardrailIssue w : preview.warnings) ackCodes.add(w.code);
+        KpiBatchLedgerService.CommitOutcome committed = batchLedgerService.commitBatch(
+                incoming, preview.effectiveMode, targetBatchId, ackCodes
+        );
+
+        recomputeSummaryFromActiveBatchesT110(pCode, committed.activeBatches, committed.aggregate, uploadedBy);
+
+        if (kpiExtendService != null) {
+            try {
+                kpiExtendService.invalidateKpisWithAssignmentsCache();
+            } catch (Exception ignore) {}
+        }
+
+        JSONObject responsePayload = buildDataResponse(pCode);
+        responsePayload.put("status", "SUCCESS");
+        responsePayload.put("operation_id", committed.operationId);
+        responsePayload.put("upload_mode", committed.uploadMode.name());
+        responsePayload.put("active_batch_count", committed.activeBatches.size());
+        responsePayload.put("uploaded_count", 1);
+        responsePayload.put("detail_count", 0);
+        responsePayload.put("batch_id", committed.createdBatch.batchId);
+        responsePayload.put("file_name", originalFilename);
+        responsePayload.put("message", committed.activeBatches.size() > 1
+                ? String.format("Đã cập nhật Đợt #%d cho KPI T1.10 (tổng hợp %d đợt = %.2f%%).",
+                    committed.createdBatch.batchNo, committed.activeBatches.size(), committed.aggregate.computedValue)
+                : "Tải lên và đồng bộ dữ liệu KPI T1.10 thành công cho năm học " + sr.schoolYear + ".");
+        return ResponseEntity.ok(responsePayload.toString());
+    }
+
+    private void ensureLegacySeededT110(String periodCode) {
+        if (batchLedgerService == null) return;
+        String sy = normalizeSchoolYear(periodCode);
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 period_code, school_year, total_students, award_winning_students, award_rate, "
+                            + "notes, file_name, uploaded_by, batch_id "
+                            + "FROM dbo.kpi_t110_award_summary WHERE period_code = ? OR school_year = ? ORDER BY id DESC",
+                    periodCode, sy != null ? sy : periodCode
+            );
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int num = r.get("award_winning_students") instanceof Number ? ((Number) r.get("award_winning_students")).intValue() : 0;
+            int den = r.get("total_students") instanceof Number ? ((Number) r.get("total_students")).intValue() : 0;
+            double rate = r.get("award_rate") instanceof Number ? ((Number) r.get("award_rate")).doubleValue() : 0.0;
+            batchLedgerService.ensureLegacyRosterSeeded(
+                    "T1.10", periodCode,
+                    Objects.toString(r.get("school_year"), sy != null ? sy : periodCode),
+                    KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    Objects.toString(r.get("batch_id"), ""),
+                    KpiShortFormController.ShortShape.RATIO,
+                    (double) num, (double) den, rate, 1,
+                    "EXCEL_UPLOAD",
+                    Objects.toString(r.get("file_name"), null),
+                    Objects.toString(r.get("notes"), null),
+                    r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null
+            );
+        } catch (Exception e) {
+            log.debug("ensureLegacySeededT110 notice: {}", e.getMessage());
+        }
+    }
+
+    private void recomputeSummaryFromActiveBatchesT110(
+            String periodCode,
+            List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            KpiBatchLedgerService.AggregateSnapshot agg,
+            Integer actorId) {
+        String sy = normalizeSchoolYear(periodCode);
+        if (sy != null) {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_t110_award_summary WHERE school_year = ? OR period_code = ?", sy, periodCode);
+        } else {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_t110_award_summary WHERE period_code = ?", periodCode);
+        }
+        if (activeBatches == null || activeBatches.isEmpty() || agg == null || agg.computedValue == null) {
+            return;
+        }
+        int num = agg.numerator != null ? (int) Math.round(agg.numerator) : 0;
+        int den = agg.denominator != null ? (int) Math.round(agg.denominator) : 0;
+        double rate = agg.computedValue;
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        String fileSummary = activeBatches.size() == 1
+                ? (latest.fileName != null ? latest.fileName : "Excel")
+                : (activeBatches.size() + " đợt dữ liệu");
+        String note = activeBatches.size() > 1
+                ? String.format("Tổng hợp từ %d đợt: %,d / %,d SV đạt giải (%.2f%%).", activeBatches.size(), num, den, rate)
+                : (latest.notes != null ? latest.notes : "");
+
+        jdbcTemplate.update(
+                "INSERT INTO dbo.kpi_t110_award_summary " +
+                "(period_code, school_year, row_order, total_students, award_winning_students, total_awards, " +
+                "international_awards, national_awards, university_awards, award_rate, validation_status, notes, " +
+                "file_name, uploaded_by, batch_id) " +
+                "VALUES (?, ?, 1, ?, ?, 0, 0, 0, 0, ?, N'OK', ?, ?, ?, ?)",
+                periodCode, sy != null ? sy : periodCode, den, num, BigDecimal.valueOf(rate),
+                note, fileSummary, actorId, latest.batchId
+        );
+
+        String syncNote = activeBatches.size() > 1
+                ? String.format("[Tổng hợp từ %d đợt]: Năm học %s có %,d / %,d SV đạt giải thưởng học thuật → Tỷ lệ T1.10: %.2f%%.",
+                    activeBatches.size(), sy != null ? sy : periodCode, num, den, rate)
+                : String.format("[Từ tệp \"%s\"]: Năm học %s có %,d / %,d SV đạt giải thưởng học thuật → Tỷ lệ T1.10: %.2f%%.",
+                    fileSummary, sy != null ? sy : periodCode, num, den, rate);
+        syncToKpiDataPoints(sy != null ? sy : periodCode, periodCode, rate, syncNote);
     }
 
     // -------------------------------------------------------------------------
@@ -705,6 +1008,13 @@ public class KpiT110Controller {
             res.put("active_rate", JSONObject.NULL);
         }
         res.put("details", new JSONArray());
+
+        if (batchLedgerService != null) {
+            ensureLegacySeededT110(targetPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(
+                    res, "T1.10", targetPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG
+            );
+        }
 
         return res;
     }

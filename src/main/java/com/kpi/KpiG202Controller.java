@@ -18,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -56,6 +57,9 @@ public class KpiG202Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -855,7 +859,17 @@ public class KpiG202Controller {
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "kpi_code", defaultValue = "G2.02") String kpiCode,
             @RequestParam(value = "separate", defaultValue = "false") boolean separate,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "duplicate_strategy", defaultValue = "SKIP") String duplicateStrategy,
+            @RequestParam(value = "shared_denominator", defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", defaultValue = "false") boolean confirmWarnings) {
 
         JSONObject result = new JSONObject();
         String activeKpi = normalizeKpiCode(kpiCode);
@@ -877,32 +891,38 @@ public class KpiG202Controller {
         String targetSchoolYear = normalizeSchoolYear(targetPeriod);
         if (targetSchoolYear == null) targetSchoolYear = "2025-2026";
 
-        try (InputStream is = file.getInputStream();
-             Workbook workbook = WorkbookFactory.create(is)) {
-
-            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
-            Sheet summarySheet = workbook.getNumberOfSheets() > 0 ? workbook.getSheetAt(0) : null;
-            if (summarySheet == null) {
-                result.put("status", "ERROR");
-                result.put("message", "Tệp Excel không chứa sheet dữ liệu hợp lệ.");
-                return ResponseEntity.badRequest().body(result.toString());
-            }
-
-            // Parse optional Sheet 2: Danh sach giang vien
-            Sheet detailSheet = findDetailSheet(workbook);
+        try {
+            byte[] fileBytes = file.getBytes();
             List<LecturerCertRow> parsedLecturers = new ArrayList<>();
-            DetailParseResult detailResult = new DetailParseResult();
-            if (detailSheet != null) {
-                detailResult = parseDetailSheet(detailSheet, evaluator, targetSchoolYear, batchId, parsedLecturers, expectedKpi);
-            }
-            boolean detailSheetHasCertifications = detailResult.hasAnyCertInput;
+            boolean detailSheetHasCertifications = false;
+            List<CertSummaryRow> parsedSummaries = new ArrayList<>();
+            List<String> validationErrors = new ArrayList<>();
 
-            // Parse Sheet 1: Tong hop theo nam hoc
-            int headerRowIdx = -1;
-            int colStt = -1;
-            int colYear = 1;
-            int colTotal = -1;
-            int colNvsp = -1;
+            try (InputStream is = new ByteArrayInputStream(fileBytes);
+                 Workbook workbook = WorkbookFactory.create(is)) {
+
+                FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+                Sheet summarySheet = workbook.getNumberOfSheets() > 0 ? workbook.getSheetAt(0) : null;
+                if (summarySheet == null) {
+                    result.put("status", "ERROR");
+                    result.put("message", "Tệp Excel không chứa sheet dữ liệu hợp lệ.");
+                    return ResponseEntity.badRequest().body(result.toString());
+                }
+
+                // Parse optional Sheet 2: Danh sach giang vien
+                Sheet detailSheet = findDetailSheet(workbook);
+                DetailParseResult detailResult = new DetailParseResult();
+                if (detailSheet != null) {
+                    detailResult = parseDetailSheet(detailSheet, evaluator, targetSchoolYear, batchId, parsedLecturers, expectedKpi);
+                }
+                detailSheetHasCertifications = detailResult.hasAnyCertInput;
+
+                // Parse Sheet 1: Tong hop theo nam hoc
+                int headerRowIdx = -1;
+                int colStt = -1;
+                int colYear = 1;
+                int colTotal = -1;
+                int colNvsp = -1;
             int colFl = -1;
             int colNotes = -1;
 
@@ -948,8 +968,6 @@ public class KpiG202Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            List<CertSummaryRow> parsedSummaries = new ArrayList<>();
-            List<String> validationErrors = new ArrayList<>();
             boolean targetYearFoundInSummary = false;
 
             for (int r = headerRowIdx + 1; r <= summarySheet.getLastRowNum(); r++) {
@@ -1069,6 +1087,7 @@ public class KpiG202Controller {
                 sr.batchId = batchId;
                 parsedSummaries.add(sr);
             }
+            }
 
             if (!validationErrors.isEmpty()) {
                 result.put("status", "ERROR");
@@ -1099,6 +1118,27 @@ public class KpiG202Controller {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            if (batchLedgerService != null && !separate && parsedSummaries.size() == 1) {
+                return handleMultiBatchUploadG202(
+                        parsedSummaries.get(0),
+                        detailSheetHasCertifications ? parsedLecturers : Collections.emptyList(),
+                        activeKpi,
+                        fileBytes,
+                        originalFilename,
+                        uploadedBy,
+                        uploadedByName,
+                        KpiBatchLedgerService.UploadMode.parse(uploadModeParam),
+                        targetBatchId,
+                        batchLabel,
+                        sourceOrgId,
+                        sourceOrgName,
+                        duplicateStrategy,
+                        sharedDenominator,
+                        dryRun,
+                        confirmWarnings
+                );
             }
 
             // Persist summary rows (partial upsert when separate=true, replace otherwise)
@@ -1425,7 +1465,11 @@ public class KpiG202Controller {
     // 6. DELETE /kpi/g202/data & /kpi/g207/data
     // -------------------------------------------------------------------------
     @DeleteMapping("/data")
-    public ResponseEntity<String> deleteCertificateData(@RequestParam("period") String period) {
+    public ResponseEntity<String> deleteCertificateData(
+            @RequestParam("period") String period,
+            @RequestParam(value = "kpi_code", defaultValue = "G2.02") String kpiCode,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject result = new JSONObject();
         try {
             String schoolYear = normalizeSchoolYear(period);
@@ -1433,6 +1477,23 @@ public class KpiG202Controller {
                 result.put("status", "ERROR");
                 result.put("message", "Chu kỳ năm học không hợp lệ.");
                 return ResponseEntity.badRequest().body(result.toString());
+            }
+            String pCode = "SCHOOLYEAR_" + schoolYear;
+            if (batchLedgerService != null) {
+                if (batchLedgerService.isPeriodApproved("G2.02", pCode) || batchLedgerService.isPeriodApproved("G2.07", pCode)) {
+                    return KpiBatchLedgerService.buildPeriodApprovedResponse(normalizeKpiCode(kpiCode), pCode);
+                }
+                ensureLegacySeededG202(pCode, schoolYear);
+                batchLedgerService.deleteAllBatches(
+                        "G2.02", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                        KpiShortFormController.ShortShape.RATIO, actorId, actorName,
+                        "Xóa toàn bộ các đợt dữ liệu G2.02 & G2.07 trong kỳ"
+                );
+                jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", schoolYear);
+                JSONObject res = buildDataResponse(pCode, normalizeKpiCode(kpiCode));
+                res.put("status", "SUCCESS");
+                res.put("message", "Đã xóa toàn bộ các đợt dữ liệu G2.02 & G2.07 (có thể khôi phục từ Lịch sử).");
+                return ResponseEntity.ok(res.toString());
             }
             int sumDel = jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", schoolYear);
             int detDel = jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_lecturer_details WHERE school_year = ?", schoolYear);
@@ -1446,6 +1507,410 @@ public class KpiG202Controller {
             result.put("message", "Lỗi xóa dữ liệu G2.02/G2.07: " + e.getMessage());
             return ResponseEntity.internalServerError().body(result.toString());
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6b. V109 Multi-Batch Lifecycle Endpoints (DELETE / PATCH / RESTORE)
+    // -------------------------------------------------------------------------
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchG202(
+            @PathVariable("batchId") String batchId,
+            @RequestParam("period") String period,
+            @RequestParam(value = "kpi_code", defaultValue = "G2.02") String kpiCode,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String pCode = normalizePeriod(period, null);
+        String sy = normalizeSchoolYear(pCode);
+        if (sy == null) sy = "2025-2026";
+        if (batchLedgerService.isPeriodApproved("G2.02", pCode) || batchLedgerService.isPeriodApproved("G2.07", pCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse(normalizeKpiCode(kpiCode), pCode);
+        }
+        ensureLegacySeededG202(pCode, sy);
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.deleteBatch(
+                "G2.02", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, batchId, actorId, actorName, null
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        recomputeSummaryFromActiveBatchesG202(pCode, sy, outcome.activeBatches, actorId);
+        JSONObject res = buildDataResponse(pCode, normalizeKpiCode(kpiCode));
+        res.put("status", "SUCCESS");
+        res.put("operation_id", outcome.operationId);
+        res.put("message", outcome.activeBatches.isEmpty()
+                ? "Đã xóa đợt cuối cùng của kỳ " + sy + "."
+                : "Đã xóa đợt dữ liệu và tự động tính lại G2.02 & G2.07 từ " + outcome.activeBatches.size() + " đợt còn lại.");
+        return ResponseEntity.ok(res.toString());
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchG202(
+            @PathVariable("batchId") String batchId,
+            @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String pCode = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        String activeKpi = normalizeKpiCode(body != null && body.get("kpi_code") != null ? String.valueOf(body.get("kpi_code")) : "G2.02");
+        String label = body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")) : null;
+        String notes = body != null && body.get("notes") != null ? String.valueOf(body.get("notes")) : null;
+        boolean ok = batchLedgerService.updateBatchMetadata("G2.02", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, label, notes);
+        if (!ok) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", "Không tìm thấy đợt dữ liệu.").toString());
+        }
+        JSONObject res = buildDataResponse(pCode, activeKpi);
+        res.put("status", "SUCCESS");
+        return ResponseEntity.ok(res.toString());
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchG202(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String pCode = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        String sy = normalizeSchoolYear(pCode);
+        if (sy == null) sy = "2025-2026";
+        String activeKpi = normalizeKpiCode(body != null && body.get("kpi_code") != null ? String.valueOf(body.get("kpi_code")) : "G2.02");
+        if (batchLedgerService.isPeriodApproved("G2.02", pCode) || batchLedgerService.isPeriodApproved("G2.07", pCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse(activeKpi, pCode);
+        }
+        String opId = body != null && body.get("operation_id") != null ? String.valueOf(body.get("operation_id")) : null;
+        String batchId = body != null && body.get("batch_id") != null ? String.valueOf(body.get("batch_id")) : null;
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")) : null;
+
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.restoreBatchOrOperation(
+                "G2.02", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, opId, batchId, actorId, actorName
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        recomputeSummaryFromActiveBatchesG202(pCode, sy, outcome.activeBatches, actorId);
+        JSONObject res = buildDataResponse(pCode, activeKpi);
+        res.put("status", "SUCCESS");
+        res.put("operation_id", outcome.operationId);
+        res.put("message", "Đã khôi phục thành công dữ liệu G2.02 & G2.07 từ lịch sử.");
+        return ResponseEntity.ok(res.toString());
+    }
+
+    private String lecturerNaturalKey(String personnelId, String lecturerCode, String email, String lecturerName) {
+        if (personnelId != null && !personnelId.trim().isEmpty()) return "PID:" + personnelId.trim().toUpperCase(Locale.ROOT);
+        if (lecturerCode != null && !lecturerCode.trim().isEmpty()) return "CODE:" + lecturerCode.trim().toUpperCase(Locale.ROOT);
+        if (email != null && !email.trim().isEmpty()) return "EMAIL:" + email.trim().toLowerCase(Locale.ROOT);
+        String normName = KpiBatchLedgerService.normalizeText(lecturerName);
+        return normName.isEmpty() ? "" : ("NAME:" + normName);
+    }
+
+    private Map<String, Set<String>> loadExistingLecturerKeysByBatch(String schoolYear, List<KpiBatchLedgerService.BatchRecord> activeBatches) {
+        Map<String, Set<String>> map = new LinkedHashMap<>();
+        List<String> ids = KpiBatchLedgerService.extractActiveBatchIds(activeBatches);
+        if (ids.isEmpty()) return map;
+        String sql = "SELECT batch_id, personnel_id, lecturer_code, email, lecturer_name FROM dbo.kpi_g202_g207_lecturer_details "
+                + "WHERE school_year = ? AND batch_id IN (" + KpiBatchLedgerService.buildInPlaceholders(ids.size()) + ")";
+        Object[] args = new Object[ids.size() + 1];
+        args[0] = schoolYear;
+        for (int i = 0; i < ids.size(); i++) args[i + 1] = ids.get(i);
+        try {
+            for (Map<String, Object> r : jdbcTemplate.queryForList(sql, args)) {
+                String bId = Objects.toString(r.get("batch_id"), "");
+                String key = lecturerNaturalKey(
+                        Objects.toString(r.get("personnel_id"), ""),
+                        Objects.toString(r.get("lecturer_code"), ""),
+                        Objects.toString(r.get("email"), ""),
+                        Objects.toString(r.get("lecturer_name"), "")
+                );
+                if (!bId.isEmpty() && !key.isEmpty()) {
+                    map.computeIfAbsent(bId, k -> new HashSet<>()).add(key);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("loadExistingLecturerKeysByBatch notice: {}", e.getMessage());
+        }
+        return map;
+    }
+
+    private void ensureLegacySeededG202(String periodCode, String schoolYear) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 period_code, school_year, total_lecturers, nvsp_certified_lecturers, fl_certified_lecturers, "
+                            + "nvsp_rate, source_mode, file_name, notes, uploaded_by, batch_id "
+                            + "FROM dbo.kpi_g202_g207_summary WHERE school_year = ? OR period_code = ? ORDER BY id DESC",
+                    schoolYear, periodCode
+            );
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int total = r.get("total_lecturers") instanceof Number ? ((Number) r.get("total_lecturers")).intValue() : 0;
+            int nvsp = r.get("nvsp_certified_lecturers") instanceof Number ? ((Number) r.get("nvsp_certified_lecturers")).intValue() : 0;
+            int fl = r.get("fl_certified_lecturers") instanceof Number ? ((Number) r.get("fl_certified_lecturers")).intValue() : 0;
+            double rate = r.get("nvsp_rate") instanceof Number ? ((Number) r.get("nvsp_rate")).doubleValue() : 0.0;
+            batchLedgerService.ensureLegacyRosterSeeded(
+                    "G2.02", periodCode, schoolYear, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    Objects.toString(r.get("batch_id"), ""),
+                    KpiShortFormController.ShortShape.RATIO,
+                    (double) nvsp, (double) total, rate, Math.max(total, 1),
+                    Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"),
+                    Objects.toString(r.get("file_name"), null),
+                    Objects.toString(r.get("notes"), null),
+                    r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null
+            );
+            // Persist G2.07 count inside metrics_json on the seeded batch
+            JSONObject metrics = new JSONObject();
+            metrics.put("total_lecturers", total);
+            metrics.put("nvsp_certified_lecturers", nvsp);
+            metrics.put("fl_certified_lecturers", fl);
+            jdbcTemplate.update(
+                    "UPDATE dbo.kpi_upload_batches SET metrics_json = ? WHERE kpi_code = N'G2.02' AND period_code = ? AND input_profile = N'DEPT_LONG' AND upload_mode = N'LEGACY_SEED' AND metrics_json IS NULL",
+                    metrics.toString(), periodCode
+            );
+        } catch (Exception e) {
+            log.debug("ensureLegacySeededG202 notice: {}", e.getMessage());
+        }
+    }
+
+    private ResponseEntity<String> handleMultiBatchUploadG202(
+            CertSummaryRow sr,
+            List<LecturerCertRow> parsedLecturers,
+            String activeKpi,
+            byte[] fileBytes,
+            String originalFilename,
+            Integer uploadedBy,
+            String uploadedByName,
+            KpiBatchLedgerService.UploadMode requestedMode,
+            String targetBatchId,
+            String batchLabel,
+            String sourceOrgId,
+            String sourceOrgName,
+            String duplicateStrategy,
+            boolean sharedDenominator,
+            boolean dryRun,
+            boolean confirmWarnings) {
+
+        String pCode = sr.periodCode;
+        String sy = sr.schoolYear;
+        if (!dryRun && (batchLedgerService.isPeriodApproved("G2.02", pCode) || batchLedgerService.isPeriodApproved("G2.07", pCode))) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse(activeKpi, pCode);
+        }
+
+        ensureLegacySeededG202(pCode, sy);
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = batchLedgerService.listBatches(
+                "G2.02", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false
+        );
+
+        boolean skipDuplicates = !"KEEP_NEW".equalsIgnoreCase(duplicateStrategy);
+        KpiBatchLedgerService.RosterOverlapResult overlap = null;
+        List<LecturerCertRow> effectiveLecturers = parsedLecturers != null ? new ArrayList<>(parsedLecturers) : Collections.emptyList();
+
+        if (!effectiveLecturers.isEmpty() && !activeBatches.isEmpty()
+                && requestedMode != KpiBatchLedgerService.UploadMode.REPLACE_ALL) {
+            Map<String, String> incomingKeys = new LinkedHashMap<>();
+            for (LecturerCertRow lr : effectiveLecturers) {
+                String k = lecturerNaturalKey(lr.personnelId, lr.lecturerCode, lr.email, lr.lecturerName);
+                if (!k.isEmpty()) {
+                    incomingKeys.put(k, (lr.lecturerCode != null && !lr.lecturerCode.isEmpty() ? lr.lecturerCode + " - " : "") + lr.lecturerName);
+                }
+            }
+            Map<String, Set<String>> existingByBatch = loadExistingLecturerKeysByBatch(sy, activeBatches);
+            String excludeId = requestedMode == KpiBatchLedgerService.UploadMode.REPLACE_BATCH ? targetBatchId : null;
+            overlap = KpiBatchLedgerService.detectRosterOverlap(incomingKeys, existingByBatch, activeBatches, excludeId);
+        }
+
+        int effTotal = sr.totalLecturers;
+        int effNvsp = sr.nvspCertifiedLecturers != null ? sr.nvspCertifiedLecturers : 0;
+        int effFl = sr.flCertifiedLecturers != null ? sr.flCertifiedLecturers : 0;
+        if (overlap != null && overlap.duplicateCount > 0 && skipDuplicates
+                && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            List<LecturerCertRow> filtered = new ArrayList<>();
+            int nv = 0, fl = 0;
+            for (LecturerCertRow lr : effectiveLecturers) {
+                String k = lecturerNaturalKey(lr.personnelId, lr.lecturerCode, lr.email, lr.lecturerName);
+                if (!overlap.duplicateKeys.contains(k)) {
+                    filtered.add(lr);
+                    if (lr.hasNvspCert) nv++;
+                    if (lr.hasFlCert) fl++;
+                }
+            }
+            effectiveLecturers = filtered;
+            effTotal = filtered.size();
+            effNvsp = nv;
+            effFl = fl;
+        }
+
+        double primaryNum = "G2.07".equals(activeKpi) ? effFl : effNvsp;
+        double primaryRate = effTotal > 0 ? (Math.round((primaryNum * 100.0 / effTotal) * 100.0) / 100.0) : 0.0;
+
+        JSONObject metrics = new JSONObject();
+        metrics.put("total_lecturers", effTotal);
+        metrics.put("nvsp_certified_lecturers", effNvsp);
+        metrics.put("fl_certified_lecturers", effFl);
+
+        KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+        incoming.kpiCode = "G2.02";
+        incoming.periodCode = pCode;
+        incoming.reportPeriodLabel = sy;
+        incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+        incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+        incoming.numerator = (double) effNvsp;
+        incoming.denominator = (double) Math.max(effTotal, 1);
+        incoming.sharedDenominator = sharedDenominator;
+        incoming.computedValue = primaryRate;
+        incoming.rowCount = Math.max(effectiveLecturers.size(), 1);
+        incoming.metricsJson = metrics.toString();
+        incoming.sourceMode = sr.sourceMode;
+        incoming.batchLabel = batchLabel;
+        incoming.sourceOrgId = sourceOrgId;
+        incoming.sourceOrgName = sourceOrgName;
+        incoming.fileName = originalFilename;
+        incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+        incoming.notes = sr.notes;
+        incoming.uploadedBy = uploadedBy;
+        incoming.uploadedByName = uploadedByName;
+
+        KpiBatchLedgerService.PreviewReport preview = batchLedgerService.evaluatePreview(
+                incoming, requestedMode, targetBatchId, activeBatches
+        );
+        if (overlap != null && overlap.duplicateCount > 0
+                && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            KpiBatchLedgerService.attachRosterOverlapWarning(preview, overlap, "giảng viên");
+        }
+
+        if (dryRun) {
+            return KpiBatchLedgerService.buildPreviewResponse(
+                    activeKpi, pCode, sy, "%",
+                    batchLedgerService.isPeriodApproved("G2.02", pCode) || batchLedgerService.isPeriodApproved("G2.07", pCode),
+                    preview
+            );
+        }
+        if (preview.requiresModeSelection) {
+            return KpiBatchLedgerService.buildModeRequiredResponse(pCode, activeBatches.size(), preview);
+        }
+        if (preview.hasHardErrors()) {
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", preview.hardErrors.get(0).message);
+            err.put("preview", KpiBatchLedgerService.previewToJson(preview));
+            return ResponseEntity.badRequest().body(err.toString());
+        }
+        if (preview.hasWarnings() && !confirmWarnings) {
+            return KpiBatchLedgerService.buildWarningsConflictResponse(pCode, preview);
+        }
+
+        List<String> ackCodes = new ArrayList<>();
+        for (KpiBatchLedgerService.GuardrailIssue w : preview.warnings) ackCodes.add(w.code);
+        KpiBatchLedgerService.CommitOutcome committed = batchLedgerService.commitBatch(
+                incoming, preview.effectiveMode, targetBatchId, ackCodes
+        );
+
+        String committedBatchId = committed.createdBatch.batchId;
+        if (!effectiveLecturers.isEmpty()) {
+            for (LecturerCertRow lr : effectiveLecturers) {
+                lr.batchId = committedBatchId;
+            }
+            insertLecturerDetailsBatch(effectiveLecturers);
+        }
+
+        recomputeSummaryFromActiveBatchesG202(pCode, sy, committed.activeBatches, uploadedBy);
+        invalidateCacheSafely();
+
+        JSONObject responsePayload = buildDataResponse(pCode, activeKpi);
+        responsePayload.put("status", "SUCCESS");
+        responsePayload.put("operation_id", committed.operationId);
+        responsePayload.put("upload_mode", committed.uploadMode.name());
+        responsePayload.put("active_batch_count", committed.activeBatches.size());
+        responsePayload.put("uploaded_count", 1);
+        responsePayload.put("lecturer_detail_count", effectiveLecturers.size());
+        responsePayload.put("skipped_duplicates", overlap != null && skipDuplicates ? overlap.duplicateCount : 0);
+        responsePayload.put("batch_id", committedBatchId);
+        responsePayload.put("file_name", originalFilename);
+        responsePayload.put("message", committed.activeBatches.size() > 1
+                ? String.format("Đã cập nhật Đợt #%d cho KPI G2.02 & G2.07 (tổng hợp %d đợt).",
+                    committed.createdBatch.batchNo, committed.activeBatches.size())
+                : "Tải lên và đồng bộ dữ liệu KPI G2.02 & G2.07 thành công.");
+        return ResponseEntity.ok(responsePayload.toString());
+    }
+
+    private void recomputeSummaryFromActiveBatchesG202(
+            String periodCode,
+            String schoolYear,
+            List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            Integer actorId) {
+        jdbcTemplate.update("DELETE FROM dbo.kpi_g202_g207_summary WHERE school_year = ?", schoolYear);
+        if (activeBatches == null || activeBatches.isEmpty()) {
+            return;
+        }
+        int sumTotal = 0;
+        int sumNvsp = 0;
+        int sumFl = 0;
+        boolean usesSharedDen = false;
+        int latestDen = 0;
+
+        for (KpiBatchLedgerService.BatchRecord b : activeBatches) {
+            int bTotal = b.denominator != null ? (int) Math.round(b.denominator) : 0;
+            int bNvsp = b.numerator != null ? (int) Math.round(b.numerator) : 0;
+            int bFl = 0;
+            if (b.metricsJson != null && !b.metricsJson.isEmpty()) {
+                try {
+                    JSONObject m = new JSONObject(b.metricsJson);
+                    if (m.has("total_lecturers")) bTotal = m.optInt("total_lecturers", bTotal);
+                    if (m.has("nvsp_certified_lecturers")) bNvsp = m.optInt("nvsp_certified_lecturers", bNvsp);
+                    if (m.has("fl_certified_lecturers")) bFl = m.optInt("fl_certified_lecturers", 0);
+                } catch (Exception ignore) {}
+            }
+            if (b.sharedDenominator) usesSharedDen = true;
+            if (bTotal > 0) latestDen = bTotal;
+            sumTotal += bTotal;
+            sumNvsp += bNvsp;
+            sumFl += bFl;
+        }
+
+        int effectiveTotal = (usesSharedDen && latestDen > 0) ? latestDen : sumTotal;
+        if (effectiveTotal <= 0) return;
+
+        double nvspRate = Math.round(((double) sumNvsp / effectiveTotal) * 10000.0) / 100.0;
+        double flRate = Math.round(((double) sumFl / effectiveTotal) * 10000.0) / 100.0;
+
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        String fileSummary = activeBatches.size() == 1
+                ? (latest.fileName != null ? latest.fileName : "Excel")
+                : (activeBatches.size() + " đợt dữ liệu");
+
+        CertSummaryRow agg = new CertSummaryRow();
+        agg.rowOrder = 1;
+        agg.schoolYear = schoolYear;
+        agg.periodCode = periodCode;
+        agg.totalLecturers = effectiveTotal;
+        agg.nvspCertifiedLecturers = sumNvsp;
+        agg.flCertifiedLecturers = sumFl;
+        agg.nvspRate = nvspRate;
+        agg.flRate = flRate;
+        agg.sourceMode = latest.sourceMode != null ? latest.sourceMode : "EXCEL_UPLOAD";
+        agg.validationStatus = "OK";
+        agg.notes = activeBatches.size() > 1
+                ? String.format("Tổng hợp từ %d đợt (%d GV; NVSP: %d, NN: %d).", activeBatches.size(), effectiveTotal, sumNvsp, sumFl)
+                : (latest.notes != null ? latest.notes : "");
+        agg.fileName = fileSummary;
+        agg.batchId = latest.batchId;
+
+        upsertSummaryRow(agg, actorId, false);
+
+        String g202Note = activeBatches.size() > 1
+                ? String.format("[Tổng hợp từ %d đợt]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
+                    activeBatches.size(), schoolYear, sumNvsp, effectiveTotal, nvspRate)
+                : String.format("[Từ tệp \"%s\"]: Năm học %s có %,d / %,d GV có chứng chỉ NVSP → Tỷ lệ G2.02: %.2f%%.",
+                    fileSummary, schoolYear, sumNvsp, effectiveTotal, nvspRate);
+        syncToKpiDataPoints("G2.02", schoolYear, periodCode, nvspRate, g202Note, "EXCEL_UPLOAD");
+
+        String g207Note = activeBatches.size() > 1
+                ? String.format("[Tổng hợp từ %d đợt]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
+                    activeBatches.size(), schoolYear, sumFl, effectiveTotal, flRate)
+                : String.format("[Từ tệp \"%s\"]: Năm học %s có %,d / %,d GV đạt chuẩn ngoại ngữ → Tỷ lệ G2.07: %.2f%%.",
+                    fileSummary, schoolYear, sumFl, effectiveTotal, flRate);
+        syncToKpiDataPoints("G2.07", schoolYear, periodCode, flRate, g207Note, "EXCEL_UPLOAD");
     }
 
     // -------------------------------------------------------------------------
@@ -1862,13 +2327,37 @@ public class KpiG202Controller {
             res.put("active_school_year", targetSchoolYear);
         }
 
-        // Load saved lecturer details for targetSchoolYear, or fallback to live personnel roster
-        List<Map<String, Object>> savedDetails = jdbcTemplate.queryForList(
-            "SELECT id, row_order, personnel_id, lecturer_code, lecturer_name, email, unit_name, position_title, " +
-            "has_nvsp_cert, nvsp_cert_info, has_fl_cert, fl_cert_type, fl_cert_level, fl_cert_info, notes " +
-            "FROM dbo.kpi_g202_g207_lecturer_details WHERE school_year = ? ORDER BY row_order ASC, id ASC",
-            targetSchoolYear
-        );
+        List<KpiBatchLedgerService.BatchRecord> activeLedgerBatches = Collections.emptyList();
+        if (batchLedgerService != null) {
+            String ledgerPeriod = "SCHOOLYEAR_" + targetSchoolYear;
+            ensureLegacySeededG202(ledgerPeriod, targetSchoolYear);
+            activeLedgerBatches = batchLedgerService.appendBatchFieldsToDataResponse(
+                    res, "G2.02", ledgerPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG
+            );
+        }
+
+        // Load saved lecturer details for targetSchoolYear (filtered by active batches if present), or fallback to live personnel roster
+        List<Map<String, Object>> savedDetails;
+        List<String> activeIds = KpiBatchLedgerService.extractActiveBatchIds(activeLedgerBatches);
+        if (batchLedgerService != null && !activeIds.isEmpty()) {
+            Object[] args = new Object[activeIds.size() + 1];
+            args[0] = targetSchoolYear;
+            for (int i = 0; i < activeIds.size(); i++) args[i + 1] = activeIds.get(i);
+            savedDetails = jdbcTemplate.queryForList(
+                "SELECT id, row_order, personnel_id, lecturer_code, lecturer_name, email, unit_name, position_title, " +
+                "has_nvsp_cert, nvsp_cert_info, has_fl_cert, fl_cert_type, fl_cert_level, fl_cert_info, notes " +
+                "FROM dbo.kpi_g202_g207_lecturer_details WHERE school_year = ? AND batch_id IN ("
+                + KpiBatchLedgerService.buildInPlaceholders(activeIds.size()) + ") ORDER BY row_order ASC, id ASC",
+                args
+            );
+        } else {
+            savedDetails = jdbcTemplate.queryForList(
+                "SELECT id, row_order, personnel_id, lecturer_code, lecturer_name, email, unit_name, position_title, " +
+                "has_nvsp_cert, nvsp_cert_info, has_fl_cert, fl_cert_type, fl_cert_level, fl_cert_info, notes " +
+                "FROM dbo.kpi_g202_g207_lecturer_details WHERE school_year = ? ORDER BY row_order ASC, id ASC",
+                targetSchoolYear
+            );
+        }
 
         JSONArray lecturersArr = new JSONArray();
         Map<String, int[]> unitStats = new LinkedHashMap<>(); // [total, nvsp, fl]

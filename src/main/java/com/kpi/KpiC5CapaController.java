@@ -16,6 +16,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -67,6 +68,9 @@ public class KpiC5CapaController {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -264,7 +268,16 @@ public class KpiC5CapaController {
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "kpi_code", required = false) String kpiCode,
             @RequestParam(value = "separate", defaultValue = "false") boolean separate,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "duplicate_strategy", required = false, defaultValue = "SKIP_DUPLICATES") String duplicateStrategy,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
 
         JSONObject result = new JSONObject();
         if (file == null || file.isEmpty()) {
@@ -280,7 +293,16 @@ public class KpiC5CapaController {
         String batchId = UUID.randomUUID().toString();
         PeriodInfo defaultPeriod = normalizePeriod(period, null);
 
-        try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
+        byte[] fileBytes;
+        try {
+            fileBytes = file.getBytes();
+        } catch (Exception e) {
+            result.put("status", "ERROR");
+            result.put("message", "Không thể đọc dữ liệu tệp Excel: " + e.getMessage());
+            return ResponseEntity.badRequest().body(result.toString());
+        }
+
+        try (InputStream is = new ByteArrayInputStream(fileBytes); Workbook workbook = WorkbookFactory.create(is)) {
             FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
             Sheet detailSheet = findDetailSheet(workbook);
             Sheet summarySheet = findSummarySheet(workbook, detailSheet);
@@ -379,6 +401,16 @@ public class KpiC5CapaController {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            if (batchLedgerService != null && !isSeparate && finals.size() == 1) {
+                Map.Entry<String, SummaryRow> singleEntry = finals.entrySet().iterator().next();
+                String pCode = singleEntry.getKey();
+                return handleMultiBatchUploadC5Capa(
+                    pCode, singleEntry.getValue(), detailsByPeriod.get(pCode), fileBytes, originalFilename,
+                    uploadedBy, uploadedByName, KpiBatchLedgerService.UploadMode.parse(uploadModeParam),
+                    targetBatchId, batchLabel, sourceOrgId, sourceOrgName, duplicateStrategy, dryRun, confirmWarnings
+                );
             }
 
             int detailCount = 0;
@@ -676,11 +708,30 @@ public class KpiC5CapaController {
     public ResponseEntity<String> deleteData(
             @RequestParam("period") String period,
             @RequestParam(value = "kpi_code", required = false) String kpiCode,
-            @RequestParam(value = "separate", defaultValue = "false") boolean separate) {
+            @RequestParam(value = "separate", defaultValue = "false") boolean separate,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject res = new JSONObject();
         try {
             PeriodInfo pi = normalizePeriod(period, null);
             String activeKpi = separate ? normalizeKpiCode(kpiCode) : null;
+            if (batchLedgerService != null && !separate) {
+                if (isAnyCapaPeriodApproved(pi.periodCode)) {
+                    return KpiBatchLedgerService.buildPeriodApprovedResponse("C5.01", pi.periodCode);
+                }
+                ensureLegacySeededC5Capa(pi.periodCode);
+                batchLedgerService.deleteAllBatches(
+                    "C5.01", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    KpiShortFormController.ShortShape.COUNT, actorId, actorName,
+                    "Xóa toàn bộ các đợt dữ liệu CAPA (C5.01-C5.03) trong kỳ"
+                );
+                jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pi.periodCode);
+                JSONObject payload = buildDataResponse(pi.periodCode, null);
+                payload.put("status", "SUCCESS");
+                payload.put("period_code", pi.periodCode);
+                payload.put("message", "Đã xóa toàn bộ các đợt dữ liệu CAPA (có thể khôi phục từ Lịch sử).");
+                return ResponseEntity.ok(payload.toString());
+            }
             int d = 0, s = 0;
             if ("C5.02".equals(activeKpi) || "C5.03".equals(activeKpi)) {
                 List<Map<String, Object>> rows = jdbcTemplate.queryForList(
@@ -724,6 +775,309 @@ public class KpiC5CapaController {
             res.put("message", "Lỗi xóa dữ liệu CAPA: " + e.getMessage());
             return ResponseEntity.internalServerError().body(res.toString());
         }
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchC5Capa(
+            @PathVariable("batchId") String batchId,
+            @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        PeriodInfo pi = normalizePeriod(period, null);
+        if (isAnyCapaPeriodApproved(pi.periodCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("C5.01", pi.periodCode);
+        }
+        ensureLegacySeededC5Capa(pi.periodCode);
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.deleteBatch(
+            "C5.01", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+            KpiShortFormController.ShortShape.COUNT, batchId, actorId, actorName, null
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        recomputeSummaryFromActiveBatchesC5Capa(pi, outcome.activeBatches, actorId);
+        JSONObject payload = buildDataResponse(pi.periodCode, null);
+        payload.put("status", "SUCCESS").put("operation_id", outcome.operationId)
+            .put("message", outcome.activeBatches.isEmpty() ? "Đã xóa đợt cuối cùng." : "Đã xóa đợt dữ liệu và tính lại chỉ tiêu C5.01–C5.03.");
+        return ResponseEntity.ok(payload.toString());
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchC5Capa(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        PeriodInfo pi = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        boolean ok = batchLedgerService.updateBatchMetadata(
+            "C5.01", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId,
+            body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")) : null,
+            body != null && body.get("notes") != null ? String.valueOf(body.get("notes")) : null
+        );
+        if (!ok) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", "Không tìm thấy đợt dữ liệu.").toString());
+        }
+        JSONObject payload = buildDataResponse(pi.periodCode, null);
+        payload.put("status", "SUCCESS");
+        return ResponseEntity.ok(payload.toString());
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchC5Capa(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        PeriodInfo pi = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        if (isAnyCapaPeriodApproved(pi.periodCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("C5.01", pi.periodCode);
+        }
+        String opId = body != null && body.get("operation_id") != null ? String.valueOf(body.get("operation_id")) : null;
+        String batchId = body != null && body.get("batch_id") != null ? String.valueOf(body.get("batch_id")) : null;
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")) : null;
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.restoreBatchOrOperation(
+            "C5.01", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+            KpiShortFormController.ShortShape.COUNT, opId, batchId, actorId, actorName
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        recomputeSummaryFromActiveBatchesC5Capa(pi, outcome.activeBatches, actorId);
+        JSONObject payload = buildDataResponse(pi.periodCode, null);
+        payload.put("status", "SUCCESS").put("operation_id", outcome.operationId)
+            .put("message", "Đã khôi phục thành công dữ liệu CAPA (C5.01–C5.03) từ lịch sử.");
+        return ResponseEntity.ok(payload.toString());
+    }
+
+    private boolean isAnyCapaPeriodApproved(String periodCode) {
+        if (batchLedgerService == null) return false;
+        return batchLedgerService.isPeriodApproved("C5.01", periodCode)
+            || batchLedgerService.isPeriodApproved("C5.02", periodCode)
+            || batchLedgerService.isPeriodApproved("C5.03", periodCode);
+    }
+
+    private String capaNaturalKey(String capaCode, String ownerUnit, String title) {
+        if (capaCode != null && !capaCode.trim().isEmpty()) {
+            return "C|" + capaCode.trim().toUpperCase(Locale.ROOT);
+        }
+        String u = normalizeText(ownerUnit);
+        String t = normalizeText(title);
+        return (u.isEmpty() && t.isEmpty()) ? "" : ("T|" + u + "|" + t);
+    }
+
+    private Map<String, Set<String>> loadExistingCapaKeysByBatch(String pCode, List<KpiBatchLedgerService.BatchRecord> activeBatches) {
+        Map<String, Set<String>> map = new LinkedHashMap<>();
+        List<String> ids = KpiBatchLedgerService.extractActiveBatchIds(activeBatches);
+        if (ids.isEmpty()) return map;
+        Object[] args = new Object[ids.size() + 1];
+        args[0] = pCode;
+        for (int i = 0; i < ids.size(); i++) args[i + 1] = ids.get(i);
+        try {
+            for (Map<String, Object> r : jdbcTemplate.queryForList(
+                    "SELECT batch_id, capa_code, owner_unit, capa_title FROM dbo.kpi_c5_capa_details WHERE period_code = ? AND batch_id IN ("
+                            + KpiBatchLedgerService.buildInPlaceholders(ids.size()) + ")", args)) {
+                String bId = Objects.toString(r.get("batch_id"), "");
+                String k = capaNaturalKey(
+                    Objects.toString(r.get("capa_code"), ""),
+                    Objects.toString(r.get("owner_unit"), ""),
+                    Objects.toString(r.get("capa_title"), "")
+                );
+                if (!bId.isEmpty() && !k.isEmpty()) map.computeIfAbsent(bId, x -> new HashSet<>()).add(k);
+            }
+        } catch (Exception e) {
+            log.debug("loadExistingCapaKeysByBatch notice: {}", e.getMessage());
+        }
+        return map;
+    }
+
+    private void ensureLegacySeededC5Capa(String periodCode) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, report_period_label, total_capa_opened, completed_on_time_count, " +
+                "completed_late_count, open_count, approved_count, source_mode, file_name, notes, uploaded_by, batch_id " +
+                "FROM dbo.kpi_c5_capa_summary WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int total = num(r.get("total_capa_opened"));
+            int onTime = num(r.get("completed_on_time_count"));
+            int late = num(r.get("completed_late_count"));
+            int open = num(r.get("open_count"));
+            int approved = num(r.get("approved_count"));
+            batchLedgerService.ensureLegacyRosterSeeded(
+                "C5.01", periodCode, Objects.toString(r.get("report_period_label"), periodCode),
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, Objects.toString(r.get("batch_id"), ""),
+                KpiShortFormController.ShortShape.COUNT, (double) total, null, (double) total, Math.max(total, 1),
+                Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"), Objects.toString(r.get("file_name"), null),
+                Objects.toString(r.get("notes"), null),
+                r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null
+            );
+            JSONObject mj = new JSONObject()
+                .put("total", total).put("on_time", onTime).put("late", late)
+                .put("open", open).put("approved", approved);
+            jdbcTemplate.update(
+                "UPDATE dbo.kpi_upload_batches SET metrics_json = ? WHERE kpi_code = N'C5.01' AND period_code = ? AND input_profile = N'DEPT_LONG' AND upload_mode = N'LEGACY_SEED' AND metrics_json IS NULL",
+                mj.toString(), periodCode);
+        } catch (Exception e) {
+            log.debug("ensureLegacySeededC5Capa notice: {}", e.getMessage());
+        }
+    }
+
+    private ResponseEntity<String> handleMultiBatchUploadC5Capa(
+            String pCode, SummaryRow s, List<DetailRow> pDetails, byte[] fileBytes, String originalFilename,
+            Integer uploadedBy, String uploadedByName, KpiBatchLedgerService.UploadMode requestedMode, String targetBatchId,
+            String batchLabel, String sourceOrgId, String sourceOrgName, String duplicateStrategy,
+            boolean dryRun, boolean confirmWarnings) {
+        PeriodInfo pi = new PeriodInfo(pCode, s.label);
+        if (!dryRun && isAnyCapaPeriodApproved(pCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("C5.01", pCode);
+        }
+        ensureLegacySeededC5Capa(pCode);
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = batchLedgerService.listBatches(
+            "C5.01", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false);
+        boolean skipDuplicates = !"KEEP_NEW".equalsIgnoreCase(duplicateStrategy);
+        KpiBatchLedgerService.RosterOverlapResult overlap = null;
+        List<DetailRow> effectiveDetails = pDetails != null ? new ArrayList<>(pDetails) : Collections.emptyList();
+
+        if (!effectiveDetails.isEmpty() && !activeBatches.isEmpty() && requestedMode != KpiBatchLedgerService.UploadMode.REPLACE_ALL) {
+            Map<String, String> incomingKeys = new LinkedHashMap<>();
+            for (DetailRow d : effectiveDetails) {
+                String k = capaNaturalKey(d.capaCode, d.ownerUnit, d.title);
+                if (!k.isEmpty()) incomingKeys.put(k, d.title);
+            }
+            String excludeId = requestedMode == KpiBatchLedgerService.UploadMode.REPLACE_BATCH ? targetBatchId : null;
+            overlap = KpiBatchLedgerService.detectRosterOverlap(incomingKeys, loadExistingCapaKeysByBatch(pCode, activeBatches), activeBatches, excludeId);
+        }
+
+        int effTotal = s.total, effOnTime = s.onTime, effLate = s.late, effOpen = s.open, effApproved = s.approved;
+        if (overlap != null && overlap.duplicateCount > 0 && skipDuplicates && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            List<DetailRow> filtered = new ArrayList<>();
+            int ot = 0, lt = 0, op = 0, ap = 0;
+            for (DetailRow d : effectiveDetails) {
+                if (!overlap.duplicateKeys.contains(capaNaturalKey(d.capaCode, d.ownerUnit, d.title))) {
+                    filtered.add(d);
+                    if ("ON_TIME".equals(d.completionStatus)) ot++;
+                    else if ("LATE".equals(d.completionStatus)) lt++;
+                    else op++;
+                    if (d.approved) ap++;
+                }
+            }
+            effectiveDetails = filtered;
+            effTotal = filtered.size();
+            effOnTime = ot;
+            effLate = lt;
+            effOpen = op;
+            effApproved = ap;
+        }
+
+        JSONObject metrics = new JSONObject()
+            .put("total", effTotal).put("on_time", effOnTime).put("late", effLate)
+            .put("open", effOpen).put("approved", effApproved);
+
+        KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+        incoming.kpiCode = "C5.01";
+        incoming.periodCode = pCode;
+        incoming.reportPeriodLabel = s.label;
+        incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+        incoming.shortShape = KpiShortFormController.ShortShape.COUNT;
+        incoming.numerator = (double) effTotal;
+        incoming.denominator = null;
+        incoming.computedValue = (double) effTotal;
+        incoming.rowCount = Math.max(effectiveDetails.size(), 1);
+        incoming.metricsJson = metrics.toString();
+        incoming.sourceMode = "EXCEL_UPLOAD";
+        incoming.batchLabel = batchLabel;
+        incoming.sourceOrgId = sourceOrgId;
+        incoming.sourceOrgName = sourceOrgName;
+        incoming.fileName = originalFilename;
+        incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+        incoming.notes = s.notes;
+        incoming.uploadedBy = uploadedBy;
+        incoming.uploadedByName = uploadedByName;
+
+        KpiBatchLedgerService.PreviewReport preview = batchLedgerService.evaluatePreview(incoming, requestedMode, targetBatchId, activeBatches);
+        if (overlap != null && overlap.duplicateCount > 0 && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            KpiBatchLedgerService.attachRosterOverlapWarning(preview, overlap, "hồ sơ CAPA");
+        }
+        if (dryRun) {
+            return KpiBatchLedgerService.buildPreviewResponse("C5.01", pCode, s.label, "hồ sơ CAPA", isAnyCapaPeriodApproved(pCode), preview);
+        }
+        if (preview.requiresModeSelection) {
+            return KpiBatchLedgerService.buildModeRequiredResponse(pCode, activeBatches.size(), preview);
+        }
+        if (preview.hasHardErrors()) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", preview.hardErrors.get(0).message).put("preview", KpiBatchLedgerService.previewToJson(preview)).toString());
+        }
+        if (preview.hasWarnings() && !confirmWarnings) {
+            return KpiBatchLedgerService.buildWarningsConflictResponse(pCode, preview);
+        }
+
+        List<String> ackCodes = new ArrayList<>();
+        for (KpiBatchLedgerService.GuardrailIssue w : preview.warnings) ackCodes.add(w.code);
+        KpiBatchLedgerService.CommitOutcome committed = batchLedgerService.commitBatch(incoming, preview.effectiveMode, targetBatchId, ackCodes);
+        String committedBatchId = committed.createdBatch.batchId;
+
+        if (!effectiveDetails.isEmpty()) {
+            for (DetailRow d : effectiveDetails) d.batchId = committedBatchId;
+            insertDetails(effectiveDetails);
+        }
+
+        recomputeSummaryFromActiveBatchesC5Capa(pi, committed.activeBatches, uploadedBy);
+        JSONObject payload = buildDataResponse(pCode, null);
+        payload.put("status", "SUCCESS")
+            .put("operation_id", committed.operationId)
+            .put("upload_mode", committed.uploadMode.name())
+            .put("active_batch_count", committed.activeBatches.size())
+            .put("parsed_period_count", 1)
+            .put("parsed_detail_count", effectiveDetails.size())
+            .put("message", committed.activeBatches.size() > 1
+                ? String.format("Đã cập nhật Đợt #%d cho CAPA C5.01–C5.03 (tổng hợp %d đợt).", committed.createdBatch.batchNo, committed.activeBatches.size())
+                : String.format("Đã tải lên thành công %d hồ sơ CAPA cho C5.01–C5.03.", effectiveDetails.size()));
+        return ResponseEntity.ok(payload.toString());
+    }
+
+    private void recomputeSummaryFromActiveBatchesC5Capa(PeriodInfo pi, List<KpiBatchLedgerService.BatchRecord> activeBatches, Integer actorId) {
+        jdbcTemplate.update("DELETE FROM dbo.kpi_c5_capa_summary WHERE period_code = ?", pi.periodCode);
+        if (activeBatches == null || activeBatches.isEmpty()) return;
+
+        int total = 0, onTime = 0, late = 0, open = 0, approved = 0;
+        for (KpiBatchLedgerService.BatchRecord b : activeBatches) {
+            if (b.metricsJson != null && !b.metricsJson.isEmpty()) {
+                try {
+                    JSONObject mj = new JSONObject(b.metricsJson);
+                    total += mj.optInt("total", b.numerator != null ? (int) Math.round(b.numerator) : 0);
+                    onTime += mj.optInt("on_time", 0);
+                    late += mj.optInt("late", 0);
+                    open += mj.optInt("open", 0);
+                    approved += mj.optInt("approved", 0);
+                    continue;
+                } catch (Exception ignore) {}
+            }
+            if (b.numerator != null) total += (int) Math.round(b.numerator);
+        }
+
+        SummaryRow s = new SummaryRow();
+        s.rowOrder = 1;
+        s.periodCode = pi.periodCode;
+        s.label = pi.label;
+        s.total = total;
+        s.onTime = onTime;
+        s.late = late;
+        s.open = Math.max(0, total - onTime - late);
+        s.approved = approved;
+        finalizeRates(s);
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        s.sourceMode = latest.sourceMode != null ? latest.sourceMode : "EXCEL_UPLOAD";
+        s.fileName = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+        s.batchId = latest.batchId;
+        s.notes = activeBatches.size() > 1
+            ? String.format("Tổng hợp từ %d đợt: %d CAPA mở; %d/%d đúng hạn (%.2f%%); %d/%d được duyệt (%.2f%%).",
+                activeBatches.size(), s.total, s.onTime, s.total, s.onTimeRate, s.approved, s.total, s.approvalRate)
+            : (latest.notes != null ? latest.notes : String.format("Tổng hợp từ %d hồ sơ CAPA.", s.total));
+        insertSummary(s, actorId);
+        syncAll(s, s.notes, "EXCEL_UPLOAD");
     }
 
     // ------------------------------------------------------------ sheet parsing
@@ -1073,6 +1427,19 @@ public class KpiC5CapaController {
         res.put("rows", rows);
 
         JSONObject selected = active != null ? active : latest;
+        String ledgerPeriod = selected != null ? selected.getString("period_code") : target.periodCode;
+        List<String> activeBatchIds = Collections.emptyList();
+        if (batchLedgerService != null && separateKpi == null && ledgerPeriod != null && !ledgerPeriod.isEmpty()) {
+            ensureLegacySeededC5Capa(ledgerPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(
+                res, "C5.01", ledgerPeriod,
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG
+            );
+            activeBatchIds = KpiBatchLedgerService.extractActiveBatchIds(
+                batchLedgerService.listBatches("C5.01", ledgerPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false)
+            );
+        }
+
         JSONArray details = new JSONArray();
         if (selected != null) {
             res.put("active_row", selected);
@@ -1118,11 +1485,24 @@ public class KpiC5CapaController {
                     selected.getInt("approved_count"), selected.getInt("total_capa_opened"), selected.getDouble("approval_rate")));
             }
 
-            List<Map<String, Object>> detailRows = jdbcTemplate.queryForList(
-                "SELECT TOP 1000 id, period_code, report_period_label, row_order, capa_code, capa_title, owner_unit, " +
-                "opened_date, due_date, completed_date, approval_status, is_approved, completion_status, is_on_time, days_diff, notes " +
-                "FROM dbo.kpi_c5_capa_details WHERE period_code = ? ORDER BY row_order ASC, id ASC",
-                selected.getString("period_code"));
+            List<Map<String, Object>> detailRows;
+            if (batchLedgerService != null && separateKpi == null && !activeBatchIds.isEmpty()) {
+                Object[] args = new Object[activeBatchIds.size() + 1];
+                args[0] = selected.getString("period_code");
+                for (int i = 0; i < activeBatchIds.size(); i++) args[i + 1] = activeBatchIds.get(i);
+                detailRows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1000 id, period_code, report_period_label, row_order, capa_code, capa_title, owner_unit, " +
+                    "opened_date, due_date, completed_date, approval_status, is_approved, completion_status, is_on_time, days_diff, notes " +
+                    "FROM dbo.kpi_c5_capa_details WHERE period_code = ? AND batch_id IN (" +
+                    KpiBatchLedgerService.buildInPlaceholders(activeBatchIds.size()) + ") ORDER BY row_order ASC, id ASC",
+                    args);
+            } else {
+                detailRows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1000 id, period_code, report_period_label, row_order, capa_code, capa_title, owner_unit, " +
+                    "opened_date, due_date, completed_date, approval_status, is_approved, completion_status, is_on_time, days_diff, notes " +
+                    "FROM dbo.kpi_c5_capa_details WHERE period_code = ? ORDER BY row_order ASC, id ASC",
+                    selected.getString("period_code"));
+            }
             for (Map<String, Object> d : detailRows) {
                 JSONObject dj = new JSONObject();
                 dj.put("id", d.get("id"));

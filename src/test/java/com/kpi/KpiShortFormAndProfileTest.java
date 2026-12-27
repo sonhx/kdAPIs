@@ -230,4 +230,140 @@ class KpiShortFormAndProfileTest {
                 .andExpect(jsonPath("$.restored_value").value(82.5))
                 .andExpect(jsonPath("$.active_input_profile").value("DEPT_LONG"));
     }
+
+    @Test
+    void h408ShortFormEnforcesYearFormatIntegerAndStrictInequalityAndIsolatesProfiles() throws Exception {
+        // 1. Short template download returns SHORT metadata stamped with H4.08
+        MvcResult tplRes = mockMvc.perform(get("/kpi/short/H4.08/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+        byte[] canonicalShort = tplRes.getResponse().getContentAsByteArray();
+        KpiTemplateProfileHelper.TemplateMetadata shortMeta = KpiTemplateProfileHelper.readMetadata(canonicalShort);
+        assertNotNull(shortMeta);
+        assertEquals("SHORT", shortMeta.profile);
+        assertTrue(shortMeta.kpiCodes.contains("H4.08"));
+
+        // 2. Valid short upload (2026, 90, 100) -> 200 OK, active_value = 90.0
+        byte[] validShort = fillH408ShortWorkbook(canonicalShort, "2026", 90.0, 100.0);
+        MockMultipartFile validFile = new MockMultipartFile(
+                "file", "mau_h408_khao_sat_viec_lam_cuu_sv.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                validShort
+        );
+        MvcResult okRes = mockMvc.perform(multipart("/kpi/short/H4.08/upload")
+                        .file(validFile)
+                        .param("period", "ANNUAL_2026"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JSONObject okJson = new JSONObject(okRes.getResponse().getContentAsString());
+        assertEquals("SUCCESS", okJson.getString("status"));
+        assertEquals(90.0, okJson.getDouble("active_value"), 0.001);
+
+        // 3. Invalid year formats -> 400 Bad Request
+        for (String badYear : List.of("2025-2026", "26", "1999", "2101")) {
+            byte[] badYearBytes = fillH408ShortWorkbook(canonicalShort, badYear, 90.0, 100.0);
+            MockMultipartFile badYearFile = new MockMultipartFile(
+                    "file", "mau_h408_bad_year.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    badYearBytes
+            );
+            mockMvc.perform(multipart("/kpi/short/H4.08/upload")
+                            .file(badYearFile)
+                            .param("period", "ANNUAL_2026"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.status").value("ERROR"));
+        }
+
+        // 4. Non-integer counts -> 400 Bad Request
+        byte[] nonIntBytes = fillH408ShortWorkbook(canonicalShort, "2026", 90.5, 100.0);
+        mockMvc.perform(multipart("/kpi/short/H4.08/upload")
+                        .file(new MockMultipartFile("file", "mau_h408_float.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", nonIntBytes))
+                        .param("period", "ANNUAL_2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // 5. Equal or smaller denominator -> 400 Bad Request
+        for (double[] badPair : new double[][]{{100.0, 100.0}, {105.0, 100.0}}) {
+            byte[] badRatioBytes = fillH408ShortWorkbook(canonicalShort, "2026", badPair[0], badPair[1]);
+            mockMvc.perform(multipart("/kpi/short/H4.08/upload")
+                            .file(new MockMultipartFile("file", "mau_h408_bad_ratio.xlsx",
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", badRatioBytes))
+                            .param("period", "ANNUAL_2026"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.status").value("ERROR"));
+        }
+
+        // 6. Manual save validations -> accept 90/100, reject 90.5/100 and 100/100
+        mockMvc.perform(post("/kpi/short/H4.08/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"ANNUAL_2026\",\"numerator\":90,\"denominator\":100}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_value").value(90.0));
+
+        mockMvc.perform(post("/kpi/short/H4.08/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"ANNUAL_2026\",\"numerator\":90.5,\"denominator\":100}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        mockMvc.perform(post("/kpi/short/H4.08/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"ANNUAL_2026\",\"numerator\":100,\"denominator\":100}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // 7. Long template from KpiH408Controller is stamped LONG & rejected by short upload
+        KpiH408Controller h408LongController = new KpiH408Controller();
+        MockMvc h408LongMockMvc = MockMvcBuilders.standaloneSetup(h408LongController).build();
+        MvcResult longTplRes = h408LongMockMvc.perform(get("/kpi/h408/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+        byte[] longTemplateBytes = longTplRes.getResponse().getContentAsByteArray();
+        KpiTemplateProfileHelper.TemplateMetadata longMeta = KpiTemplateProfileHelper.readMetadata(longTemplateBytes);
+        assertNotNull(longMeta);
+        assertEquals("LONG", longMeta.profile);
+        assertTrue(longMeta.kpiCodes.contains("H4.08"));
+
+        mockMvc.perform(multipart("/kpi/short/H4.08/upload")
+                        .file(new MockMultipartFile("file", "mau_h408_long.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", longTemplateBytes))
+                        .param("period", "ANNUAL_2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // 8. Canonical SHORT H4.08 template is rejected by long KpiH408Controller upload
+        h408LongMockMvc.perform(multipart("/kpi/h408/upload")
+                        .file(new MockMultipartFile("file", "mau_h408_short.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", validShort))
+                        .param("period", "ANNUAL_2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+    }
+
+    private byte[] fillH408ShortWorkbook(byte[] templateBytes, String year, double employed, double total) throws Exception {
+        byte[] filled;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheet("TongHop");
+            assertNotNull(sheet, "TongHop sheet must exist");
+            Row row5 = sheet.getRow(4);
+            if (row5 == null) row5 = sheet.createRow(4);
+            Cell yearCell = row5.getCell(0);
+            if (yearCell == null) yearCell = row5.createCell(0);
+            yearCell.setCellValue(year);
+            Cell empCell = row5.getCell(1);
+            if (empCell == null) empCell = row5.createCell(1);
+            empCell.setCellValue(employed);
+            Cell totCell = row5.getCell(2);
+            if (totCell == null) totCell = row5.createCell(2);
+            totCell.setCellValue(total);
+            wb.write(bos);
+            filled = bos.toByteArray();
+        }
+        return KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                filled, "SHORT", "H4.08", "mau_h408_khao_sat_viec_lam_cuu_sv.xlsx"
+        );
+    }
 }

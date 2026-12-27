@@ -1,5 +1,7 @@
 package com.kpi;
 
+import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.xssf.usermodel.XSSFCell;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -299,6 +301,38 @@ public final class KpiTemplateProfileHelper {
             return xml.replace("</cp:coreProperties>", "<cp:keywords>" + escapedTag + "</cp:keywords></cp:coreProperties>");
         }
         return xml;
+    }
+
+    /**
+     * Clear OOXML cell content/type attributes before overwriting an Apache POI cell.
+     * Prevents illegal XML (e.g. {@code <c t="s"><v>0</v><is>...</is></c>} or
+     * {@code <c t="inlineStr"><v>...</v></c>}) when modifying openpyxl-generated inlineStr cells.
+     */
+    public static void clearCellXmlBeforeWrite(Cell cell) {
+        if (cell instanceof XSSFCell xssfCell) {
+            var ct = xssfCell.getCTCell();
+            if (ct.isSetIs()) ct.unsetIs();
+            if (ct.isSetV()) ct.unsetV();
+            if (ct.isSetT()) ct.unsetT();
+        }
+    }
+
+    public static void setCellStringSafely(Cell cell, String value) {
+        if (cell == null) return;
+        clearCellXmlBeforeWrite(cell);
+        cell.setCellValue(value);
+    }
+
+    public static void setCellNumericSafely(Cell cell, double value) {
+        if (cell == null) return;
+        clearCellXmlBeforeWrite(cell);
+        cell.setCellValue(value);
+    }
+
+    public static void setCellBlankSafely(Cell cell) {
+        if (cell == null) return;
+        clearCellXmlBeforeWrite(cell);
+        cell.setBlank();
     }
 
     private static String escapeXml(String s) {

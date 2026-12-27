@@ -16,6 +16,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -44,6 +45,9 @@ public class KpiG203Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -146,7 +150,16 @@ public class KpiG203Controller {
     public ResponseEntity<String> uploadExcel(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "shared_denominator", required = false, defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
         JSONObject result = new JSONObject();
         try {
             if (file == null || file.isEmpty()) {
@@ -157,11 +170,12 @@ public class KpiG203Controller {
 
             String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : TEMPLATE_FILENAME;
             String batchId = UUID.randomUUID().toString();
+            byte[] fileBytes = file.getBytes();
 
             Map<String, TrainingRecord> parsedMap = new LinkedHashMap<>();
             List<String> validationErrors = new ArrayList<>();
 
-            try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
+            try (InputStream is = new ByteArrayInputStream(fileBytes); Workbook workbook = WorkbookFactory.create(is)) {
                 FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
                 Sheet dataSheet = findDataSheet(workbook);
                 if (dataSheet == null) {
@@ -190,6 +204,37 @@ public class KpiG203Controller {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            if (batchLedgerService != null && parsedMap.size() == 1) {
+                TrainingRecord rec = parsedMap.values().iterator().next();
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = "G2.03";
+                incoming.periodCode = rec.periodCode;
+                incoming.reportPeriodLabel = rec.schoolYear;
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+                incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+                incoming.numerator = (double) rec.trainedLecturers;
+                incoming.denominator = (double) rec.totalLecturers;
+                incoming.sharedDenominator = sharedDenominator;
+                incoming.computedValue = rec.trainedRate;
+                incoming.rowCount = 1;
+                incoming.sourceMode = "EXCEL_UPLOAD";
+                incoming.batchLabel = batchLabel;
+                incoming.sourceOrgId = sourceOrgId;
+                incoming.sourceOrgName = sourceOrgName;
+                incoming.fileName = originalFilename;
+                incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+                incoming.notes = rec.notes;
+                incoming.uploadedBy = uploadedBy;
+                incoming.uploadedByName = uploadedByName;
+                return batchLedgerService.executeSummaryMultiBatchUpload(
+                    incoming, KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    dryRun, confirmWarnings, "%",
+                    () -> ensureLegacySeededG203(rec.periodCode),
+                    committed -> recomputeG203FromActiveBatches(rec.periodCode, committed.activeBatches, committed.aggregate, uploadedBy),
+                    () -> buildDataResponse(rec.periodCode)
+                );
             }
 
             String lastPeriodCode = null;
@@ -393,10 +438,22 @@ public class KpiG203Controller {
     // 5. DELETE /kpi/g203/data
     // -------------------------------------------------------------------------
     @DeleteMapping("/data")
-    public ResponseEntity<String> deleteData(@RequestParam(value = "period", required = false) String period) {
+    public ResponseEntity<String> deleteData(
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject res = new JSONObject();
         try {
             String normalizedPeriod = normalizePeriod(period, null);
+            if (batchLedgerService != null) {
+                return batchLedgerService.executeDeleteAllBatches(
+                    "G2.03", normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    KpiShortFormController.ShortShape.RATIO, actorId, actorName,
+                    () -> ensureLegacySeededG203(normalizedPeriod),
+                    () -> { jdbcTemplate.update("DELETE FROM dbo.kpi_g203_qa_obe_training WHERE period_code = ?", normalizedPeriod); invalidateKpiCache(); },
+                    () -> buildDataResponse(normalizedPeriod)
+                );
+            }
             int deleted = jdbcTemplate.update("DELETE FROM dbo.kpi_g203_qa_obe_training WHERE period_code = ?", normalizedPeriod);
             res.put("status", "SUCCESS");
             res.put("deleted", deleted);
@@ -408,6 +465,77 @@ public class KpiG203Controller {
             res.put("message", "Lỗi xóa dữ liệu G2.03: " + e.getMessage());
             return ResponseEntity.internalServerError().body(res.toString());
         }
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchG203(@PathVariable("batchId") String batchId, @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId, @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(period, null);
+        return batchLedgerService.executeDeleteSingleBatch("G2.03", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            batchId, actorId, actorName, () -> ensureLegacySeededG203(p),
+            outcome -> recomputeG203FromActiveBatches(p, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(p));
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchG203(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        return batchLedgerService.executeRenameBatch("G2.03", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildDataResponse(p));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchG203(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        return batchLedgerService.executeRestoreBatch("G2.03", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            body, outcome -> recomputeG203FromActiveBatches(p, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataResponse(p));
+    }
+
+    private void ensureLegacySeededG203(String periodCode) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, school_year, total_lecturers, trained_lecturers, trained_rate, source_mode, file_name, notes, uploaded_by, batch_id " +
+                "FROM dbo.kpi_g203_qa_obe_training WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int trained = r.get("trained_lecturers") instanceof Number ? ((Number) r.get("trained_lecturers")).intValue() : 0;
+            int tot = r.get("total_lecturers") instanceof Number ? ((Number) r.get("total_lecturers")).intValue() : 0;
+            double rate = r.get("trained_rate") instanceof Number ? ((Number) r.get("trained_rate")).doubleValue() : 0.0;
+            batchLedgerService.ensureLegacyRosterSeeded("G2.03", periodCode, Objects.toString(r.get("school_year"), periodCode),
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, Objects.toString(r.get("batch_id"), "LEGACY_G203_" + periodCode),
+                KpiShortFormController.ShortShape.RATIO, (double) trained, (double) tot, rate, 1,
+                Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"), Objects.toString(r.get("file_name"), null),
+                Objects.toString(r.get("notes"), null), r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null);
+        } catch (Exception e) { log.debug("ensureLegacySeededG203 notice: {}", e.getMessage()); }
+    }
+
+    private void recomputeG203FromActiveBatches(String periodCode, List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            KpiBatchLedgerService.AggregateSnapshot agg, Integer actorId) {
+        if (activeBatches == null || activeBatches.isEmpty() || agg == null || agg.computedValue == null) {
+            jdbcTemplate.update("DELETE FROM dbo.kpi_g203_qa_obe_training WHERE period_code = ?", periodCode);
+            invalidateKpiCache();
+            return;
+        }
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        String sy = normalizeSchoolYear(periodCode);
+        TrainingRecord rec = new TrainingRecord();
+        rec.periodCode = periodCode;
+        rec.schoolYear = sy != null ? sy : "2025-2026";
+        rec.rowOrder = 1;
+        rec.trainedLecturers = agg.numerator != null ? (int) Math.round(agg.numerator) : 0;
+        rec.totalLecturers = agg.denominator != null ? (int) Math.round(agg.denominator) : 0;
+        rec.trainedRate = agg.computedValue;
+        rec.fileName = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+        rec.batchId = latest.batchId;
+        rec.notes = activeBatches.size() > 1
+            ? String.format("Tổng hợp từ %d đợt: %,d / %,d GV tập huấn QA/OBE (%.2f%%).", activeBatches.size(), rec.trainedLecturers, rec.totalLecturers, rec.trainedRate)
+            : (latest.notes != null ? latest.notes : "");
+        upsertRecord(rec, latest.sourceMode != null ? latest.sourceMode : "EXCEL_UPLOAD", actorId);
+        syncRecordToKpiDataPoints(rec, "EXCEL_UPLOAD", rec.fileName);
+        invalidateKpiCache();
     }
 
     private void upsertRecord(TrainingRecord rec, String sourceMode, Integer uploadedBy) {
@@ -590,6 +718,11 @@ public class KpiG203Controller {
         if (latestFileName != null && !latestFileName.isEmpty()) res.put("file_name", latestFileName);
         if (latestUploadedAt != null && !latestUploadedAt.isEmpty()) res.put("uploaded_at", latestUploadedAt);
         if (latestBatchId != null && !latestBatchId.isEmpty()) res.put("batch_id", latestBatchId);
+
+        if (batchLedgerService != null && targetPeriod != null && !targetPeriod.isEmpty()) {
+            ensureLegacySeededG203(targetPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(res, "G2.03", targetPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+        }
 
         return res;
     }

@@ -82,6 +82,9 @@ public class KpiH408Controller {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
+
     @PostConstruct
     public void init() {
         // Tables dbo.alumni_responses and dbo.kpi_h408_employment_summary are managed via migration V78.
@@ -364,6 +367,12 @@ public class KpiH408Controller {
 
             wb.write(out);
             byte[] data = out.toByteArray();
+            data = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                    data,
+                    KpiTemplateProfileHelper.PROFILE_LONG,
+                    "H4.08",
+                    TEMPLATE_FILENAME
+            );
 
             HttpHeaders respHeaders = new HttpHeaders();
             respHeaders.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
@@ -628,7 +637,17 @@ public class KpiH408Controller {
     public ResponseEntity<String> uploadSurveyFile(
         @RequestParam("file") MultipartFile file,
         @RequestParam(value = "period", required = false) String period,
-        @RequestParam(value = "user_id", required = false) Integer userId
+        @RequestParam(value = "user_id", required = false) Integer userId,
+        @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+        @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+        @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+        @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+        @RequestParam(value = "batch_label", required = false) String batchLabel,
+        @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+        @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+        @RequestParam(value = "duplicate_strategy", required = false, defaultValue = "SKIP_DUPLICATES") String duplicateStrategy,
+        @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+        @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings
     ) {
         JSONObject res = new JSONObject();
         if (file == null || file.isEmpty()) {
@@ -638,16 +657,32 @@ public class KpiH408Controller {
         }
 
         try {
+            Integer actorId = uploadedBy != null ? uploadedBy : userId;
             String fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "alumni_survey.xlsx";
             String lowerName = fileName.toLowerCase(Locale.ROOT);
             PeriodInfo pInfo = normalizePeriod(period, null);
             String batchId = "ALUMNI_H408_" + System.currentTimeMillis();
+            byte[] fileBytes = file.getBytes();
+
+            if (!lowerName.endsWith(".csv")) {
+                String profileError = KpiTemplateProfileHelper.validateUploadedTemplate(
+                        fileBytes,
+                        "H4.08",
+                        KpiTemplateProfileHelper.PROFILE_LONG,
+                        true
+                );
+                if (profileError != null) {
+                    res.put("status", "ERROR");
+                    res.put("message", profileError);
+                    return ResponseEntity.badRequest().body(res.toString());
+                }
+            }
 
             List<AlumniRow> parsedRows;
             if (lowerName.endsWith(".csv")) {
-                parsedRows = parseCsv(file.getInputStream());
+                parsedRows = parseCsv(new ByteArrayInputStream(fileBytes));
             } else {
-                parsedRows = parseExcel(file.getInputStream());
+                parsedRows = parseExcel(new ByteArrayInputStream(fileBytes));
             }
 
             if (parsedRows.isEmpty()) {
@@ -702,6 +737,14 @@ public class KpiH408Controller {
             }
 
             BigDecimal employmentRate = calcRate(employedWithin12mCount, totalResponders);
+            if (batchLedgerService != null) {
+                return handleMultiBatchUploadH408(
+                    pInfo, parsedRows, totalResponders, employedWithin12mCount, employmentRate.doubleValue(),
+                    fileBytes, fileName, actorId, uploadedByName,
+                    KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    batchLabel, sourceOrgId, sourceOrgName, duplicateStrategy, dryRun, confirmWarnings
+                );
+            }
             String summaryNotes = String.format(
                 "H4.08 (Khảo sát cựu SV - %s): %d/%d SV đã có việc làm trong 12 tháng (%.2f%%). " +
                 "Đã có việc làm: Dưới 3t=%d, 3-6t=%d, 6-12t=%d, Trên 12t=%d, Trống=%d. " +
@@ -716,57 +759,7 @@ public class KpiH408Controller {
             jdbcTemplate.update("DELETE FROM dbo.kpi_h408_employment_summary WHERE period_code = ?", pInfo.periodCode);
 
             // Batch insert sanitized responses into shared dbo.alumni_responses
-            String insertRespSql =
-                "INSERT INTO dbo.alumni_responses (" +
-                "period_code, report_period_label, row_order, submitted_at, sid_raw, sid_normalized, is_latest_by_sid, " +
-                "gender, education_level, major, graduation_year, training_mode, campus, " +
-                "employment_status, time_to_employment, time_to_employment_code, job_source, monthly_income, " +
-                "employer_type, job_relevance, knowledge_usefulness, knowledge_usefulness_2, " +
-                "ratings_json, avg_satisfaction_score, most_satisfied_feedback, improvement_feedback, other_suggestions, " +
-                "source_mode, slink_response_id, file_name, batch_id, uploaded_by" +
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'EXCEL_UPLOAD', NULL, ?, ?, ?)";
-
-            jdbcTemplate.batchUpdate(insertRespSql, new BatchPreparedStatementSetter() {
-                @Override
-                public void setValues(PreparedStatement ps, int i) throws SQLException {
-                    AlumniRow r = parsedRows.get(i);
-                    ps.setNString(1, pInfo.periodCode);
-                    ps.setNString(2, pInfo.label);
-                    ps.setInt(3, r.rowOrder);
-                    if (r.submittedAt != null) ps.setTimestamp(4, Timestamp.valueOf(r.submittedAt)); else ps.setNull(4, Types.TIMESTAMP);
-                    setNullableNString(ps, 5, r.sidRaw);
-                    setNullableNString(ps, 6, r.sidNormalized);
-                    ps.setBoolean(7, r.isLatestBySid);
-                    setNullableNString(ps, 8, r.gender);
-                    setNullableNString(ps, 9, r.educationLevel);
-                    setNullableNString(ps, 10, r.major);
-                    setNullableNString(ps, 11, r.graduationYear);
-                    setNullableNString(ps, 12, r.trainingMode);
-                    setNullableNString(ps, 13, r.campus);
-                    setNullableNString(ps, 14, r.employmentStatus);
-                    setNullableNString(ps, 15, r.timeToEmployment);
-                    ps.setNString(16, r.timeToEmploymentCode);
-                    setNullableNString(ps, 17, r.jobSource);
-                    setNullableNString(ps, 18, r.monthlyIncome);
-                    setNullableNString(ps, 19, r.employerType);
-                    setNullableNString(ps, 20, r.jobRelevance);
-                    setNullableNString(ps, 21, r.knowledgeUsefulness);
-                    setNullableNString(ps, 22, r.knowledgeUsefulness2);
-                    setNullableNString(ps, 23, r.ratingsJson);
-                    if (r.avgSatisfactionScore != null) ps.setBigDecimal(24, r.avgSatisfactionScore); else ps.setNull(24, Types.DECIMAL);
-                    setNullableNString(ps, 25, r.mostSatisfiedFeedback);
-                    setNullableNString(ps, 26, r.improvementFeedback);
-                    setNullableNString(ps, 27, r.otherSuggestions);
-                    setNullableNString(ps, 28, truncate(fileName, 255));
-                    ps.setNString(29, batchId);
-                    if (userId != null) ps.setInt(30, userId); else ps.setNull(30, Types.INTEGER);
-                }
-
-                @Override
-                public int getBatchSize() {
-                    return parsedRows.size();
-                }
-            });
+            batchInsertAlumniRows(pInfo, parsedRows, fileName, batchId, actorId);
 
             // Insert H4.08 summary row
             jdbcTemplate.update(
@@ -779,7 +772,7 @@ public class KpiH408Controller {
                 pInfo.periodCode, pInfo.label, totalRawRows, duplicateIgnoredCount, totalResponders,
                 employedWithin12mCount, over12mCount, blankTimeCount,
                 under3mCount, from3To6mCount, from6To12mCount, otherTimeCount,
-                employmentRate, truncate(summaryNotes, 1000), truncate(fileName, 255), userId, batchId
+                employmentRate, truncate(summaryNotes, 1000), truncate(fileName, 255), actorId, batchId
             );
 
             JSONObject payload = buildDataPayload(pInfo.periodCode, false);
@@ -807,10 +800,19 @@ public class KpiH408Controller {
      */
     @DeleteMapping("/data")
     @Transactional
-    public ResponseEntity<String> deletePeriodData(@RequestParam("period") String period) {
+    public ResponseEntity<String> deletePeriodData(
+            @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject res = new JSONObject();
         try {
             PeriodInfo pInfo = normalizePeriod(period, null);
+            if (batchLedgerService != null) {
+                return batchLedgerService.executeDeleteAllBatches("H4.08", pInfo.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    KpiShortFormController.ShortShape.RATIO, actorId, actorName, () -> ensureLegacySeededH408(pInfo.periodCode),
+                    () -> jdbcTemplate.update("DELETE FROM dbo.kpi_h408_employment_summary WHERE period_code = ?", pInfo.periodCode),
+                    () -> buildDataPayload(pInfo.periodCode, false));
+            }
             int respDeleted = jdbcTemplate.update("DELETE FROM dbo.alumni_responses WHERE period_code = ?", pInfo.periodCode);
             int sumDeleted = jdbcTemplate.update("DELETE FROM dbo.kpi_h408_employment_summary WHERE period_code = ?", pInfo.periodCode);
             res.put("status", "SUCCESS");
@@ -824,6 +826,255 @@ public class KpiH408Controller {
             res.put("message", "Lỗi xóa dữ liệu H4.08: " + e.getMessage());
             return ResponseEntity.internalServerError().body(res.toString());
         }
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    @Transactional
+    public ResponseEntity<String> deleteSingleBatchH408(@PathVariable("batchId") String batchId, @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId, @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo pInfo = normalizePeriod(period, null);
+        return batchLedgerService.executeDeleteSingleBatch("H4.08", pInfo.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            batchId, actorId, actorName, () -> ensureLegacySeededH408(pInfo.periodCode),
+            outcome -> recomputeH408FromActiveBatches(pInfo, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataPayload(pInfo.periodCode, false));
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchH408(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo pInfo = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        return batchLedgerService.executeRenameBatch("H4.08", pInfo.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildDataPayload(pInfo.periodCode, false));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    @Transactional
+    public ResponseEntity<String> restoreBatchH408(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo pInfo = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        return batchLedgerService.executeRestoreBatch("H4.08", pInfo.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.RATIO,
+            body, outcome -> recomputeH408FromActiveBatches(pInfo, outcome.activeBatches, outcome.aggregate, actorId), () -> buildDataPayload(pInfo.periodCode, false));
+    }
+
+    private void batchInsertAlumniRows(PeriodInfo pInfo, List<AlumniRow> rows, String fileName, String batchId, Integer actorId) {
+        String insertRespSql =
+            "INSERT INTO dbo.alumni_responses (" +
+            "period_code, report_period_label, row_order, submitted_at, sid_raw, sid_normalized, is_latest_by_sid, " +
+            "gender, education_level, major, graduation_year, training_mode, campus, " +
+            "employment_status, time_to_employment, time_to_employment_code, job_source, monthly_income, " +
+            "employer_type, job_relevance, knowledge_usefulness, knowledge_usefulness_2, " +
+            "ratings_json, avg_satisfaction_score, most_satisfied_feedback, improvement_feedback, other_suggestions, " +
+            "source_mode, slink_response_id, file_name, batch_id, uploaded_by" +
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'EXCEL_UPLOAD', NULL, ?, ?, ?)";
+        jdbcTemplate.batchUpdate(insertRespSql, new BatchPreparedStatementSetter() {
+            @Override
+            public void setValues(PreparedStatement ps, int i) throws SQLException {
+                AlumniRow r = rows.get(i);
+                ps.setNString(1, pInfo.periodCode);
+                ps.setNString(2, pInfo.label);
+                ps.setInt(3, r.rowOrder);
+                if (r.submittedAt != null) ps.setTimestamp(4, Timestamp.valueOf(r.submittedAt)); else ps.setNull(4, Types.TIMESTAMP);
+                setNullableNString(ps, 5, r.sidRaw);
+                setNullableNString(ps, 6, r.sidNormalized);
+                ps.setBoolean(7, r.isLatestBySid);
+                setNullableNString(ps, 8, r.gender);
+                setNullableNString(ps, 9, r.educationLevel);
+                setNullableNString(ps, 10, r.major);
+                setNullableNString(ps, 11, r.graduationYear);
+                setNullableNString(ps, 12, r.trainingMode);
+                setNullableNString(ps, 13, r.campus);
+                setNullableNString(ps, 14, r.employmentStatus);
+                setNullableNString(ps, 15, r.timeToEmployment);
+                ps.setNString(16, r.timeToEmploymentCode);
+                setNullableNString(ps, 17, r.jobSource);
+                setNullableNString(ps, 18, r.monthlyIncome);
+                setNullableNString(ps, 19, r.employerType);
+                setNullableNString(ps, 20, r.jobRelevance);
+                setNullableNString(ps, 21, r.knowledgeUsefulness);
+                setNullableNString(ps, 22, r.knowledgeUsefulness2);
+                setNullableNString(ps, 23, r.ratingsJson);
+                if (r.avgSatisfactionScore != null) ps.setBigDecimal(24, r.avgSatisfactionScore); else ps.setNull(24, Types.DECIMAL);
+                setNullableNString(ps, 25, r.mostSatisfiedFeedback);
+                setNullableNString(ps, 26, r.improvementFeedback);
+                setNullableNString(ps, 27, r.otherSuggestions);
+                setNullableNString(ps, 28, truncate(fileName, 255));
+                ps.setNString(29, batchId);
+                if (actorId != null) ps.setInt(30, actorId); else ps.setNull(30, Types.INTEGER);
+            }
+            @Override
+            public int getBatchSize() { return rows.size(); }
+        });
+    }
+
+    private Map<String, Set<String>> loadExistingSidKeysByBatchH408(String pCode, List<KpiBatchLedgerService.BatchRecord> activeBatches) {
+        Map<String, Set<String>> map = new LinkedHashMap<>();
+        List<String> ids = KpiBatchLedgerService.extractActiveBatchIds(activeBatches);
+        if (ids.isEmpty()) return map;
+        Object[] args = new Object[ids.size() + 1];
+        args[0] = pCode;
+        for (int i = 0; i < ids.size(); i++) args[i + 1] = ids.get(i);
+        try {
+            for (Map<String, Object> r : jdbcTemplate.queryForList(
+                    "SELECT batch_id, sid_normalized FROM dbo.alumni_responses WHERE period_code = ? AND sid_normalized IS NOT NULL AND batch_id IN ("
+                            + KpiBatchLedgerService.buildInPlaceholders(ids.size()) + ")", args)) {
+                String bId = Objects.toString(r.get("batch_id"), "");
+                String sid = Objects.toString(r.get("sid_normalized"), "");
+                if (!bId.isEmpty() && !sid.isEmpty()) map.computeIfAbsent(bId, x -> new HashSet<>()).add(sid);
+            }
+        } catch (Exception e) { log.debug("loadExistingSidKeysByBatchH408 notice: {}", e.getMessage()); }
+        return map;
+    }
+
+    private void ensureLegacySeededH408(String periodCode) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_code, report_period_label, total_responders, employed_within_12m_count, employment_rate, source_mode, file_name, notes, uploaded_by, batch_id " +
+                "FROM dbo.kpi_h408_employment_summary WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int emp = r.get("employed_within_12m_count") instanceof Number ? ((Number) r.get("employed_within_12m_count")).intValue() : 0;
+            int tot = r.get("total_responders") instanceof Number ? ((Number) r.get("total_responders")).intValue() : 0;
+            double rate = r.get("employment_rate") instanceof Number ? ((Number) r.get("employment_rate")).doubleValue() : 0.0;
+            batchLedgerService.ensureLegacyRosterSeeded("H4.08", periodCode, Objects.toString(r.get("report_period_label"), periodCode),
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, Objects.toString(r.get("batch_id"), "LEGACY_H408_" + periodCode),
+                KpiShortFormController.ShortShape.RATIO, (double) emp, (double) tot, rate, Math.max(tot, 1),
+                Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"), Objects.toString(r.get("file_name"), null),
+                Objects.toString(r.get("notes"), null), r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null);
+        } catch (Exception e) { log.debug("ensureLegacySeededH408 notice: {}", e.getMessage()); }
+    }
+
+    private ResponseEntity<String> handleMultiBatchUploadH408(
+            PeriodInfo pInfo, List<AlumniRow> parsedRows, int totalResponders, int employedWithin12mCount, double empRate,
+            byte[] fileBytes, String fileName, Integer actorId, String uploadedByName,
+            KpiBatchLedgerService.UploadMode requestedMode, String targetBatchId, String batchLabel,
+            String sourceOrgId, String sourceOrgName, String duplicateStrategy, boolean dryRun, boolean confirmWarnings) {
+        if (!dryRun && batchLedgerService.isPeriodApproved("H4.08", pInfo.periodCode)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("H4.08", pInfo.periodCode);
+        }
+        ensureLegacySeededH408(pInfo.periodCode);
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = batchLedgerService.listBatches("H4.08", pInfo.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false);
+        KpiBatchLedgerService.RosterOverlapResult overlap = null;
+        if (!activeBatches.isEmpty() && requestedMode != KpiBatchLedgerService.UploadMode.REPLACE_ALL) {
+            Map<String, String> incomingKeys = new LinkedHashMap<>();
+            for (AlumniRow r : parsedRows) {
+                if (r.isLatestBySid && r.sidNormalized != null && !r.sidNormalized.isEmpty()) {
+                    incomingKeys.put(r.sidNormalized, r.sidRaw != null ? r.sidRaw : r.sidNormalized);
+                }
+            }
+            String excludeId = requestedMode == KpiBatchLedgerService.UploadMode.REPLACE_BATCH ? targetBatchId : null;
+            overlap = KpiBatchLedgerService.detectRosterOverlap(incomingKeys, loadExistingSidKeysByBatchH408(pInfo.periodCode, activeBatches), activeBatches, excludeId);
+        }
+
+        boolean skipDuplicates = !"KEEP_NEW".equalsIgnoreCase(duplicateStrategy);
+        List<AlumniRow> effectiveRows = parsedRows;
+        int effEmp = employedWithin12mCount, effTotal = totalResponders;
+        if (overlap != null && overlap.duplicateCount > 0 && skipDuplicates && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            List<AlumniRow> filtered = new ArrayList<>();
+            int emp = 0, tot = 0;
+            for (AlumniRow r : parsedRows) {
+                if (r.sidNormalized != null && overlap.duplicateKeys.contains(r.sidNormalized)) continue;
+                filtered.add(r);
+                if (r.isLatestBySid) {
+                    tot++;
+                    if (isCountedEmployedWithin12m(r.employmentStatus, r.timeToEmploymentCode)) emp++;
+                }
+            }
+            effectiveRows = filtered; effEmp = emp; effTotal = tot;
+        }
+        double effRate = calcRate(effEmp, effTotal).doubleValue();
+
+        KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+        incoming.kpiCode = "H4.08"; incoming.periodCode = pInfo.periodCode; incoming.reportPeriodLabel = pInfo.label;
+        incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG; incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+        incoming.numerator = (double) effEmp; incoming.denominator = (double) effTotal;
+        incoming.computedValue = effRate; incoming.rowCount = Math.max(effectiveRows.size(), 1);
+        incoming.sourceMode = "EXCEL_UPLOAD"; incoming.batchLabel = batchLabel; incoming.sourceOrgId = sourceOrgId;
+        incoming.sourceOrgName = sourceOrgName; incoming.fileName = fileName;
+        incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+        incoming.uploadedBy = actorId; incoming.uploadedByName = uploadedByName;
+
+        KpiBatchLedgerService.PreviewReport preview = batchLedgerService.evaluatePreview(incoming, requestedMode, targetBatchId, activeBatches);
+        if (overlap != null && overlap.duplicateCount > 0 && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            KpiBatchLedgerService.attachRosterOverlapWarning(preview, overlap, "phiếu khảo sát cựu SV (trùng SID)");
+        }
+        if (dryRun) {
+            return KpiBatchLedgerService.buildPreviewResponse("H4.08", pInfo.periodCode, pInfo.label, "%", batchLedgerService.isPeriodApproved("H4.08", pInfo.periodCode), preview);
+        }
+        if (preview.requiresModeSelection) return KpiBatchLedgerService.buildModeRequiredResponse(pInfo.periodCode, activeBatches.size(), preview);
+        if (preview.hasHardErrors()) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", preview.hardErrors.get(0).message).put("preview", KpiBatchLedgerService.previewToJson(preview)).toString());
+        if (preview.hasWarnings() && !confirmWarnings) return KpiBatchLedgerService.buildWarningsConflictResponse(pInfo.periodCode, preview);
+
+        List<String> ackCodes = new ArrayList<>();
+        for (KpiBatchLedgerService.GuardrailIssue w : preview.warnings) ackCodes.add(w.code);
+        KpiBatchLedgerService.CommitOutcome committed = batchLedgerService.commitBatch(incoming, preview.effectiveMode, targetBatchId, ackCodes);
+        String committedBatchId = committed.createdBatch.batchId;
+
+        if (!effectiveRows.isEmpty()) {
+            batchInsertAlumniRows(pInfo, effectiveRows, fileName, committedBatchId, actorId);
+        }
+        recomputeH408FromActiveBatches(pInfo, committed.activeBatches, committed.aggregate, actorId);
+
+        JSONObject payload = buildDataPayload(pInfo.periodCode, false);
+        payload.put("status", "SUCCESS").put("operation_id", committed.operationId)
+            .put("upload_mode", committed.uploadMode.name()).put("active_batch_count", committed.activeBatches.size())
+            .put("batch_id", committedBatchId).put("file_name", fileName)
+            .put("message", committed.activeBatches.size() > 1
+                ? String.format("Đã cập nhật Đợt #%d cho H4.08 (tổng hợp %d đợt = %.2f%%).", committed.createdBatch.batchNo, committed.activeBatches.size(), payload.optDouble("active_value", effRate))
+                : String.format("Đã tải lên dữ liệu khảo sát H4.08 thành công (%.2f%%).", effRate));
+        return ResponseEntity.ok(payload.toString());
+    }
+
+    private void recomputeH408FromActiveBatches(PeriodInfo pInfo, List<KpiBatchLedgerService.BatchRecord> activeBatches,
+            KpiBatchLedgerService.AggregateSnapshot agg, Integer actorId) {
+        jdbcTemplate.update("DELETE FROM dbo.kpi_h408_employment_summary WHERE period_code = ?", pInfo.periodCode);
+        if (activeBatches == null || activeBatches.isEmpty()) return;
+        List<String> activeIds = KpiBatchLedgerService.extractActiveBatchIds(activeBatches);
+        if (activeIds.isEmpty()) return;
+        Object[] args = new Object[activeIds.size() + 1];
+        args[0] = pInfo.periodCode;
+        for (int i = 0; i < activeIds.size(); i++) args[i + 1] = activeIds.get(i);
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+            "SELECT id, sid_normalized, submitted_at, row_order, is_latest_by_sid, employment_status, time_to_employment_code " +
+            "FROM dbo.alumni_responses WHERE period_code = ? AND batch_id IN (" + KpiBatchLedgerService.buildInPlaceholders(activeIds.size()) + ") ORDER BY id ASC", args);
+
+        int totalRaw = rows.size();
+        int totalResp = 0, empWithin12m = 0, over12m = 0, blankCnt = 0, under3m = 0, from3To6 = 0, from6To12 = 0, otherCnt = 0, notEmp = 0, dupIgnored = 0;
+        Set<String> seenSids = new HashSet<>();
+        for (Map<String, Object> r : rows) {
+            boolean isLatest = Boolean.TRUE.equals(r.get("is_latest_by_sid")) || "1".equals(String.valueOf(r.get("is_latest_by_sid")));
+            if (!isLatest) { dupIgnored++; continue; }
+            String sid = r.get("sid_normalized") != null ? String.valueOf(r.get("sid_normalized")) : "";
+            if (!sid.isEmpty() && !seenSids.add(sid)) { dupIgnored++; continue; }
+            totalResp++;
+            String empStatus = Objects.toString(r.get("employment_status"), "");
+            if (!isCurrentlyEmployed(empStatus)) { notEmp++; continue; }
+            String code = Objects.toString(r.get("time_to_employment_code"), "BLANK");
+            switch (code) {
+                case "UNDER_3M" -> { under3m++; empWithin12m++; }
+                case "FROM_3_TO_6M" -> { from3To6++; empWithin12m++; }
+                case "FROM_6_TO_12M" -> { from6To12++; empWithin12m++; }
+                case "OTHER" -> { otherCnt++; empWithin12m++; }
+                case "OVER_12M" -> over12m++;
+                default -> blankCnt++;
+            }
+        }
+        BigDecimal rate = calcRate(empWithin12m, totalResp);
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        String fileSummary = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+        String notes = String.format("H4.08 (%s): %d/%d SV có việc làm trong 12 tháng (%.2f%%). Chưa có việc/Khác=%d, bỏ qua %d trùng SID.",
+            fileSummary, empWithin12m, totalResp, rate.doubleValue(), notEmp, dupIgnored);
+        jdbcTemplate.update(
+            "INSERT INTO dbo.kpi_h408_employment_summary (" +
+            "period_code, report_period_label, total_raw_rows, duplicate_ignored_count, total_responders, " +
+            "employed_within_12m_count, over_12m_count, blank_time_count, " +
+            "under_3m_count, from_3_to_6m_count, from_6_to_12m_count, other_time_count, " +
+            "employment_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id" +
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, N'EXCEL_UPLOAD', N'OK', ?, ?, ?, ?)",
+            pInfo.periodCode, pInfo.label, totalRaw, dupIgnored, totalResp,
+            empWithin12m, over12m, blankCnt, under3m, from3To6, from6To12, otherCnt,
+            rate, truncate(notes, 1000), truncate(fileSummary, 255), actorId, latest.batchId
+        );
     }
 
     private void setNullableNString(PreparedStatement ps, int index, String val) throws SQLException {
@@ -1259,15 +1510,40 @@ public class KpiH408Controller {
             }
         }
 
-        String respSql =
-            "SELECT id, row_order, submitted_at, sid_raw, is_latest_by_sid, gender, education_level, major, " +
-            "graduation_year, training_mode, campus, employment_status, time_to_employment, time_to_employment_code, " +
-            "job_source, monthly_income, employer_type, job_relevance, avg_satisfaction_score, source_mode " +
-            "FROM dbo.alumni_responses WHERE period_code = ? " +
-            (includeDuplicates ? "" : "AND is_latest_by_sid = 1 ") +
-            "ORDER BY row_order ASC, id ASC";
+        List<String> activeBatchIds = Collections.emptyList();
+        if (batchLedgerService != null && resolvedPeriod != null && !resolvedPeriod.isEmpty()) {
+            ensureLegacySeededH408(resolvedPeriod);
+            batchLedgerService.appendBatchFieldsToDataResponse(payload, "H4.08", resolvedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+            activeBatchIds = KpiBatchLedgerService.extractActiveBatchIds(
+                batchLedgerService.listBatches("H4.08", resolvedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false)
+            );
+        }
 
-        List<Map<String, Object>> respRows = jdbcTemplate.queryForList(respSql, resolvedPeriod);
+        List<Map<String, Object>> respRows;
+        if (batchLedgerService != null && !activeBatchIds.isEmpty()) {
+            Object[] args = new Object[activeBatchIds.size() + 1];
+            args[0] = resolvedPeriod;
+            for (int i = 0; i < activeBatchIds.size(); i++) args[i + 1] = activeBatchIds.get(i);
+            String respSql =
+                "SELECT id, row_order, submitted_at, sid_raw, is_latest_by_sid, gender, education_level, major, " +
+                "graduation_year, training_mode, campus, employment_status, time_to_employment, time_to_employment_code, " +
+                "job_source, monthly_income, employer_type, job_relevance, avg_satisfaction_score, source_mode " +
+                "FROM dbo.alumni_responses WHERE period_code = ? AND batch_id IN (" + KpiBatchLedgerService.buildInPlaceholders(activeBatchIds.size()) + ") " +
+                (includeDuplicates ? "" : "AND is_latest_by_sid = 1 ") +
+                "ORDER BY row_order ASC, id ASC";
+            respRows = jdbcTemplate.queryForList(respSql, args);
+        } else if (batchLedgerService != null && activeRowObj == null) {
+            respRows = Collections.emptyList();
+        } else {
+            String respSql =
+                "SELECT id, row_order, submitted_at, sid_raw, is_latest_by_sid, gender, education_level, major, " +
+                "graduation_year, training_mode, campus, employment_status, time_to_employment, time_to_employment_code, " +
+                "job_source, monthly_income, employer_type, job_relevance, avg_satisfaction_score, source_mode " +
+                "FROM dbo.alumni_responses WHERE period_code = ? " +
+                (includeDuplicates ? "" : "AND is_latest_by_sid = 1 ") +
+                "ORDER BY row_order ASC, id ASC";
+            respRows = jdbcTemplate.queryForList(respSql, resolvedPeriod);
+        }
         JSONArray responsesArr = new JSONArray();
         for (Map<String, Object> d : respRows) {
             JSONObject obj = new JSONObject();

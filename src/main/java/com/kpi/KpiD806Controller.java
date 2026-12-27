@@ -42,6 +42,9 @@ public class KpiD806Controller {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
+
     @PostConstruct
     public void initTable() {
         // Tables dbo.kpi_d806_checklist_items, dbo.kpi_d806_assessments, dbo.kpi_d806_assessment_items
@@ -177,6 +180,11 @@ public class KpiD806Controller {
             result.put("notes", notes != null ? notes : "");
             result.put("levels", levels);
             result.put("level_summary", calc.levelSummaryJson);
+
+            if (batchLedgerService != null) {
+                ensureLegacySeededD806(targetPeriod);
+                batchLedgerService.appendBatchFieldsToDataResponse(result, "D8.06", targetPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+            }
 
             return ResponseEntity.ok(result.toString());
 
@@ -338,6 +346,28 @@ public class KpiD806Controller {
                 syncToKpiDataPoints(normalizedPeriod, achievedLevel, calc.totalChecked, masterItems.size());
             }
 
+            if (batchLedgerService != null) {
+                if (batchLedgerService.isPeriodApproved("D8.06", normalizedPeriod)) {
+                    return batchLedgerService.buildPeriodApprovedResponse("D8.06", normalizedPeriod);
+                }
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = "D8.06";
+                incoming.periodCode = normalizedPeriod;
+                incoming.reportPeriodLabel = normalizedPeriod;
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+                incoming.shortShape = KpiShortFormController.ShortShape.COUNT;
+                incoming.numerator = (double) achievedLevel;
+                incoming.computedValue = (double) achievedLevel;
+                incoming.rowCount = calc.totalChecked;
+                incoming.metricsJson = itemsArr.toString();
+                incoming.sourceMode = "CHECKLIST_SAVE";
+                incoming.batchLabel = "Đánh giá Mức " + achievedLevel + "/5 (" + calc.totalChecked + "/" + masterItems.size() + " tiêu chí)";
+                incoming.notes = notes;
+                incoming.uploadedBy = assessorId;
+                incoming.uploadedByName = assessorName;
+                batchLedgerService.commitBatch(incoming, KpiBatchLedgerService.UploadMode.REPLACE_ALL, null, Collections.emptyList());
+            }
+
             result.put("status", "SUCCESS");
             result.put("message", "Lưu đánh giá checklist thành công.");
             result.put("assessment_id", assessmentId);
@@ -470,6 +500,101 @@ public class KpiD806Controller {
             result.put("status", "ERROR");
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
+        }
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> restoreBatchD806(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String p = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null);
+        return batchLedgerService.executeRestoreBatch("D8.06", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+            KpiShortFormController.ShortShape.COUNT, body, outcome -> {
+                if (outcome.activeBatches == null || outcome.activeBatches.isEmpty()) return;
+                KpiBatchLedgerService.BatchRecord restored = outcome.activeBatches.get(outcome.activeBatches.size() - 1);
+                if (restored.metricsJson == null || restored.metricsJson.isBlank()) return;
+                try {
+                    JSONArray itemsArr = new JSONArray(restored.metricsJson);
+                    JSONObject saveReq = new JSONObject();
+                    saveReq.put("period_code", p);
+                    saveReq.put("notes", restored.notes != null ? restored.notes : "");
+                    saveReq.put("assessor_name", restored.uploadedByName != null ? restored.uploadedByName : "QA Officer");
+                    if (restored.uploadedBy != null) saveReq.put("assessor_id", restored.uploadedBy);
+                    saveReq.put("items", itemsArr);
+                    saveReq.put("sync_to_kpi", true);
+                    restoreAssessmentItemsFromSnapshot(p, itemsArr, restored.notes, restored.uploadedBy, restored.uploadedByName);
+                } catch (Exception e) {
+                    log.warn("Could not restore D8.06 checklist items from snapshot: {}", e.getMessage());
+                }
+            }, () -> {
+                JSONObject res = new JSONObject();
+                res.put("period_code", p);
+                batchLedgerService.appendBatchFieldsToDataResponse(res, "D8.06", p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+                return res;
+            });
+    }
+
+    private void ensureLegacySeededD806(String normalizedPeriod) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 id, achieved_level, checked_items_count, total_items, notes, assessor_id, assessor_name, batch_id " +
+                "FROM dbo.kpi_d806_assessments WHERE period_code = ? ORDER BY updated_at DESC", normalizedPeriod);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int level = r.get("achieved_level") instanceof Number ? ((Number) r.get("achieved_level")).intValue() : 0;
+            int checked = r.get("checked_items_count") instanceof Number ? ((Number) r.get("checked_items_count")).intValue() : 0;
+            batchLedgerService.ensureLegacyRosterSeeded("D8.06", normalizedPeriod, normalizedPeriod,
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                Objects.toString(r.get("batch_id"), "LEGACY_D806_" + normalizedPeriod),
+                KpiShortFormController.ShortShape.COUNT, (double) level, null, (double) level, checked,
+                "CHECKLIST_SAVE", null, Objects.toString(r.get("notes"), null),
+                r.get("assessor_id") instanceof Number ? ((Number) r.get("assessor_id")).intValue() : null);
+        } catch (Exception e) { log.debug("ensureLegacySeededD806 notice: {}", e.getMessage()); }
+    }
+
+    private void restoreAssessmentItemsFromSnapshot(String normalizedPeriod, JSONArray itemsArr, String notes, Integer assessorId, String assessorName) {
+        List<Map<String, Object>> masterItems = jdbcTemplate.queryForList(
+            "SELECT id, level_number, level_name, item_code FROM dbo.kpi_d806_checklist_items WHERE is_active = 1 ORDER BY level_number, sort_order"
+        );
+        Map<Integer, Map<String, Object>> itemResponses = new HashMap<>();
+        for (int i = 0; i < itemsArr.length(); i++) {
+            JSONObject it = itemsArr.getJSONObject(i);
+            Map<String, Object> map = new HashMap<>();
+            map.put("is_checked", it.optBoolean("is_checked", false));
+            map.put("evidence_text", it.optString("evidence_text", null));
+            map.put("evidence_file_name", it.optString("evidence_file_name", null));
+            map.put("evidence_file_url", it.optString("evidence_file_url", null));
+            map.put("evidence_file_size", it.optString("evidence_file_size", null));
+            itemResponses.put(it.getInt("checklist_item_id"), map);
+        }
+        CalculationResult calc = calculateAchievedLevel(masterItems, itemResponses);
+        List<Map<String, Object>> existing = jdbcTemplate.queryForList(
+            "SELECT TOP 1 id FROM dbo.kpi_d806_assessments WHERE period_code = ?", normalizedPeriod);
+        if (existing.isEmpty()) return;
+        long assessmentId = ((Number) existing.get(0).get("id")).longValue();
+        jdbcTemplate.update(
+            "UPDATE dbo.kpi_d806_assessments SET achieved_level = ?, total_items = ?, checked_items_count = ?, " +
+            "level_summary_json = ?, notes = ?, assessor_id = ?, assessor_name = ?, updated_at = SYSDATETIME() WHERE id = ?",
+            calc.achievedLevel, masterItems.size(), calc.totalChecked, calc.levelSummaryJson.toString(),
+            notes, assessorId, assessorName != null ? assessorName : "QA Officer", assessmentId);
+        jdbcTemplate.update("DELETE FROM dbo.kpi_d806_assessment_items WHERE assessment_id = ?", assessmentId);
+        String insertItemSql = "INSERT INTO dbo.kpi_d806_assessment_items " +
+            "(assessment_id, checklist_item_id, is_checked, evidence_text, evidence_file_name, evidence_file_url, evidence_file_size, evaluated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, SYSDATETIME())";
+        for (Map<String, Object> mi : masterItems) {
+            int itemId = ((Number) mi.get("id")).intValue();
+            Map<String, Object> resp = itemResponses.get(itemId);
+            boolean isChecked = resp != null && Boolean.TRUE.equals(resp.get("is_checked"));
+            jdbcTemplate.update(insertItemSql, assessmentId, itemId, isChecked ? 1 : 0,
+                resp != null ? resp.get("evidence_text") : null,
+                resp != null ? resp.get("evidence_file_name") : null,
+                resp != null ? resp.get("evidence_file_url") : null,
+                resp != null ? resp.get("evidence_file_size") : null);
+        }
+        if (calc.achievedLevel > 0) {
+            syncToKpiDataPoints(normalizedPeriod, calc.achievedLevel, calc.totalChecked, masterItems.size());
         }
     }
 

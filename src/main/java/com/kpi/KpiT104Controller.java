@@ -107,21 +107,16 @@ public class KpiT104Controller {
         try {
             byte[] data;
             String profile = useLongForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
-            if (useLongForm) {
-                List<KpiT103Controller.ProgramItem> programs = loadUndergraduatePrograms();
-                data = buildDynamicTemplateWorkbook(programs);
+            byte[] staticData = KpiTemplateProfileHelper.loadCanonicalTemplate(
+                    TEMPLATE_FILENAME, profile, TEMPLATE_FILENAME);
+            if (staticData == null) {
+                staticData = loadStaticShortTemplate(TEMPLATE_FILENAME);
+            }
+            if (staticData != null) {
+                data = staticData;
             } else {
-                byte[] staticData = KpiTemplateProfileHelper.loadCanonicalTemplate(
-                        TEMPLATE_FILENAME, KpiTemplateProfileHelper.PROFILE_SHORT, TEMPLATE_FILENAME);
-                if (staticData == null) {
-                    staticData = loadStaticShortTemplate(TEMPLATE_FILENAME);
-                }
-                if (staticData != null) {
-                    data = staticData;
-                } else {
-                    String schoolYear = KpiT103Controller.extractSchoolYear(period);
-                    data = buildShortTemplateWorkbook(schoolYear);
-                }
+                String schoolYear = KpiT103Controller.extractSchoolYear(period);
+                data = buildShortTemplateWorkbook(schoolYear);
             }
             data = KpiTemplateProfileHelper.stampKeywordsIfMissing(data, profile, "T1.04", TEMPLATE_FILENAME);
 
@@ -164,23 +159,21 @@ public class KpiT104Controller {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             XSSFSheet sheet = wb.createSheet("TongHop");
-            sheet.setColumnWidth(0, 1800);
-            sheet.setColumnWidth(1, 5200);
-            sheet.setColumnWidth(2, 8200);
-            sheet.setColumnWidth(3, 6600);
+            sheet.setColumnWidth(0, 5200);
+            sheet.setColumnWidth(1, 8200);
+            sheet.setColumnWidth(2, 6600);
 
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
             sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
             sheet.createRow(1).createCell(0)
                 .setCellValue("BIỂU MẪU NHẬP LIỆU KPI T1.04 — TỶ LỆ SINH VIÊN HỌC VƯỢT TIẾN ĐỘ");
 
             Row headerRow = sheet.createRow(3);
             String[] headers = {
-                "STT",
                 "Năm học",
-                "SV hoàn thành CTĐT sớm",
+                "Số SV học vượt tiến độ",
                 "Tổng SV khóa học"
             };
             for (int col = 0; col < headers.length; col++) {
@@ -188,8 +181,7 @@ public class KpiT104Controller {
             }
 
             Row dataRow = sheet.createRow(4);
-            dataRow.createCell(0).setCellValue(1);
-            dataRow.createCell(1).setCellValue(effectiveSchoolYear);
+            dataRow.createCell(0).setCellValue(effectiveSchoolYear);
 
             buildShortGuideSheet(wb);
 
@@ -206,10 +198,11 @@ public class KpiT104Controller {
         String[] lines = {
             "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU RÚT GỌN KPI T1.04 — TỶ LỆ SINH VIÊN HỌC VƯỢT TIẾN ĐỘ",
             "1. Nhập số liệu tổng hợp toàn Học viện tại sheet \"TongHop\" cho 1 năm học khớp kỳ đang chọn.",
-            "2. Cột C — SV hoàn thành CTĐT sớm: số nguyên >= 0.",
-            "3. Cột D — Tổng SV khóa học: số nguyên >= 0 (Đợt 1 phải > 0; Đợt 2 bổ sung có thể nhập 0).",
-            "4. Tỷ lệ (%) được hệ thống tự động tính khi tải lên tệp Excel.",
-            "5. Hỗ trợ 2 đợt nhập liệu (Đợt 1 & Đợt 2). Khi cả 2 đợt đều có dữ liệu, hệ thống tự cộng dồn để tính tỷ lệ T1.04 toàn năm học."
+            "2. Cột A — Năm học: giữ nguyên khớp với kỳ báo cáo (ví dụ: 2025-2026).",
+            "3. Cột B — Số SV học vượt tiến độ: số nguyên >= 0.",
+            "4. Cột C — Tổng SV khóa học: số nguyên >= 0 (Đợt 1 phải > 0; Đợt 2 bổ sung có thể nhập 0).",
+            "5. Tỷ lệ (%) được hệ thống tự động tính khi tải lên tệp Excel.",
+            "6. Hỗ trợ 2 đợt nhập liệu (Đợt 1 & Đợt 2). Khi cả 2 đợt đều có dữ liệu, hệ thống tự cộng dồn để tính tỷ lệ T1.04 toàn năm học."
         };
 
         for (int i = 0; i < lines.length; i++) {
@@ -417,6 +410,7 @@ public class KpiT104Controller {
             return ResponseEntity.badRequest().body(result.toString());
         }
 
+        boolean delegateToShort = false;
         try (InputStream is = file.getInputStream();
              Workbook workbook = WorkbookFactory.create(is)) {
 
@@ -426,10 +420,8 @@ public class KpiT104Controller {
             Sheet hcmSheet = findSheet(workbook, "HCM", "Ho Chi Minh", "Hồ Chí Minh");
 
             if (hnSheet == null && hcmSheet == null) {
-                result.put("status", "ERROR");
-                result.put("message", "Tệp Excel không chứa sheet dữ liệu 'HN' hoặc 'HCM' hợp lệ.");
-                return ResponseEntity.badRequest().body(result.toString());
-            }
+                delegateToShort = true;
+            } else {
 
             String normalizedPeriod = KpiT103Controller.normalizePeriod(period);
             String batchCode = KpiT103Controller.normalizeBatchCode(batchCodeParam);
@@ -542,6 +534,7 @@ public class KpiT104Controller {
                 "Tỷ lệ KPI T1.04 tổng hợp năm học: " + responseJson.optDouble("ratio", 0.0) + "%.");
 
             return ResponseEntity.ok(responseJson.toString());
+            }
 
         } catch (Exception e) {
             log.error("Error processing T1.04 Excel upload", e);
@@ -549,11 +542,18 @@ public class KpiT104Controller {
             result.put("message", "Lỗi xử lý file Excel T1.04: " + e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
+
+        if (delegateToShort) {
+            return uploadShortAcceleratedData(file, period, batchCodeParam, batchLabelParam, uploadedBy);
+        }
+        result.put("status", "ERROR");
+        result.put("message", "Tệp Excel không hợp lệ.");
+        return ResponseEntity.badRequest().body(result.toString());
     }
 
     /**
      * Handle short-form whole-institute Excel upload for DOT_1 or DOT_2.
-     * Required columns: Năm học, SV hoàn thành CTĐT sớm, Tổng SV khóa học.
+     * Required columns: Năm học, Số SV học vượt tiến độ, Tổng SV khóa học.
      */
     private ResponseEntity<String> uploadShortAcceleratedData(
             MultipartFile file,
@@ -589,7 +589,7 @@ public class KpiT104Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
-            // Locate header row containing Năm học, SV hoàn thành CTĐT sớm, Tổng SV khóa học
+            // Locate header row containing Năm học, Số SV học vượt tiến độ, Tổng SV khóa học
             int headerRowIdx = -1;
             int yearCol = -1;
             int earlyCol = -1;
@@ -623,7 +623,7 @@ public class KpiT104Controller {
 
             if (headerRowIdx < 0) {
                 result.put("status", "ERROR");
-                result.put("message", "Không tìm thấy đủ các cột bắt buộc: 'Năm học', 'SV hoàn thành CTĐT sớm', 'Tổng SV khóa học'. Vui lòng sử dụng file mẫu T1.04 mới.");
+                result.put("message", "Không tìm thấy đủ các cột bắt buộc: 'Năm học', 'Số SV học vượt tiến độ', 'Tổng SV khóa học'. Vui lòng sử dụng file mẫu T1.04 mới.");
                 return ResponseEntity.badRequest().body(result.toString());
             }
 
@@ -658,7 +658,7 @@ public class KpiT104Controller {
                 if (rawEarly.isEmpty() && rawTot.isEmpty()) {
                     if (rawYear.isEmpty()) continue;
                     result.put("status", "ERROR");
-                    result.put("message", "Dòng " + (r + 1) + ": Vui lòng nhập số liệu 'SV hoàn thành CTĐT sớm' và 'Tổng SV khóa học'.");
+                    result.put("message", "Dòng " + (r + 1) + ": Vui lòng nhập số liệu 'Số SV học vượt tiến độ' và 'Tổng SV khóa học'.");
                     return ResponseEntity.badRequest().body(result.toString());
                 }
 
@@ -677,7 +677,7 @@ public class KpiT104Controller {
                 Integer tVal = parseNonNegativeStrictInt(row, totalCol, evaluator);
                 if (eVal == null) {
                     result.put("status", "ERROR");
-                    result.put("message", "Dòng " + (r + 1) + ": 'SV hoàn thành CTĐT sớm' phải là số nguyên không âm.");
+                    result.put("message", "Dòng " + (r + 1) + ": 'Số SV học vượt tiến độ' phải là số nguyên không âm.");
                     return ResponseEntity.badRequest().body(result.toString());
                 }
                 if (tVal == null) {
@@ -714,7 +714,7 @@ public class KpiT104Controller {
 
             if (earlyGraduatedStudents == 0 && totalCohortStudents == 0) {
                 result.put("status", "ERROR");
-                result.put("message", "Số liệu 'SV hoàn thành CTĐT sớm' và 'Tổng SV khóa học' không được đồng thời bằng 0.");
+                result.put("message", "Số liệu 'Số SV học vượt tiến độ' và 'Tổng SV khóa học' không được đồng thời bằng 0.");
                 return ResponseEntity.badRequest().body(result.toString());
             }
             if (KpiT103Controller.BATCH_DOT_1.equals(batchCode) && totalCohortStudents <= 0) {

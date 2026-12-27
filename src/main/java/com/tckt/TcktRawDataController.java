@@ -10,7 +10,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import com.kpi.KpiBatchLedgerService;
 import com.kpi.KpiPeriodValidationHelper;
+import com.kpi.KpiShortFormController;
+import com.kpi.KpiSourcePrecedenceService;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -19,6 +23,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,6 +34,23 @@ public class TcktRawDataController {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
+
+    private static final String CANONICAL_TCKT_KPI = "Q7.02";
+
+    private int resolveReportingYear(Integer year, String period) {
+        if (period != null && !period.isBlank()) {
+            Matcher m = Pattern.compile("(20\\d{2})").matcher(period);
+            if (m.find()) return Integer.parseInt(m.group(1));
+        }
+        return year != null ? year : 2026;
+    }
+
+    private String toAnnualPeriodCode(int year) {
+        return "ANNUAL_" + year;
+    }
 
     /**
      * GET /api/tckt/raw-data/template or /api/tckt/template
@@ -65,25 +87,13 @@ public class TcktRawDataController {
      * GET /api/tckt/raw-data/latest?year=2026
      * Fetches the latest raw financial record for the given year, including BVH, BVS and Toàn Học viện figures.
      */
-    @GetMapping("/latest")
-    public ResponseEntity<String> getLatestRawData(@RequestParam(value = "year", required = false) Integer year) {
+    @GetMapping({"/latest", "/data"})
+    public ResponseEntity<String> getLatestRawData(
+            @RequestParam(value = "year", required = false) Integer year,
+            @RequestParam(value = "period", required = false) String period) {
         try {
-            List<Map<String, Object>> rows = (year != null)
-                ? jdbcTemplate.queryForList(
-                    "SELECT TOP 1 * FROM tckt_raw_financial_data WHERE reporting_year = ? AND is_deleted = 0 ORDER BY id DESC", year)
-                : jdbcTemplate.queryForList(
-                    "SELECT TOP 1 * FROM tckt_raw_financial_data WHERE is_deleted = 0 ORDER BY id DESC");
-
-            JSONObject res = new JSONObject();
-            if (!rows.isEmpty()) {
-                Map<String, Object> row = rows.get(0);
-                JSONObject data = buildRawDataJsonObject(row);
-                res.put("status", "SUCCESS");
-                res.put("data", data);
-            } else {
-                res.put("status", "EMPTY");
-                res.put("data", JSONObject.NULL);
-            }
+            Integer resolvedYear = (year != null || (period != null && !period.isBlank())) ? resolveReportingYear(year, period) : null;
+            JSONObject res = buildLatestResponse(resolvedYear);
             return ResponseEntity.ok(res.toString());
         } catch (Exception e) {
             JSONObject err = new JSONObject();
@@ -91,6 +101,36 @@ public class TcktRawDataController {
             err.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(err.toString());
         }
+    }
+
+    private JSONObject buildLatestResponse(Integer year) {
+        List<Map<String, Object>> rows = (year != null)
+            ? jdbcTemplate.queryForList(
+                "SELECT TOP 1 * FROM tckt_raw_financial_data WHERE reporting_year = ? AND is_deleted = 0 ORDER BY id DESC", year)
+            : jdbcTemplate.queryForList(
+                "SELECT TOP 1 * FROM tckt_raw_financial_data WHERE is_deleted = 0 ORDER BY id DESC");
+
+        JSONObject res = new JSONObject();
+        int effectiveYear = year != null ? year : 2026;
+        if (!rows.isEmpty()) {
+            Map<String, Object> row = rows.get(0);
+            if (row.get("reporting_year") instanceof Number) {
+                effectiveYear = ((Number) row.get("reporting_year")).intValue();
+            }
+            JSONObject data = buildRawDataJsonObject(row);
+            res.put("status", "SUCCESS");
+            res.put("data", data);
+        } else {
+            res.put("status", "EMPTY");
+            res.put("data", JSONObject.NULL);
+        }
+        String periodCode = toAnnualPeriodCode(effectiveYear);
+        res.put("active_period", periodCode);
+        if (batchLedgerService != null) {
+            ensureLegacySeededTckt(effectiveYear);
+            batchLedgerService.appendBatchFieldsToDataResponse(res, CANONICAL_TCKT_KPI, periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+        }
+        return res;
     }
 
     /**
@@ -203,9 +243,22 @@ public class TcktRawDataController {
     @PostMapping(value = "/upload", produces = "application/json;charset=UTF-8")
     public ResponseEntity<String> uploadRawDataFile(
             @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "year", required = false, defaultValue = "2026") int year,
+            @RequestParam(value = "year", required = false) Integer yearParam,
+            @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "unit", required = false, defaultValue = "tỷ VNĐ") String unit,
-            @RequestParam(value = "submittedBy", required = false, defaultValue = "TCKT") String submittedBy) {
+            @RequestParam(value = "submittedBy", required = false, defaultValue = "TCKT") String submittedBy,
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "shared_denominator", required = false, defaultValue = "false") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings) {
+
+        int year = resolveReportingYear(yearParam, period);
 
         if (file == null || file.isEmpty()) {
             JSONObject err = new JSONObject();
@@ -214,7 +267,17 @@ public class TcktRawDataController {
             return ResponseEntity.badRequest().body(err.toString());
         }
 
-        try (InputStream is = file.getInputStream();
+        byte[] fileBytes;
+        try {
+            fileBytes = file.getBytes();
+        } catch (Exception e) {
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", "Không thể đọc tệp tải lên: " + e.getMessage());
+            return ResponseEntity.badRequest().body(err.toString());
+        }
+
+        try (InputStream is = new ByteArrayInputStream(fileBytes);
              Workbook workbook = WorkbookFactory.create(is)) {
 
             // Locate data sheet (ignore sheets whose name contains 'huong' or 'guide')
@@ -338,6 +401,65 @@ public class TcktRawDataController {
                 return ResponseEntity.badRequest().body(err.toString());
             }
 
+            if (batchLedgerService != null) {
+                String periodCode = toAnnualPeriodCode(year);
+                JSONObject metrics = new JSONObject();
+                metrics.put("totalRevenue", totalRevenue);
+                metrics.put("totalRevenueBvh", totalRevenueBvh != null ? totalRevenueBvh : JSONObject.NULL);
+                metrics.put("totalRevenueBvs", totalRevenueBvs != null ? totalRevenueBvs : JSONObject.NULL);
+                metrics.put("transferRevenue", transferRevenue != null ? transferRevenue : JSONObject.NULL);
+                metrics.put("transferRevenueBvh", transferRevenueBvh != null ? transferRevenueBvh : JSONObject.NULL);
+                metrics.put("transferRevenueBvs", transferRevenueBvs != null ? transferRevenueBvs : JSONObject.NULL);
+                metrics.put("trainingExpenditure", trainingExpenditure != null ? trainingExpenditure : JSONObject.NULL);
+                metrics.put("trainingExpenditureBvh", trainingExpenditureBvh != null ? trainingExpenditureBvh : JSONObject.NULL);
+                metrics.put("trainingExpenditureBvs", trainingExpenditureBvs != null ? trainingExpenditureBvs : JSONObject.NULL);
+                metrics.put("researchExpenditure", researchExpenditure != null ? researchExpenditure : JSONObject.NULL);
+                metrics.put("researchExpenditureBvh", researchExpenditureBvh != null ? researchExpenditureBvh : JSONObject.NULL);
+                metrics.put("researchExpenditureBvs", researchExpenditureBvs != null ? researchExpenditureBvs : JSONObject.NULL);
+                metrics.put("nonBudgetRevenue", nonBudgetRevenue != null ? nonBudgetRevenue : JSONObject.NULL);
+                metrics.put("nonBudgetRevenueBvh", nonBudgetRevenueBvh != null ? nonBudgetRevenueBvh : JSONObject.NULL);
+                metrics.put("nonBudgetRevenueBvs", nonBudgetRevenueBvs != null ? nonBudgetRevenueBvs : JSONObject.NULL);
+                metrics.put("unit", unit);
+
+                double previewNum = trainingExpenditure != null ? trainingExpenditure : (transferRevenue != null ? transferRevenue : 0.0);
+                double previewRate = Math.round((previewNum / totalRevenue * 100.0) * 100.0) / 100.0;
+
+                KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+                incoming.kpiCode = CANONICAL_TCKT_KPI;
+                incoming.periodCode = periodCode;
+                incoming.reportPeriodLabel = "Năm " + year;
+                incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+                incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+                incoming.numerator = previewNum;
+                incoming.denominator = totalRevenue;
+                incoming.sharedDenominator = sharedDenominator;
+                incoming.computedValue = previewRate;
+                incoming.rowCount = 5;
+                incoming.metricsJson = metrics.toString();
+                incoming.sourceMode = "EXCEL_UPLOAD";
+                incoming.batchLabel = batchLabel;
+                incoming.sourceOrgId = sourceOrgId;
+                incoming.sourceOrgName = sourceOrgName;
+                incoming.fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "mau_n304_q702_q703_q707_ket_qua_thu_chi.xlsx";
+                incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+                incoming.uploadedBy = uploadedBy;
+                incoming.uploadedByName = uploadedByName != null ? uploadedByName : submittedBy;
+
+                final String finalSubmittedBy = uploadedByName != null ? uploadedByName : submittedBy;
+                final String finalUnit = unit;
+                return batchLedgerService.executeSummaryMultiBatchUpload(
+                    incoming, KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                    dryRun, confirmWarnings, "%", () -> ensureLegacySeededTckt(year),
+                    committed -> recomputeTcktFromActiveBatches(year, committed.activeBatches, finalUnit, finalSubmittedBy),
+                    () -> {
+                        JSONObject latest = buildLatestResponse(year);
+                        if (latest.has("data") && !latest.isNull("data")) {
+                            latest.getJSONObject("data").put("fileName", incoming.fileName);
+                        }
+                        return latest;
+                    });
+            }
+
             String sql = "INSERT INTO tckt_raw_financial_data (" +
                 "reporting_year, target_total_revenue, total_revenue, " +
                 "total_revenue_bvh, total_revenue_bvs, " +
@@ -396,6 +518,200 @@ public class TcktRawDataController {
             err.put("message", "Lỗi khi xử lý tệp Excel: " + e.getMessage());
             return ResponseEntity.badRequest().body(err.toString());
         }
+    }
+
+    @DeleteMapping(value = "/data", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteTcktData(
+            @RequestParam(value = "year", required = false) Integer yearParam,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        int year = resolveReportingYear(yearParam, period);
+        String p = toAnnualPeriodCode(year);
+        if (batchLedgerService != null) {
+            return batchLedgerService.executeDeleteAllBatches(CANONICAL_TCKT_KPI, p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, actorId, actorName, () -> ensureLegacySeededTckt(year),
+                () -> jdbcTemplate.update("UPDATE tckt_raw_financial_data SET is_deleted = 1 WHERE reporting_year = ? AND is_deleted = 0", year),
+                () -> buildLatestResponse(year));
+        }
+        int deleted = jdbcTemplate.update("UPDATE tckt_raw_financial_data SET is_deleted = 1 WHERE reporting_year = ? AND is_deleted = 0", year);
+        return ResponseEntity.ok(new JSONObject().put("status", "SUCCESS").put("deleted", deleted).toString());
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchTckt(@PathVariable("batchId") String batchId,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "year", required = false) Integer yearParam,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        int year = resolveReportingYear(yearParam, period);
+        String p = toAnnualPeriodCode(year);
+        return batchLedgerService.executeDeleteSingleBatch(CANONICAL_TCKT_KPI, p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+            KpiShortFormController.ShortShape.RATIO, batchId, actorId, actorName, () -> ensureLegacySeededTckt(year),
+            outcome -> recomputeTcktFromActiveBatches(year, outcome.activeBatches, "tỷ VNĐ", actorName != null ? actorName : "TCKT"),
+            () -> buildLatestResponse(year));
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchTckt(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        int year = resolveReportingYear(body != null && body.get("year") instanceof Number ? ((Number) body.get("year")).intValue() : null,
+            body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null);
+        String p = toAnnualPeriodCode(year);
+        return batchLedgerService.executeRenameBatch(CANONICAL_TCKT_KPI, p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, body, () -> buildLatestResponse(year));
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchTckt(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        int year = resolveReportingYear(body != null && body.get("year") instanceof Number ? ((Number) body.get("year")).intValue() : null,
+            body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null);
+        String p = toAnnualPeriodCode(year);
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")) : "TCKT";
+        return batchLedgerService.executeRestoreBatch(CANONICAL_TCKT_KPI, p, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+            KpiShortFormController.ShortShape.RATIO, body,
+            outcome -> recomputeTcktFromActiveBatches(year, outcome.activeBatches, "tỷ VNĐ", actorName),
+            () -> buildLatestResponse(year));
+    }
+
+    private void ensureLegacySeededTckt(int year) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 * FROM tckt_raw_financial_data WHERE reporting_year = ? AND is_deleted = 0 ORDER BY id DESC", year);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            Double tot = toDoubleObj(r.get("total_revenue"));
+            if (tot == null || tot <= 0) return;
+            Double train = toDoubleObj(r.get("training_expenditure"));
+            Double transfer = toDoubleObj(r.get("transfer_revenue") != null ? r.get("transfer_revenue") : r.get("consulting_networking_expenditure"));
+            Double research = toDoubleObj(r.get("research_expenditure") != null ? r.get("research_expenditure") : r.get("service_activity_expenditure"));
+            Double nonBud = toDoubleObj(r.get("non_budget_revenue") != null ? r.get("non_budget_revenue") : r.get("service_activity_revenue"));
+            JSONObject metrics = new JSONObject();
+            metrics.put("totalRevenue", tot);
+            metrics.put("totalRevenueBvh", r.get("total_revenue_bvh") != null ? toDoubleObj(r.get("total_revenue_bvh")) : JSONObject.NULL);
+            metrics.put("totalRevenueBvs", r.get("total_revenue_bvs") != null ? toDoubleObj(r.get("total_revenue_bvs")) : JSONObject.NULL);
+            metrics.put("transferRevenue", transfer != null ? transfer : JSONObject.NULL);
+            metrics.put("transferRevenueBvh", r.get("transfer_revenue_bvh") != null ? toDoubleObj(r.get("transfer_revenue_bvh")) : JSONObject.NULL);
+            metrics.put("transferRevenueBvs", r.get("transfer_revenue_bvs") != null ? toDoubleObj(r.get("transfer_revenue_bvs")) : JSONObject.NULL);
+            metrics.put("trainingExpenditure", train != null ? train : JSONObject.NULL);
+            metrics.put("trainingExpenditureBvh", r.get("training_expenditure_bvh") != null ? toDoubleObj(r.get("training_expenditure_bvh")) : JSONObject.NULL);
+            metrics.put("trainingExpenditureBvs", r.get("training_expenditure_bvs") != null ? toDoubleObj(r.get("training_expenditure_bvs")) : JSONObject.NULL);
+            metrics.put("researchExpenditure", research != null ? research : JSONObject.NULL);
+            metrics.put("researchExpenditureBvh", r.get("research_expenditure_bvh") != null ? toDoubleObj(r.get("research_expenditure_bvh")) : JSONObject.NULL);
+            metrics.put("researchExpenditureBvs", r.get("research_expenditure_bvs") != null ? toDoubleObj(r.get("research_expenditure_bvs")) : JSONObject.NULL);
+            metrics.put("nonBudgetRevenue", nonBud != null ? nonBud : JSONObject.NULL);
+            metrics.put("nonBudgetRevenueBvh", r.get("non_budget_revenue_bvh") != null ? toDoubleObj(r.get("non_budget_revenue_bvh")) : JSONObject.NULL);
+            metrics.put("nonBudgetRevenueBvs", r.get("non_budget_revenue_bvs") != null ? toDoubleObj(r.get("non_budget_revenue_bvs")) : JSONObject.NULL);
+            metrics.put("unit", Objects.toString(r.get("unit"), "tỷ VNĐ"));
+
+            double num = train != null ? train : 0.0;
+            double rate = Math.round((num / tot * 100.0) * 100.0) / 100.0;
+            String periodCode = toAnnualPeriodCode(year);
+            batchLedgerService.ensureLegacyRosterSeeded(CANONICAL_TCKT_KPI, periodCode, "Năm " + year,
+                KpiSourcePrecedenceService.PROFILE_DEPT_LONG, "LEGACY_TCKT_" + year + "_" + r.get("id"),
+                KpiShortFormController.ShortShape.RATIO, num, tot, rate, 5,
+                "EXCEL_UPLOAD", Objects.toString(r.get("evidence_file_name"), null),
+                Objects.toString(r.get("notes"), null), null);
+            jdbcTemplate.update(
+                "UPDATE dbo.kpi_upload_batches SET metrics_json = ? WHERE kpi_code = ? AND period_code = ? AND input_profile = ? AND metrics_json IS NULL",
+                metrics.toString(), CANONICAL_TCKT_KPI, periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+        } catch (Exception e) { /* ignore legacy seed issues */ }
+    }
+
+    private void recomputeTcktFromActiveBatches(int year, List<KpiBatchLedgerService.BatchRecord> activeBatches, String fallbackUnit, String submittedBy) {
+        jdbcTemplate.update("UPDATE tckt_raw_financial_data SET is_deleted = 1 WHERE reporting_year = ? AND is_deleted = 0", year);
+        if (activeBatches == null || activeBatches.isEmpty()) {
+            return;
+        }
+        double totalRev = 0.0;
+        Double totalRevBvh = null, totalRevBvs = null;
+        Double transferRev = null, transferRevBvh = null, transferRevBvs = null;
+        Double trainingExp = null, trainingExpBvh = null, trainingExpBvs = null;
+        Double researchExp = null, researchExpBvh = null, researchExpBvs = null;
+        Double nonBudgetRev = null, nonBudgetRevBvh = null, nonBudgetRevBvs = null;
+        boolean usesSharedDen = false;
+        Double latestSharedTotalRev = null, latestSharedTotalRevBvh = null, latestSharedTotalRevBvs = null;
+        String unit = fallbackUnit != null ? fallbackUnit : "tỷ VNĐ";
+
+        for (KpiBatchLedgerService.BatchRecord b : activeBatches) {
+            if (b.sharedDenominator) usesSharedDen = true;
+            if (b.metricsJson != null && !b.metricsJson.isBlank()) {
+                try {
+                    JSONObject m = new JSONObject(b.metricsJson);
+                    Double tr = optDouble(m, "totalRevenue");
+                    Double trBvh = optDouble(m, "totalRevenueBvh");
+                    Double trBvs = optDouble(m, "totalRevenueBvs");
+                    if (tr != null) { totalRev += tr; latestSharedTotalRev = tr; }
+                    if (trBvh != null) { totalRevBvh = addNullable(totalRevBvh, trBvh); latestSharedTotalRevBvh = trBvh; }
+                    if (trBvs != null) { totalRevBvs = addNullable(totalRevBvs, trBvs); latestSharedTotalRevBvs = trBvs; }
+                    transferRev = addNullable(transferRev, optDouble(m, "transferRevenue"));
+                    transferRevBvh = addNullable(transferRevBvh, optDouble(m, "transferRevenueBvh"));
+                    transferRevBvs = addNullable(transferRevBvs, optDouble(m, "transferRevenueBvs"));
+                    trainingExp = addNullable(trainingExp, optDouble(m, "trainingExpenditure"));
+                    trainingExpBvh = addNullable(trainingExpBvh, optDouble(m, "trainingExpenditureBvh"));
+                    trainingExpBvs = addNullable(trainingExpBvs, optDouble(m, "trainingExpenditureBvs"));
+                    researchExp = addNullable(researchExp, optDouble(m, "researchExpenditure"));
+                    researchExpBvh = addNullable(researchExpBvh, optDouble(m, "researchExpenditureBvh"));
+                    researchExpBvs = addNullable(researchExpBvs, optDouble(m, "researchExpenditureBvs"));
+                    nonBudgetRev = addNullable(nonBudgetRev, optDouble(m, "nonBudgetRevenue"));
+                    nonBudgetRevBvh = addNullable(nonBudgetRevBvh, optDouble(m, "nonBudgetRevenueBvh"));
+                    nonBudgetRevBvs = addNullable(nonBudgetRevBvs, optDouble(m, "nonBudgetRevenueBvs"));
+                    if (m.has("unit") && !m.isNull("unit") && !m.optString("unit", "").isBlank()) {
+                        unit = m.optString("unit", unit);
+                    }
+                    continue;
+                } catch (Exception ignored) {}
+            }
+            if (b.denominator != null) { totalRev += b.denominator; latestSharedTotalRev = b.denominator; }
+            if (b.numerator != null) { trainingExp = addNullable(trainingExp, b.numerator); }
+        }
+
+        double effectiveTotalRev = (usesSharedDen && latestSharedTotalRev != null) ? latestSharedTotalRev : totalRev;
+        Double effectiveTotalRevBvh = (usesSharedDen && latestSharedTotalRevBvh != null) ? latestSharedTotalRevBvh : totalRevBvh;
+        Double effectiveTotalRevBvs = (usesSharedDen && latestSharedTotalRevBvs != null) ? latestSharedTotalRevBvs : totalRevBvs;
+        if (effectiveTotalRev <= 0) return;
+
+        String sql = "INSERT INTO tckt_raw_financial_data (" +
+            "reporting_year, target_total_revenue, total_revenue, " +
+            "total_revenue_bvh, total_revenue_bvs, " +
+            "transfer_revenue, transfer_revenue_bvh, transfer_revenue_bvs, " +
+            "training_expenditure, training_expenditure_bvh, training_expenditure_bvs, " +
+            "research_expenditure, research_expenditure_bvh, research_expenditure_bvs, " +
+            "non_budget_revenue, non_budget_revenue_bvh, non_budget_revenue_bvs, " +
+            "service_activity_revenue, service_activity_expenditure, consulting_networking_expenditure, " +
+            "unit, submitted_by, is_deleted" +
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)";
+
+        jdbcTemplate.update(sql,
+            year, effectiveTotalRev, effectiveTotalRev,
+            effectiveTotalRevBvh, effectiveTotalRevBvs,
+            transferRev, transferRevBvh, transferRevBvs,
+            trainingExp, trainingExpBvh, trainingExpBvs,
+            researchExp, researchExpBvh, researchExpBvs,
+            nonBudgetRev, nonBudgetRevBvh, nonBudgetRevBvs,
+            nonBudgetRev, researchExp, transferRev,
+            unit, submittedBy != null ? submittedBy : "TCKT"
+        );
+
+        syncCalculatedKpisToDatabase(year, effectiveTotalRev, trainingExp,
+            researchExp, transferRev, nonBudgetRev,
+            effectiveTotalRevBvh, effectiveTotalRevBvs,
+            trainingExpBvh, trainingExpBvs,
+            researchExpBvh, researchExpBvs,
+            transferRevBvh, transferRevBvs,
+            nonBudgetRevBvh, nonBudgetRevBvs,
+            submittedBy != null ? submittedBy : "TCKT");
+    }
+
+    private Double addNullable(Double acc, Double delta) {
+        if (delta == null) return acc;
+        return (acc != null ? acc : 0.0) + delta;
+    }
+
+    private Double toDoubleObj(Object o) {
+        return o instanceof Number ? ((Number) o).doubleValue() : null;
     }
 
     private Double getNumericCellValue(Cell cell, DataFormatter formatter) {

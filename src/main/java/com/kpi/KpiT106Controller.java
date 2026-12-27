@@ -18,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -65,6 +66,9 @@ public class KpiT106Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -508,14 +512,29 @@ public class KpiT106Controller {
             @RequestParam(value = "period", required = false) String period,
             @RequestParam(value = "period_code", required = false) String periodCodeParam,
             @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
-            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "duplicate_strategy", defaultValue = "SKIP") String duplicateStrategy,
+            @RequestParam(value = "shared_denominator", defaultValue = "true") boolean sharedDenominator,
+            @RequestParam(value = "dry_run", defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", defaultValue = "false") boolean confirmWarnings) {
 
         boolean useLongForm = LONG_FORM || longForm;
         if (useLongForm) {
             String effective = (periodCodeParam != null && !periodCodeParam.isBlank())
                     ? periodCodeParam
                     : (period != null && !period.isBlank() ? period : "SEMESTER_1_2025-2026");
-            return uploadLongFormExcel(file, effective, uploadedBy);
+            return uploadLongFormExcel(
+                    file, effective, uploadedBy, uploadedByName,
+                    KpiBatchLedgerService.UploadMode.parse(uploadModeParam),
+                    targetBatchId, batchLabel, sourceOrgId, sourceOrgName,
+                    duplicateStrategy, sharedDenominator, dryRun, confirmWarnings
+            );
         }
         return uploadShortFormExcel(file, period, periodCodeParam, uploadedBy);
     }
@@ -777,7 +796,17 @@ public class KpiT106Controller {
     private ResponseEntity<String> uploadLongFormExcel(
             MultipartFile file,
             String periodCode,
-            Integer uploadedBy) {
+            Integer uploadedBy,
+            String uploadedByName,
+            KpiBatchLedgerService.UploadMode requestedMode,
+            String targetBatchId,
+            String batchLabel,
+            String sourceOrgId,
+            String sourceOrgName,
+            String duplicateStrategy,
+            boolean sharedDenominator,
+            boolean dryRun,
+            boolean confirmWarnings) {
 
         JSONObject result = new JSONObject();
 
@@ -787,14 +816,9 @@ public class KpiT106Controller {
             return ResponseEntity.badRequest().body(result.toString());
         }
 
-        try (InputStream is = file.getInputStream();
-             Workbook workbook = WorkbookFactory.create(is)) {
-
-            Sheet sheet = workbook.getSheet("Danh sach CLO Hoc phan");
-            if (sheet == null) sheet = workbook.getSheetAt(0);
-
-            DataFormatter formatter = new DataFormatter();
-            UUID batchId = UUID.randomUUID();
+        try {
+            byte[] fileBytes = file.getBytes();
+            String originalFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : T106_TEMPLATE_FILENAME;
             String normalizedPeriod = normalizePeriod(periodCode);
 
             Map<Long, Long> existingCourseIdMap = new HashMap<>();
@@ -807,13 +831,7 @@ public class KpiT106Controller {
                     codeToCourseIdMap.put(c.get("course_code").toString().trim().toUpperCase(), cid);
                 }
             }
-
             int totalCurriculumCourses = dbCourses.size();
-
-            jdbcTemplate.update(
-                "DELETE FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? OR period_code = ?",
-                normalizedPeriod, periodCode
-            );
 
             List<Map<String, Object>> rowsToInsert = new ArrayList<>();
             int fullyAssessedCount = 0;
@@ -821,149 +839,126 @@ public class KpiT106Controller {
             int unassessedCount = 0;
             JSONArray previewRows = new JSONArray();
 
-            int colNotes = -1;
-            Row headerRow = sheet.getRow(0);
-            if (headerRow != null) {
-                for (int ci = 0; ci < headerRow.getLastCellNum(); ci++) {
-                    String hVal = formatter.formatCellValue(headerRow.getCell(ci)).toLowerCase().trim();
-                    if (hVal.contains("ghi chu") || hVal.contains("ghi chú") || hVal.contains("minh chung") || hVal.contains("minh chứng")) {
-                        colNotes = ci;
+            try (InputStream is = new ByteArrayInputStream(fileBytes);
+                 Workbook workbook = WorkbookFactory.create(is)) {
+
+                Sheet sheet = workbook.getSheet("Danh sach CLO Hoc phan");
+                if (sheet == null) sheet = workbook.getSheetAt(0);
+                DataFormatter formatter = new DataFormatter();
+
+                int colNotes = -1;
+                Row headerRow = sheet.getRow(0);
+                if (headerRow != null) {
+                    for (int ci = 0; ci < headerRow.getLastCellNum(); ci++) {
+                        String hVal = formatter.formatCellValue(headerRow.getCell(ci)).toLowerCase().trim();
+                        if (hVal.contains("ghi chu") || hVal.contains("ghi chú") || hVal.contains("minh chung") || hVal.contains("minh chứng")) {
+                            colNotes = ci;
+                        }
+                    }
+                }
+
+                for (int rowIdx = 1; rowIdx <= sheet.getLastRowNum(); rowIdx++) {
+                    Row row = sheet.getRow(rowIdx);
+                    if (row == null) continue;
+
+                    String rawId           = formatter.formatCellValue(row.getCell(0)).trim();
+                    String courseCode      = formatter.formatCellValue(row.getCell(1)).trim();
+                    String courseName      = formatter.formatCellValue(row.getCell(2)).trim();
+                    String rawStatus       = formatter.formatCellValue(row.getCell(5)).trim();
+                    String rawTotalClos    = formatter.formatCellValue(row.getCell(6)).trim();
+                    String rawAssessedClos = formatter.formatCellValue(row.getCell(7)).trim();
+                    String method          = formatter.formatCellValue(row.getCell(8)).trim();
+                    String evaluatedBy     = formatter.formatCellValue(row.getCell(9)).trim();
+                    String notes           = colNotes >= 0 ? formatter.formatCellValue(row.getCell(colNotes)).trim() : "";
+
+                    if (rawId.isEmpty() && courseCode.isEmpty() && courseName.isEmpty()) continue;
+
+                    Long resolvedCourseId = null;
+                    if (!rawId.isEmpty()) {
+                        try {
+                            long parsedId = Long.parseLong(rawId);
+                            if (existingCourseIdMap.containsKey(parsedId)) {
+                                resolvedCourseId = parsedId;
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
+                    if (resolvedCourseId == null && !courseCode.isEmpty()) {
+                        resolvedCourseId = codeToCourseIdMap.get(courseCode.toUpperCase());
+                    }
+                    if (resolvedCourseId == null && !courseName.isEmpty()) {
+                        List<Long> matched = jdbcTemplate.queryForList(
+                            "SELECT TOP 1 id FROM dbo.courses WHERE course_name = ?", Long.class, courseName
+                        );
+                        if (!matched.isEmpty()) resolvedCourseId = matched.get(0);
+                    }
+                    if (resolvedCourseId == null) continue;
+
+                    Integer totalClos = null;
+                    if (!rawTotalClos.isEmpty()) {
+                        try { totalClos = Integer.parseInt(rawTotalClos); } catch (NumberFormatException ignored) {}
+                    }
+                    Integer assessedClos = null;
+                    if (!rawAssessedClos.isEmpty()) {
+                        try { assessedClos = Integer.parseInt(rawAssessedClos); } catch (NumberFormatException ignored) {}
+                    }
+
+                    boolean isFullyAssessed = false;
+                    String stUpper = rawStatus.toUpperCase();
+                    if (stUpper.contains("DAY DU") || stUpper.contains("ĐẦY ĐỦ") || stUpper.contains("YES") ||
+                        stUpper.contains("DAT") || stUpper.contains("ĐẠT") || stUpper.equals("1") || stUpper.equals("TRUE")) {
+                        isFullyAssessed = true;
+                    } else if (totalClos != null && assessedClos != null && totalClos > 0 && assessedClos >= totalClos) {
+                        isFullyAssessed = true;
+                    }
+
+                    if (isFullyAssessed) fullyAssessedCount++;
+                    else if (assessedClos != null && assessedClos > 0) partiallyAssessedCount++;
+                    else unassessedCount++;
+
+                    Map<String, Object> rowMap = new HashMap<>();
+                    rowMap.put("courseId", resolvedCourseId);
+                    rowMap.put("courseCode", courseCode);
+                    rowMap.put("courseName", courseName);
+                    rowMap.put("isFullyAssessed", isFullyAssessed);
+                    rowMap.put("totalClos", totalClos);
+                    rowMap.put("assessedClos", assessedClos);
+                    rowMap.put("method", method.isEmpty() ? null : method);
+                    rowMap.put("evaluatedBy", evaluatedBy.isEmpty() ? null : evaluatedBy);
+                    rowMap.put("notes", notes.isEmpty() ? null : notes);
+                    rowsToInsert.add(rowMap);
+
+                    if (previewRows.length() < 200) {
+                        JSONObject pr = new JSONObject();
+                        pr.put("courseId", resolvedCourseId);
+                        pr.put("courseCode", courseCode);
+                        pr.put("courseName", courseName);
+                        pr.put("isFullyAssessed", isFullyAssessed);
+                        pr.put("totalClos", totalClos != null ? totalClos : 0);
+                        pr.put("assessedClos", assessedClos != null ? assessedClos : 0);
+                        pr.put("assessmentMethod", method);
+                        pr.put("evaluatedBy", evaluatedBy);
+                        pr.put("notes", notes);
+                        previewRows.put(pr);
                     }
                 }
             }
 
-            for (int rowIdx = 1; rowIdx <= sheet.getLastRowNum(); rowIdx++) {
-                Row row = sheet.getRow(rowIdx);
-                if (row == null) continue;
-
-                String rawId           = formatter.formatCellValue(row.getCell(0)).trim();
-                String courseCode      = formatter.formatCellValue(row.getCell(1)).trim();
-                String courseName      = formatter.formatCellValue(row.getCell(2)).trim();
-                String rawStatus       = formatter.formatCellValue(row.getCell(5)).trim();
-                String rawTotalClos    = formatter.formatCellValue(row.getCell(6)).trim();
-                String rawAssessedClos = formatter.formatCellValue(row.getCell(7)).trim();
-                String method          = formatter.formatCellValue(row.getCell(8)).trim();
-                String evaluatedBy     = formatter.formatCellValue(row.getCell(9)).trim();
-                String notes           = colNotes >= 0 ? formatter.formatCellValue(row.getCell(colNotes)).trim() : "";
-
-                if (rawId.isEmpty() && courseCode.isEmpty() && courseName.isEmpty()) continue;
-
-                Long resolvedCourseId = null;
-                if (!rawId.isEmpty()) {
-                    try {
-                        long parsedId = Long.parseLong(rawId);
-                        if (existingCourseIdMap.containsKey(parsedId)) {
-                            resolvedCourseId = parsedId;
-                        }
-                    } catch (NumberFormatException ignored) {}
-                }
-
-                if (resolvedCourseId == null && !courseCode.isEmpty()) {
-                    resolvedCourseId = codeToCourseIdMap.get(courseCode.toUpperCase());
-                }
-
-                if (resolvedCourseId == null && !courseName.isEmpty()) {
-                    List<Long> matched = jdbcTemplate.queryForList(
-                        "SELECT TOP 1 id FROM dbo.courses WHERE course_name = ?", Long.class, courseName
-                    );
-                    if (!matched.isEmpty()) resolvedCourseId = matched.get(0);
-                }
-
-                if (resolvedCourseId == null) {
-                    continue;
-                }
-
-                Integer totalClos = null;
-                if (!rawTotalClos.isEmpty()) {
-                    try { totalClos = Integer.parseInt(rawTotalClos); } catch (NumberFormatException ignored) {}
-                }
-
-                Integer assessedClos = null;
-                if (!rawAssessedClos.isEmpty()) {
-                    try { assessedClos = Integer.parseInt(rawAssessedClos); } catch (NumberFormatException ignored) {}
-                }
-
-                boolean isFullyAssessed = false;
-                String stUpper = rawStatus.toUpperCase();
-                if (stUpper.contains("DAY DU") || stUpper.contains("ĐẦY ĐỦ") || stUpper.contains("YES") ||
-                    stUpper.contains("DAT") || stUpper.contains("ĐẠT") || stUpper.equals("1") || stUpper.equals("TRUE")) {
-                    isFullyAssessed = true;
-                } else if (totalClos != null && assessedClos != null && totalClos > 0 && assessedClos >= totalClos) {
-                    isFullyAssessed = true;
-                }
-
-                if (isFullyAssessed) {
-                    fullyAssessedCount++;
-                } else if (assessedClos != null && assessedClos > 0) {
-                    partiallyAssessedCount++;
-                } else {
-                    unassessedCount++;
-                }
-
-                Map<String, Object> rowMap = new HashMap<>();
-                rowMap.put("courseId", resolvedCourseId);
-                rowMap.put("isFullyAssessed", isFullyAssessed);
-                rowMap.put("totalClos", totalClos);
-                rowMap.put("assessedClos", assessedClos);
-                rowMap.put("method", method.isEmpty() ? null : method);
-                rowMap.put("evaluatedBy", evaluatedBy.isEmpty() ? null : evaluatedBy);
-                rowMap.put("notes", notes.isEmpty() ? null : notes);
-                rowsToInsert.add(rowMap);
-
-                if (previewRows.length() < 200) {
-                    JSONObject pr = new JSONObject();
-                    pr.put("courseId", resolvedCourseId);
-                    pr.put("courseCode", courseCode);
-                    pr.put("courseName", courseName);
-                    pr.put("isFullyAssessed", isFullyAssessed);
-                    pr.put("totalClos", totalClos != null ? totalClos : 0);
-                    pr.put("assessedClos", assessedClos != null ? assessedClos : 0);
-                    pr.put("assessmentMethod", method);
-                    pr.put("evaluatedBy", evaluatedBy);
-                    pr.put("notes", notes);
-                    previewRows.put(pr);
-                }
+            if (batchLedgerService != null) {
+                return handleMultiBatchLongFormUploadT106(
+                        normalizedPeriod, totalCurriculumCourses, rowsToInsert, fileBytes, originalFilename,
+                        uploadedBy, uploadedByName, requestedMode, targetBatchId, batchLabel,
+                        sourceOrgId, sourceOrgName, duplicateStrategy, sharedDenominator, dryRun, confirmWarnings
+                );
             }
+
+            UUID batchId = UUID.randomUUID();
+            jdbcTemplate.update(
+                "DELETE FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? OR period_code = ?",
+                normalizedPeriod, periodCode
+            );
 
             if (!rowsToInsert.isEmpty()) {
-                String insertSql = "INSERT INTO dbo.kpi_t106_clo_assessment_data " +
-                    "(period_code, course_id, is_fully_assessed, total_clos, assessed_clos, assessment_method, evaluated_by, notes, uploaded_by, batch_id) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
-                jdbcTemplate.batchUpdate(insertSql, new BatchPreparedStatementSetter() {
-                    @Override
-                    public void setValues(PreparedStatement ps, int i) throws SQLException {
-                        Map<String, Object> r = rowsToInsert.get(i);
-                        ps.setString(1, normalizedPeriod);
-                        ps.setLong(2, (Long) r.get("courseId"));
-                        ps.setBoolean(3, (Boolean) r.get("isFullyAssessed"));
-
-                        if (r.get("totalClos") != null) ps.setInt(4, (Integer) r.get("totalClos"));
-                        else ps.setNull(4, Types.INTEGER);
-
-                        if (r.get("assessedClos") != null) ps.setInt(5, (Integer) r.get("assessedClos"));
-                        else ps.setNull(5, Types.INTEGER);
-
-                        if (r.get("method") != null) ps.setNString(6, r.get("method").toString());
-                        else ps.setNull(6, Types.NVARCHAR);
-
-                        if (r.get("evaluatedBy") != null) ps.setNString(7, r.get("evaluatedBy").toString());
-                        else ps.setNull(7, Types.NVARCHAR);
-
-                        if (r.get("notes") != null) ps.setNString(8, r.get("notes").toString());
-                        else ps.setNull(8, Types.NVARCHAR);
-
-                        if (uploadedBy != null) ps.setInt(9, uploadedBy);
-                        else ps.setNull(9, Types.INTEGER);
-
-                        ps.setString(10, batchId.toString());
-                    }
-
-                    @Override
-                    public int getBatchSize() {
-                        return rowsToInsert.size();
-                    }
-                });
+                insertCloRowsBatch(normalizedPeriod, rowsToInsert, uploadedBy, batchId.toString());
             }
 
             int denominator = Math.max(totalCurriculumCourses, rowsToInsert.size());
@@ -1281,7 +1276,32 @@ public class KpiT106Controller {
                 "WHERE a.period_code = ? OR a.period_code = ? " +
                 "ORDER BY p.code, c.course_name";
 
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, normalizedPeriod, period);
+            List<KpiBatchLedgerService.BatchRecord> activeLedgerBatches = Collections.emptyList();
+            if (batchLedgerService != null) {
+                ensureLegacySeededLongT106(normalizedPeriod);
+                activeLedgerBatches = batchLedgerService.appendBatchFieldsToDataResponse(
+                        result, "T1.06", normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG
+                );
+            }
+
+            List<String> activeIds = KpiBatchLedgerService.extractActiveBatchIds(activeLedgerBatches);
+            List<Map<String, Object>> rows;
+            if (batchLedgerService != null && !activeIds.isEmpty()) {
+                String activeSql = sql.replace(
+                        "WHERE a.period_code = ? OR a.period_code = ?",
+                        "WHERE (a.period_code = ? OR a.period_code = ?) AND a.batch_id IN ("
+                                + KpiBatchLedgerService.buildInPlaceholders(activeIds.size()) + ")"
+                );
+                Object[] args = new Object[activeIds.size() + 2];
+                args[0] = normalizedPeriod;
+                args[1] = period;
+                for (int i = 0; i < activeIds.size(); i++) args[i + 2] = activeIds.get(i);
+                rows = jdbcTemplate.queryForList(activeSql, args);
+            } else if (batchLedgerService != null && activeIds.isEmpty() && !result.optJSONArray("archived_batches").isEmpty()) {
+                rows = Collections.emptyList();
+            } else {
+                rows = jdbcTemplate.queryForList(sql, normalizedPeriod, period);
+            }
 
             if (rows.isEmpty()) {
                 Matcher syM = Pattern.compile("(20\\d\\d)[-_](20\\d\\d)").matcher(period);
@@ -1504,7 +1524,9 @@ public class KpiT106Controller {
     @DeleteMapping("/data")
     public ResponseEntity<String> deleteCloAssessmentData(
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
 
         boolean useLongForm = LONG_FORM || longForm;
         JSONObject result = new JSONObject();
@@ -1512,6 +1534,24 @@ public class KpiT106Controller {
             String normPeriod = normalizeTermPeriod(period, "TERM_2025-2026_HK1");
             String legacyPeriod = toLegacySemesterCode(normPeriod);
             String rawPeriod = period != null ? period.trim() : normPeriod;
+
+            if (useLongForm && batchLedgerService != null) {
+                String lp = normalizePeriod(period != null ? period : normPeriod);
+                if (batchLedgerService.isPeriodApproved("T1.06", lp)) {
+                    return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.06", lp);
+                }
+                ensureLegacySeededLongT106(lp);
+                batchLedgerService.deleteAllBatches(
+                        "T1.06", lp, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                        KpiShortFormController.ShortShape.RATIO, actorId, actorName,
+                        "Xóa toàn bộ các đợt dữ liệu T1.06 trong kỳ"
+                );
+                jdbcTemplate.update(
+                    "DELETE FROM dbo.kpi_t106_clo_summary WHERE period_code = ? OR period_code = ? OR period_code = ?",
+                    normPeriod, legacyPeriod, rawPeriod
+                );
+                return getLongFormData(lp);
+            }
 
             int rowsDeleted = 0;
             if (useLongForm) {
@@ -1536,6 +1576,288 @@ public class KpiT106Controller {
             result.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(result.toString());
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7b. V109 Multi-Batch Lifecycle Endpoints for T1.06 Long-Form
+    // -------------------------------------------------------------------------
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchT106(
+            @PathVariable("batchId") String batchId,
+            @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String lp = normalizePeriod(period);
+        if (batchLedgerService.isPeriodApproved("T1.06", lp)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.06", lp);
+        }
+        ensureLegacySeededLongT106(lp);
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.deleteBatch(
+                "T1.06", lp, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, batchId, actorId, actorName, null
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        return getLongFormData(lp);
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchT106(
+            @PathVariable("batchId") String batchId,
+            @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String lp = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : "");
+        String label = body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")) : null;
+        String notes = body != null && body.get("notes") != null ? String.valueOf(body.get("notes")) : null;
+        boolean ok = batchLedgerService.updateBatchMetadata("T1.06", lp, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId, label, notes);
+        if (!ok) {
+            return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", "Không tìm thấy đợt dữ liệu.").toString());
+        }
+        return getLongFormData(lp);
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchT106(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        }
+        String lp = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : "");
+        if (batchLedgerService.isPeriodApproved("T1.06", lp)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.06", lp);
+        }
+        String opId = body != null && body.get("operation_id") != null ? String.valueOf(body.get("operation_id")) : null;
+        String batchId = body != null && body.get("batch_id") != null ? String.valueOf(body.get("batch_id")) : null;
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")) : null;
+
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.restoreBatchOrOperation(
+                "T1.06", lp, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                KpiShortFormController.ShortShape.RATIO, opId, batchId, actorId, actorName
+        );
+        if (outcome.error != null) {
+            return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        }
+        return getLongFormData(lp);
+    }
+
+    private void insertCloRowsBatch(String normalizedPeriod, List<Map<String, Object>> rowsToInsert, Integer uploadedBy, String batchIdStr) {
+        String insertSql = "INSERT INTO dbo.kpi_t106_clo_assessment_data " +
+            "(period_code, course_id, is_fully_assessed, total_clos, assessed_clos, assessment_method, evaluated_by, notes, uploaded_by, batch_id) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        jdbcTemplate.batchUpdate(insertSql, new BatchPreparedStatementSetter() {
+            @Override
+            public void setValues(PreparedStatement ps, int i) throws SQLException {
+                Map<String, Object> r = rowsToInsert.get(i);
+                ps.setString(1, normalizedPeriod);
+                ps.setLong(2, (Long) r.get("courseId"));
+                ps.setBoolean(3, (Boolean) r.get("isFullyAssessed"));
+                if (r.get("totalClos") != null) ps.setInt(4, (Integer) r.get("totalClos"));
+                else ps.setNull(4, Types.INTEGER);
+                if (r.get("assessedClos") != null) ps.setInt(5, (Integer) r.get("assessedClos"));
+                else ps.setNull(5, Types.INTEGER);
+                if (r.get("method") != null) ps.setNString(6, r.get("method").toString());
+                else ps.setNull(6, Types.NVARCHAR);
+                if (r.get("evaluatedBy") != null) ps.setNString(7, r.get("evaluatedBy").toString());
+                else ps.setNull(7, Types.NVARCHAR);
+                if (r.get("notes") != null) ps.setNString(8, r.get("notes").toString());
+                else ps.setNull(8, Types.NVARCHAR);
+                if (uploadedBy != null) ps.setInt(9, uploadedBy);
+                else ps.setNull(9, Types.INTEGER);
+                ps.setString(10, batchIdStr);
+            }
+            @Override
+            public int getBatchSize() {
+                return rowsToInsert.size();
+            }
+        });
+    }
+
+    private Map<String, Set<String>> loadExistingCourseKeysByBatch(String normalizedPeriod, List<KpiBatchLedgerService.BatchRecord> activeBatches) {
+        Map<String, Set<String>> map = new LinkedHashMap<>();
+        List<String> ids = KpiBatchLedgerService.extractActiveBatchIds(activeBatches);
+        if (ids.isEmpty()) return map;
+        String sql = "SELECT batch_id, course_id FROM dbo.kpi_t106_clo_assessment_data "
+                + "WHERE period_code = ? AND batch_id IN (" + KpiBatchLedgerService.buildInPlaceholders(ids.size()) + ")";
+        Object[] args = new Object[ids.size() + 1];
+        args[0] = normalizedPeriod;
+        for (int i = 0; i < ids.size(); i++) args[i + 1] = ids.get(i);
+        try {
+            for (Map<String, Object> r : jdbcTemplate.queryForList(sql, args)) {
+                String bId = Objects.toString(r.get("batch_id"), "");
+                Object cId = r.get("course_id");
+                if (!bId.isEmpty() && cId != null) {
+                    map.computeIfAbsent(bId, k -> new HashSet<>()).add("COURSE:" + cId);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("loadExistingCourseKeysByBatch notice: {}", e.getMessage());
+        }
+        return map;
+    }
+
+    private void ensureLegacySeededLongT106(String normalizedPeriod) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 batch_id, COUNT(*) AS total_rows, SUM(CASE WHEN is_fully_assessed = 1 THEN 1 ELSE 0 END) AS full_cnt "
+                            + "FROM dbo.kpi_t106_clo_assessment_data WHERE period_code = ? GROUP BY batch_id",
+                    normalizedPeriod
+            );
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int fullCnt = r.get("full_cnt") instanceof Number ? ((Number) r.get("full_cnt")).intValue() : 0;
+            int totalRows = r.get("total_rows") instanceof Number ? ((Number) r.get("total_rows")).intValue() : 0;
+            Integer totalCatalog = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM dbo.courses", Integer.class);
+            int den = Math.max(totalCatalog != null ? totalCatalog : 0, Math.max(totalRows, 1));
+            double ratio = Math.round((fullCnt * 100.0 / den) * 100.0) / 100.0;
+            batchLedgerService.ensureLegacyRosterSeeded(
+                    "T1.06", normalizedPeriod, normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                    Objects.toString(r.get("batch_id"), ""),
+                    KpiShortFormController.ShortShape.RATIO,
+                    (double) fullCnt, (double) den, ratio, Math.max(totalRows, 1),
+                    "EXCEL_UPLOAD", null, "Dữ liệu CLO đã lưu trước đó", null
+            );
+        } catch (Exception e) {
+            log.debug("ensureLegacySeededLongT106 notice: {}", e.getMessage());
+        }
+    }
+
+    private ResponseEntity<String> handleMultiBatchLongFormUploadT106(
+            String normalizedPeriod,
+            int totalCurriculumCourses,
+            List<Map<String, Object>> rowsToInsert,
+            byte[] fileBytes,
+            String originalFilename,
+            Integer uploadedBy,
+            String uploadedByName,
+            KpiBatchLedgerService.UploadMode requestedMode,
+            String targetBatchId,
+            String batchLabel,
+            String sourceOrgId,
+            String sourceOrgName,
+            String duplicateStrategy,
+            boolean sharedDenominator,
+            boolean dryRun,
+            boolean confirmWarnings) {
+
+        if (!dryRun && batchLedgerService.isPeriodApproved("T1.06", normalizedPeriod)) {
+            return KpiBatchLedgerService.buildPeriodApprovedResponse("T1.06", normalizedPeriod);
+        }
+
+        ensureLegacySeededLongT106(normalizedPeriod);
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = batchLedgerService.listBatches(
+                "T1.06", normalizedPeriod, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false
+        );
+
+        boolean skipDuplicates = !"KEEP_NEW".equalsIgnoreCase(duplicateStrategy);
+        KpiBatchLedgerService.RosterOverlapResult overlap = null;
+        List<Map<String, Object>> effectiveRows = new ArrayList<>(rowsToInsert);
+
+        if (!effectiveRows.isEmpty() && !activeBatches.isEmpty()
+                && requestedMode != KpiBatchLedgerService.UploadMode.REPLACE_ALL) {
+            Map<String, String> incomingKeys = new LinkedHashMap<>();
+            for (Map<String, Object> r : effectiveRows) {
+                String k = "COURSE:" + r.get("courseId");
+                String label = Objects.toString(r.get("courseCode"), "") + " " + Objects.toString(r.get("courseName"), "");
+                incomingKeys.put(k, label.trim());
+            }
+            Map<String, Set<String>> existingByBatch = loadExistingCourseKeysByBatch(normalizedPeriod, activeBatches);
+            String excludeId = requestedMode == KpiBatchLedgerService.UploadMode.REPLACE_BATCH ? targetBatchId : null;
+            overlap = KpiBatchLedgerService.detectRosterOverlap(incomingKeys, existingByBatch, activeBatches, excludeId);
+
+            if (overlap.duplicateCount > 0 && skipDuplicates
+                    && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+                List<Map<String, Object>> filtered = new ArrayList<>();
+                for (Map<String, Object> r : effectiveRows) {
+                    if (!overlap.duplicateKeys.contains("COURSE:" + r.get("courseId"))) {
+                        filtered.add(r);
+                    }
+                }
+                effectiveRows = filtered;
+            }
+        }
+
+        int fullyAssessed = 0;
+        for (Map<String, Object> r : effectiveRows) {
+            if (Boolean.TRUE.equals(r.get("isFullyAssessed"))) fullyAssessed++;
+        }
+        int denominator = Math.max(totalCurriculumCourses, Math.max(effectiveRows.size(), 1));
+        double ratio = Math.round((fullyAssessed * 100.0 / denominator) * 100.0) / 100.0;
+
+        KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+        incoming.kpiCode = "T1.06";
+        incoming.periodCode = normalizedPeriod;
+        incoming.reportPeriodLabel = normalizedPeriod;
+        incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG;
+        incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
+        incoming.numerator = (double) fullyAssessed;
+        incoming.denominator = (double) denominator;
+        incoming.sharedDenominator = sharedDenominator;
+        incoming.computedValue = ratio;
+        incoming.rowCount = Math.max(effectiveRows.size(), 1);
+        incoming.sourceMode = "EXCEL_UPLOAD";
+        incoming.batchLabel = batchLabel;
+        incoming.sourceOrgId = sourceOrgId;
+        incoming.sourceOrgName = sourceOrgName;
+        incoming.fileName = originalFilename;
+        incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes);
+        incoming.uploadedBy = uploadedBy;
+        incoming.uploadedByName = uploadedByName;
+
+        KpiBatchLedgerService.PreviewReport preview = batchLedgerService.evaluatePreview(
+                incoming, requestedMode, targetBatchId, activeBatches
+        );
+        if (overlap != null && overlap.duplicateCount > 0
+                && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            KpiBatchLedgerService.attachRosterOverlapWarning(preview, overlap, "học phần CLO");
+        }
+
+        if (dryRun) {
+            return KpiBatchLedgerService.buildPreviewResponse(
+                    "T1.06", normalizedPeriod, normalizedPeriod, "%",
+                    batchLedgerService.isPeriodApproved("T1.06", normalizedPeriod), preview
+            );
+        }
+        if (preview.requiresModeSelection) {
+            return KpiBatchLedgerService.buildModeRequiredResponse(normalizedPeriod, activeBatches.size(), preview);
+        }
+        if (preview.hasHardErrors()) {
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", preview.hardErrors.get(0).message);
+            err.put("preview", KpiBatchLedgerService.previewToJson(preview));
+            return ResponseEntity.badRequest().body(err.toString());
+        }
+        if (preview.hasWarnings() && !confirmWarnings) {
+            return KpiBatchLedgerService.buildWarningsConflictResponse(normalizedPeriod, preview);
+        }
+
+        List<String> ackCodes = new ArrayList<>();
+        for (KpiBatchLedgerService.GuardrailIssue w : preview.warnings) ackCodes.add(w.code);
+        KpiBatchLedgerService.CommitOutcome committed = batchLedgerService.commitBatch(
+                incoming, preview.effectiveMode, targetBatchId, ackCodes
+        );
+
+        if (!effectiveRows.isEmpty()) {
+            insertCloRowsBatch(normalizedPeriod, effectiveRows, uploadedBy, committed.createdBatch.batchId);
+        }
+
+        ResponseEntity<String> dataResp = getLongFormData(normalizedPeriod);
+        JSONObject out = new JSONObject(dataResp.getBody());
+        out.put("operation_id", committed.operationId);
+        out.put("upload_mode", committed.uploadMode.name());
+        out.put("skipped_duplicates", overlap != null && skipDuplicates ? overlap.duplicateCount : 0);
+        out.put("message", committed.activeBatches.size() > 1
+                ? String.format("Đã cập nhật Đợt #%d cho KPI T1.06 (tổng hợp %d đợt = %.2f%%).",
+                    committed.createdBatch.batchNo, committed.activeBatches.size(), out.optDouble("ratio", ratio))
+                : String.format("Đã tải lên thành công dữ liệu CLO cho %d học phần.", effectiveRows.size()));
+        return ResponseEntity.ok(out.toString());
     }
 
     // -------------------------------------------------------------------------

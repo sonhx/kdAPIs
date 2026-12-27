@@ -17,6 +17,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -67,6 +68,9 @@ public class KpiK604Controller {
 
     @Autowired(required = false)
     private kpiExtend kpiExtendService;
+
+    @Autowired(required = false)
+    private KpiBatchLedgerService batchLedgerService;
 
     @PostConstruct
     public void initTable() {
@@ -251,7 +255,16 @@ public class KpiK604Controller {
     public ResponseEntity<String> uploadIqaReportsData(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "period", required = false) String period,
-            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy) {
+            @RequestParam(value = "uploaded_by", required = false) Integer uploadedBy,
+            @RequestParam(value = "uploaded_by_name", required = false) String uploadedByName,
+            @RequestParam(value = "upload_mode", required = false) String uploadModeParam,
+            @RequestParam(value = "target_batch_id", required = false) String targetBatchId,
+            @RequestParam(value = "batch_label", required = false) String batchLabel,
+            @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
+            @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
+            @RequestParam(value = "duplicate_strategy", defaultValue = "SKIP") String duplicateStrategy,
+            @RequestParam(value = "dry_run", defaultValue = "false") boolean dryRun,
+            @RequestParam(value = "confirm_warnings", defaultValue = "false") boolean confirmWarnings) {
 
         JSONObject result = new JSONObject();
 
@@ -265,31 +278,34 @@ public class KpiK604Controller {
         String batchId = UUID.randomUUID().toString();
         PeriodInfo defaultPeriod = normalizePeriod(period, null);
 
-        try (InputStream is = file.getInputStream();
-             Workbook workbook = WorkbookFactory.create(is)) {
-
-            FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
-
-            Sheet detailSheet = findDetailSheet(workbook);
-            Sheet summarySheet = findSummarySheet(workbook, detailSheet);
-
+        try {
+            byte[] fileBytes = file.getBytes();
             Map<String, List<IqaReportDetailRow>> detailsByPeriod = new LinkedHashMap<>();
             Map<String, PeriodInfo> periodMeta = new LinkedHashMap<>();
             List<String> validationErrors = new ArrayList<>();
-
-            if (detailSheet != null) {
-                parseDetailSheet(detailSheet, evaluator, defaultPeriod, batchId, detailsByPeriod, periodMeta, validationErrors);
-            }
-
-            if (!validationErrors.isEmpty()) {
-                result.put("status", "ERROR");
-                result.put("message", String.join(" ", validationErrors.subList(0, Math.min(3, validationErrors.size()))));
-                return ResponseEntity.badRequest().body(result.toString());
-            }
-
             Map<String, IqaReportSummaryRow> summaryFromSheet = new LinkedHashMap<>();
-            if (summarySheet != null) {
-                parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, summaryFromSheet, periodMeta);
+
+            try (InputStream is = new ByteArrayInputStream(fileBytes);
+                 Workbook workbook = WorkbookFactory.create(is)) {
+
+                FormulaEvaluator evaluator = workbook.getCreationHelper().createFormulaEvaluator();
+
+                Sheet detailSheet = findDetailSheet(workbook);
+                Sheet summarySheet = findSummarySheet(workbook, detailSheet);
+
+                if (detailSheet != null) {
+                    parseDetailSheet(detailSheet, evaluator, defaultPeriod, batchId, detailsByPeriod, periodMeta, validationErrors);
+                }
+
+                if (!validationErrors.isEmpty()) {
+                    result.put("status", "ERROR");
+                    result.put("message", String.join(" ", validationErrors.subList(0, Math.min(3, validationErrors.size()))));
+                    return ResponseEntity.badRequest().body(result.toString());
+                }
+
+                if (summarySheet != null) {
+                    parseSummarySheet(summarySheet, evaluator, defaultPeriod, originalFilename, batchId, summaryFromSheet, periodMeta);
+                }
             }
 
             // Build final summaries: detail rows take priority for any period present in detailSheet
@@ -375,6 +391,17 @@ public class KpiK604Controller {
                 result.put("status", "ERROR");
                 result.put("message", periodMismatchErr);
                 return ResponseEntity.badRequest().body(result.toString());
+            }
+
+            if (batchLedgerService != null && finalSummaries.size() == 1) {
+                Map.Entry<String, IqaReportSummaryRow> only = finalSummaries.entrySet().iterator().next();
+                return handleMultiBatchUploadK604(
+                        only.getKey(), only.getValue(), detailsByPeriod.get(only.getKey()),
+                        fileBytes, originalFilename, uploadedBy, uploadedByName,
+                        KpiBatchLedgerService.UploadMode.parse(uploadModeParam),
+                        targetBatchId, batchLabel, sourceOrgId, sourceOrgName,
+                        duplicateStrategy, dryRun, confirmWarnings
+                );
             }
 
             // Persist per period (replace existing records for uploaded periods)
@@ -536,7 +563,9 @@ public class KpiK604Controller {
     // -------------------------------------------------------------------------
     @DeleteMapping("/data")
     public ResponseEntity<String> deleteIqaReportsData(
-            @RequestParam(value = "period", required = false) String period) {
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
         JSONObject result = new JSONObject();
         try {
             if (period == null || period.trim().isEmpty()) {
@@ -545,6 +574,22 @@ public class KpiK604Controller {
                 return ResponseEntity.badRequest().body(result.toString());
             }
             PeriodInfo pi = normalizePeriod(period, null);
+            if (batchLedgerService != null) {
+                if (batchLedgerService.isPeriodApproved("K6.04", pi.periodCode)) {
+                    return KpiBatchLedgerService.buildPeriodApprovedResponse("K6.04", pi.periodCode);
+                }
+                ensureLegacySeededK604(pi.periodCode);
+                batchLedgerService.deleteAllBatches(
+                        "K6.04", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG,
+                        KpiShortFormController.ShortShape.COUNT, actorId, actorName,
+                        "Xóa toàn bộ các đợt dữ liệu K6.04 trong kỳ"
+                );
+                jdbcTemplate.update("DELETE FROM dbo.kpi_k604_iqa_report_summary WHERE period_code = ? OR report_period_label = ?", pi.periodCode, pi.label);
+                JSONObject payload = buildDataResponse(pi.periodCode);
+                payload.put("status", "SUCCESS");
+                payload.put("message", "Đã xóa toàn bộ các đợt dữ liệu K6.04 (có thể khôi phục từ Lịch sử).");
+                return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(payload.toString());
+            }
             int deletedSummary = jdbcTemplate.update(
                 "DELETE FROM dbo.kpi_k604_iqa_report_summary WHERE period_code = ? OR report_period_label = ?",
                 pi.periodCode, pi.label
@@ -568,6 +613,224 @@ public class KpiK604Controller {
             result.put("message", "Lỗi xóa dữ liệu K6.04: " + e.getMessage());
             return ResponseEntity.internalServerError().body(result.toString());
         }
+    }
+
+    @DeleteMapping(value = "/batches/{batchId}", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> deleteSingleBatchK604(
+            @PathVariable("batchId") String batchId,
+            @RequestParam("period") String period,
+            @RequestParam(value = "actor_id", required = false) Integer actorId,
+            @RequestParam(value = "actor_name", required = false) String actorName) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo pi = normalizePeriod(period, null);
+        if (batchLedgerService.isPeriodApproved("K6.04", pi.periodCode)) return KpiBatchLedgerService.buildPeriodApprovedResponse("K6.04", pi.periodCode);
+        ensureLegacySeededK604(pi.periodCode);
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.deleteBatch("K6.04", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.COUNT, batchId, actorId, actorName, null);
+        if (outcome.error != null) return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        recomputeSummaryFromActiveBatchesK604(pi, outcome.activeBatches, actorId);
+        JSONObject dataRes = buildDataResponse(pi.periodCode);
+        dataRes.put("status", "SUCCESS").put("operation_id", outcome.operationId)
+                .put("message", outcome.activeBatches.isEmpty() ? "Đã xóa đợt cuối cùng của kỳ " + pi.label + "." : "Đã xóa đợt dữ liệu và tính lại tổng K6.04.");
+        return ResponseEntity.ok(dataRes.toString());
+    }
+
+    @PatchMapping(value = "/batches/{batchId}", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> renameBatchK604(@PathVariable("batchId") String batchId, @RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo pi = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        boolean ok = batchLedgerService.updateBatchMetadata("K6.04", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, batchId,
+                body != null && body.get("batch_label") != null ? String.valueOf(body.get("batch_label")) : null,
+                body != null && body.get("notes") != null ? String.valueOf(body.get("notes")) : null);
+        if (!ok) return ResponseEntity.status(404).body(new JSONObject().put("status", "ERROR").put("message", "Không tìm thấy đợt dữ liệu.").toString());
+        JSONObject dataRes = buildDataResponse(pi.periodCode);
+        dataRes.put("status", "SUCCESS");
+        return ResponseEntity.ok(dataRes.toString());
+    }
+
+    @PostMapping(value = "/batches/restore", consumes = MediaType.APPLICATION_JSON_VALUE, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> restoreBatchK604(@RequestBody Map<String, Object> body) {
+        if (batchLedgerService == null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", "Batch ledger chưa sẵn sàng.").toString());
+        PeriodInfo pi = normalizePeriod(body != null && body.get("period") != null ? String.valueOf(body.get("period")) : null, null);
+        if (batchLedgerService.isPeriodApproved("K6.04", pi.periodCode)) return KpiBatchLedgerService.buildPeriodApprovedResponse("K6.04", pi.periodCode);
+        String opId = body != null && body.get("operation_id") != null ? String.valueOf(body.get("operation_id")) : null;
+        String batchId = body != null && body.get("batch_id") != null ? String.valueOf(body.get("batch_id")) : null;
+        Integer actorId = body != null && body.get("actor_id") instanceof Number ? ((Number) body.get("actor_id")).intValue() : null;
+        String actorName = body != null && body.get("actor_name") != null ? String.valueOf(body.get("actor_name")) : null;
+        KpiBatchLedgerService.MutationOutcome outcome = batchLedgerService.restoreBatchOrOperation("K6.04", pi.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, KpiShortFormController.ShortShape.COUNT, opId, batchId, actorId, actorName);
+        if (outcome.error != null) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", outcome.error).toString());
+        recomputeSummaryFromActiveBatchesK604(pi, outcome.activeBatches, actorId);
+        JSONObject dataRes = buildDataResponse(pi.periodCode);
+        dataRes.put("status", "SUCCESS").put("operation_id", outcome.operationId).put("message", "Đã khôi phục thành công dữ liệu K6.04 từ lịch sử.");
+        return ResponseEntity.ok(dataRes.toString());
+    }
+
+    private String reportNaturalKey(String reportCode, String reportTitle) {
+        String c = reportCode != null ? reportCode.trim().toUpperCase(Locale.ROOT) : "";
+        if (!c.isEmpty()) return "CODE:" + c;
+        String t = normalizeText(reportTitle);
+        return t.isEmpty() ? "" : ("TITLE:" + t);
+    }
+
+    private Map<String, Set<String>> loadExistingReportKeysByBatch(String pCode, List<KpiBatchLedgerService.BatchRecord> activeBatches) {
+        Map<String, Set<String>> map = new LinkedHashMap<>();
+        List<String> ids = KpiBatchLedgerService.extractActiveBatchIds(activeBatches);
+        if (ids.isEmpty()) return map;
+        Object[] args = new Object[ids.size() + 1];
+        args[0] = pCode;
+        for (int i = 0; i < ids.size(); i++) args[i + 1] = ids.get(i);
+        try {
+            for (Map<String, Object> r : jdbcTemplate.queryForList(
+                    "SELECT batch_id, report_code, report_title FROM dbo.kpi_k604_iqa_report_details WHERE period_code = ? AND batch_id IN ("
+                            + KpiBatchLedgerService.buildInPlaceholders(ids.size()) + ")", args)) {
+                String bId = Objects.toString(r.get("batch_id"), "");
+                String k = reportNaturalKey(Objects.toString(r.get("report_code"), ""), Objects.toString(r.get("report_title"), ""));
+                if (!bId.isEmpty() && !k.isEmpty()) map.computeIfAbsent(bId, x -> new HashSet<>()).add(k);
+            }
+        } catch (Exception e) {
+            log.debug("loadExistingReportKeysByBatch notice: {}", e.getMessage());
+        }
+        return map;
+    }
+
+    private void ensureLegacySeededK604(String periodCode) {
+        if (batchLedgerService == null) return;
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT TOP 1 period_code, report_period_label, total_reports, completed_reports, in_progress_reports, not_started_reports, source_mode, file_name, notes, uploaded_by, batch_id "
+                            + "FROM dbo.kpi_k604_iqa_report_summary WHERE period_code = ? ORDER BY id DESC", periodCode);
+            if (rows.isEmpty()) return;
+            Map<String, Object> r = rows.get(0);
+            int comp = r.get("completed_reports") instanceof Number ? ((Number) r.get("completed_reports")).intValue() : 0;
+            int total = r.get("total_reports") instanceof Number ? ((Number) r.get("total_reports")).intValue() : comp;
+            int inProg = r.get("in_progress_reports") instanceof Number ? ((Number) r.get("in_progress_reports")).intValue() : 0;
+            int notSt = r.get("not_started_reports") instanceof Number ? ((Number) r.get("not_started_reports")).intValue() : 0;
+            batchLedgerService.ensureLegacyRosterSeeded(
+                    "K6.04", periodCode, Objects.toString(r.get("report_period_label"), periodCode),
+                    KpiSourcePrecedenceService.PROFILE_DEPT_LONG, Objects.toString(r.get("batch_id"), ""),
+                    KpiShortFormController.ShortShape.COUNT, (double) comp, null, (double) comp, Math.max(total, 1),
+                    Objects.toString(r.get("source_mode"), "EXCEL_UPLOAD"), Objects.toString(r.get("file_name"), null),
+                    Objects.toString(r.get("notes"), null), r.get("uploaded_by") instanceof Number ? ((Number) r.get("uploaded_by")).intValue() : null
+            );
+            JSONObject m = new JSONObject();
+            m.put("total_reports", total).put("completed_reports", comp).put("in_progress_reports", inProg).put("not_started_reports", notSt);
+            jdbcTemplate.update("UPDATE dbo.kpi_upload_batches SET metrics_json = ? WHERE kpi_code = N'K6.04' AND period_code = ? AND input_profile = N'DEPT_LONG' AND upload_mode = N'LEGACY_SEED' AND metrics_json IS NULL",
+                    m.toString(), periodCode);
+        } catch (Exception e) {
+            log.debug("ensureLegacySeededK604 notice: {}", e.getMessage());
+        }
+    }
+
+    private ResponseEntity<String> handleMultiBatchUploadK604(
+            String pCode, IqaReportSummaryRow sr, List<IqaReportDetailRow> pDetails, byte[] fileBytes, String originalFilename,
+            Integer uploadedBy, String uploadedByName, KpiBatchLedgerService.UploadMode requestedMode, String targetBatchId,
+            String batchLabel, String sourceOrgId, String sourceOrgName, String duplicateStrategy, boolean dryRun, boolean confirmWarnings) {
+        PeriodInfo pi = new PeriodInfo(pCode, sr.reportPeriodLabel);
+        if (!dryRun && batchLedgerService.isPeriodApproved("K6.04", pCode)) return KpiBatchLedgerService.buildPeriodApprovedResponse("K6.04", pCode);
+        ensureLegacySeededK604(pCode);
+        List<KpiBatchLedgerService.BatchRecord> activeBatches = batchLedgerService.listBatches("K6.04", pCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false);
+        boolean skipDuplicates = !"KEEP_NEW".equalsIgnoreCase(duplicateStrategy);
+        KpiBatchLedgerService.RosterOverlapResult overlap = null;
+        List<IqaReportDetailRow> effectiveDetails = pDetails != null ? new ArrayList<>(pDetails) : Collections.emptyList();
+
+        if (!effectiveDetails.isEmpty() && !activeBatches.isEmpty() && requestedMode != KpiBatchLedgerService.UploadMode.REPLACE_ALL) {
+            Map<String, String> incomingKeys = new LinkedHashMap<>();
+            for (IqaReportDetailRow d : effectiveDetails) {
+                String k = reportNaturalKey(d.reportCode, d.reportTitle);
+                if (!k.isEmpty()) incomingKeys.put(k, d.reportCode != null && !d.reportCode.isEmpty() ? d.reportCode : d.reportTitle);
+            }
+            String excludeId = requestedMode == KpiBatchLedgerService.UploadMode.REPLACE_BATCH ? targetBatchId : null;
+            overlap = KpiBatchLedgerService.detectRosterOverlap(incomingKeys, loadExistingReportKeysByBatch(pCode, activeBatches), activeBatches, excludeId);
+        }
+
+        int effTotal = sr.totalReports, effComp = sr.completedReports, effInProg = sr.inProgressReports, effNotSt = sr.notStartedReports;
+        if (overlap != null && overlap.duplicateCount > 0 && skipDuplicates && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            List<IqaReportDetailRow> filtered = new ArrayList<>();
+            int cp = 0, ip = 0, ns = 0;
+            for (IqaReportDetailRow d : effectiveDetails) {
+                if (!overlap.duplicateKeys.contains(reportNaturalKey(d.reportCode, d.reportTitle))) {
+                    filtered.add(d);
+                    if ("COMPLETED".equals(d.completionStatus)) cp++; else if ("IN_PROGRESS".equals(d.completionStatus)) ip++; else ns++;
+                }
+            }
+            effectiveDetails = filtered;
+            effTotal = filtered.size(); effComp = cp; effInProg = ip; effNotSt = ns;
+        }
+
+        JSONObject metrics = new JSONObject();
+        metrics.put("total_reports", effTotal).put("completed_reports", effComp).put("in_progress_reports", effInProg).put("not_started_reports", effNotSt);
+
+        KpiBatchLedgerService.IncomingBatch incoming = new KpiBatchLedgerService.IncomingBatch();
+        incoming.kpiCode = "K6.04"; incoming.periodCode = pCode; incoming.reportPeriodLabel = sr.reportPeriodLabel;
+        incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG; incoming.shortShape = KpiShortFormController.ShortShape.COUNT;
+        incoming.numerator = (double) effComp; incoming.computedValue = (double) effComp;
+        incoming.rowCount = Math.max(effectiveDetails.size(), 1); incoming.metricsJson = metrics.toString();
+        incoming.sourceMode = "EXCEL_UPLOAD"; incoming.batchLabel = batchLabel; incoming.sourceOrgId = sourceOrgId;
+        incoming.sourceOrgName = sourceOrgName; incoming.fileName = originalFilename;
+        incoming.fileSha256 = KpiBatchLedgerService.computeSha256(fileBytes); incoming.notes = sr.notes;
+        incoming.uploadedBy = uploadedBy; incoming.uploadedByName = uploadedByName;
+
+        KpiBatchLedgerService.PreviewReport preview = batchLedgerService.evaluatePreview(incoming, requestedMode, targetBatchId, activeBatches);
+        if (overlap != null && overlap.duplicateCount > 0 && (requestedMode == null || requestedMode == KpiBatchLedgerService.UploadMode.APPEND)) {
+            KpiBatchLedgerService.attachRosterOverlapWarning(preview, overlap, "báo cáo IQA");
+        }
+        if (dryRun) return KpiBatchLedgerService.buildPreviewResponse("K6.04", pCode, sr.reportPeriodLabel, "báo cáo", batchLedgerService.isPeriodApproved("K6.04", pCode), preview);
+        if (preview.requiresModeSelection) return KpiBatchLedgerService.buildModeRequiredResponse(pCode, activeBatches.size(), preview);
+        if (preview.hasHardErrors()) return ResponseEntity.badRequest().body(new JSONObject().put("status", "ERROR").put("message", preview.hardErrors.get(0).message).put("preview", KpiBatchLedgerService.previewToJson(preview)).toString());
+        if (preview.hasWarnings() && !confirmWarnings) return KpiBatchLedgerService.buildWarningsConflictResponse(pCode, preview);
+
+        List<String> ackCodes = new ArrayList<>();
+        for (KpiBatchLedgerService.GuardrailIssue w : preview.warnings) ackCodes.add(w.code);
+        KpiBatchLedgerService.CommitOutcome committed = batchLedgerService.commitBatch(incoming, preview.effectiveMode, targetBatchId, ackCodes);
+        String committedBatchId = committed.createdBatch.batchId;
+
+        if (!effectiveDetails.isEmpty()) {
+            for (IqaReportDetailRow d : effectiveDetails) d.batchId = committedBatchId;
+            batchInsertDetails(effectiveDetails);
+        }
+
+        recomputeSummaryFromActiveBatchesK604(pi, committed.activeBatches, uploadedBy);
+        JSONObject responsePayload = buildDataResponse(pCode);
+        responsePayload.put("status", "SUCCESS").put("operation_id", committed.operationId).put("upload_mode", committed.uploadMode.name())
+                .put("active_batch_count", committed.activeBatches.size()).put("file_name", originalFilename)
+                .put("message", committed.activeBatches.size() > 1
+                        ? String.format("Đã cập nhật Đợt #%d cho K6.04 (tổng hợp %d đợt = %d báo cáo IQA).", committed.createdBatch.batchNo, committed.activeBatches.size(), (int) Math.round(committed.aggregate.computedValue))
+                        : String.format("Đã tải lên thành công dữ liệu K6.04 (%d báo cáo IQA).", effComp));
+        return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(responsePayload.toString());
+    }
+
+    private void recomputeSummaryFromActiveBatchesK604(PeriodInfo pi, List<KpiBatchLedgerService.BatchRecord> activeBatches, Integer actorId) {
+        jdbcTemplate.update("DELETE FROM dbo.kpi_k604_iqa_report_summary WHERE period_code = ?", pi.periodCode);
+        if (activeBatches == null || activeBatches.isEmpty()) return;
+        int total = 0, comp = 0, inProg = 0, notSt = 0;
+        for (KpiBatchLedgerService.BatchRecord b : activeBatches) {
+            int bComp = b.numerator != null ? (int) Math.round(b.numerator) : 0;
+            int bTotal = bComp, bInProg = 0, bNotSt = 0;
+            if (b.metricsJson != null && !b.metricsJson.isEmpty()) {
+                try {
+                    JSONObject m = new JSONObject(b.metricsJson);
+                    bTotal = m.optInt("total_reports", bComp);
+                    bComp = m.optInt("completed_reports", bComp);
+                    bInProg = m.optInt("in_progress_reports", 0);
+                    bNotSt = m.optInt("not_started_reports", 0);
+                } catch (Exception ignore) {}
+            }
+            total += bTotal; comp += bComp; inProg += bInProg; notSt += bNotSt;
+        }
+        double rate = computeRate(comp, total);
+        KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+        String fileSummary = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+        String note = activeBatches.size() > 1
+                ? String.format("Tổng hợp từ %d đợt (%d/%d báo cáo IQA hoàn thiện).", activeBatches.size(), comp, total)
+                : (latest.notes != null ? latest.notes : "");
+        jdbcTemplate.update(
+                "INSERT INTO dbo.kpi_k604_iqa_report_summary " +
+                "(period_code, report_period_label, row_order, total_reports, completed_reports, in_progress_reports, " +
+                " not_started_reports, completion_rate, source_mode, validation_status, notes, file_name, uploaded_by, uploaded_at, updated_at, batch_id) " +
+                "VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, N'OK', ?, ?, ?, SYSDATETIME(), SYSDATETIME(), ?)",
+                pi.periodCode, pi.label, total, comp, inProg, notSt, BigDecimal.valueOf(rate),
+                latest.sourceMode != null ? latest.sourceMode : "EXCEL_UPLOAD", note, fileSummary, actorId, latest.batchId
+        );
+        syncKpiDataPoint(pi.periodCode, pi.label, comp, note, "EXCEL_UPLOAD");
     }
 
     // -------------------------------------------------------------------------
@@ -620,17 +883,40 @@ public class KpiK604Controller {
                 ? String.valueOf(activeRowMap.get("period_code"))
                 : (requestedPeriodCode != null ? requestedPeriodCode : normalizePeriod(null, null).periodCode);
 
+        List<KpiBatchLedgerService.BatchRecord> activeLedgerBatches = Collections.emptyList();
+        if (batchLedgerService != null) {
+            if (activeRowMap != null) ensureLegacySeededK604(activePeriodCode);
+            activeLedgerBatches = batchLedgerService.appendBatchFieldsToDataResponse(payload, "K6.04", activePeriodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG);
+        }
+
         JSONArray detailsArr = new JSONArray();
         if (activeRowMap != null) {
-            List<Map<String, Object>> detailRows = jdbcTemplate.queryForList(
-                "SELECT id, period_code, report_period_label, row_order, report_code, report_title, report_scope, " +
-                "       responsible_unit, is_completed, completion_status, completed_date, approval_decision_no, " +
-                "       approved_by_name, notes " +
-                "FROM dbo.kpi_k604_iqa_report_details " +
-                "WHERE period_code = ? " +
-                "ORDER BY row_order ASC, id ASC",
-                activePeriodCode
-            );
+            List<String> activeIds = KpiBatchLedgerService.extractActiveBatchIds(activeLedgerBatches);
+            List<Map<String, Object>> detailRows;
+            if (batchLedgerService != null && !activeIds.isEmpty()) {
+                Object[] args = new Object[activeIds.size() + 1];
+                args[0] = activePeriodCode;
+                for (int i = 0; i < activeIds.size(); i++) args[i + 1] = activeIds.get(i);
+                detailRows = jdbcTemplate.queryForList(
+                    "SELECT id, period_code, report_period_label, row_order, report_code, report_title, report_scope, " +
+                    "       responsible_unit, is_completed, completion_status, completed_date, approval_decision_no, " +
+                    "       approved_by_name, notes " +
+                    "FROM dbo.kpi_k604_iqa_report_details " +
+                    "WHERE period_code = ? AND batch_id IN (" + KpiBatchLedgerService.buildInPlaceholders(activeIds.size()) + ") " +
+                    "ORDER BY row_order ASC, id ASC",
+                    args
+                );
+            } else {
+                detailRows = jdbcTemplate.queryForList(
+                    "SELECT id, period_code, report_period_label, row_order, report_code, report_title, report_scope, " +
+                    "       responsible_unit, is_completed, completion_status, completed_date, approval_decision_no, " +
+                    "       approved_by_name, notes " +
+                    "FROM dbo.kpi_k604_iqa_report_details " +
+                    "WHERE period_code = ? " +
+                    "ORDER BY row_order ASC, id ASC",
+                    activePeriodCode
+                );
+            }
 
             for (Map<String, Object> d : detailRows) {
                 JSONObject dobj = new JSONObject();

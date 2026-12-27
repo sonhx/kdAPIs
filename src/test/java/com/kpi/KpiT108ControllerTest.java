@@ -56,20 +56,18 @@ class KpiT108ControllerTest {
     private byte[] buildT108Excel(Object[][] rows) throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet ws = wb.createSheet("Nhập liệu T1.08");
-            Row hdr = ws.createRow(4);
-            hdr.createCell(0).setCellValue("STT");
-            hdr.createCell(1).setCellValue("Học kỳ");
-            hdr.createCell(2).setCellValue("Năm học");
-            hdr.createCell(3).setCellValue("Tổng SV vi phạm ngưỡng");
-            hdr.createCell(4).setCellValue("Số SV được cảnh báo đúng hạn");
+            Row hdr = ws.createRow(3);
+            hdr.createCell(0).setCellValue("Học kỳ");
+            hdr.createCell(1).setCellValue("Năm học");
+            hdr.createCell(2).setCellValue("Tổng SV vi phạm ngưỡng");
+            hdr.createCell(3).setCellValue("Số SV được cảnh báo đúng hạn");
 
             for (int i = 0; i < rows.length; i++) {
-                Row r = ws.createRow(5 + i);
-                if (rows[i][0] != null) r.createCell(0).setCellValue(((Number) rows[i][0]).intValue());
+                Row r = ws.createRow(4 + i);
+                if (rows[i][0] != null) r.createCell(0).setCellValue(String.valueOf(rows[i][0]));
                 if (rows[i][1] != null) r.createCell(1).setCellValue(String.valueOf(rows[i][1]));
-                if (rows[i][2] != null) r.createCell(2).setCellValue(String.valueOf(rows[i][2]));
+                if (rows[i][2] != null) r.createCell(2).setCellValue(((Number) rows[i][2]).doubleValue());
                 if (rows[i][3] != null) r.createCell(3).setCellValue(((Number) rows[i][3]).doubleValue());
-                if (rows[i][4] != null) r.createCell(4).setCellValue(((Number) rows[i][4]).doubleValue());
             }
             wb.write(out);
             return out.toByteArray();
@@ -108,18 +106,23 @@ class KpiT108ControllerTest {
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(content))) {
             Sheet ws = wb.getSheetAt(0);
             assertEquals("Nhập liệu T1.08", ws.getSheetName());
-            Row hdr = ws.getRow(4);
+            Row row3 = ws.getRow(2);
+            if (row3 != null && row3.getCell(0) != null) {
+                assertTrue(row3.getCell(0).toString().trim().isEmpty(), "Expected Row 3 to have no formula note");
+            }
+            Row hdr = ws.getRow(3);
             assertNotNull(hdr);
-            assertEquals(5, hdr.getLastCellNum());
-            Row row6 = ws.getRow(5);
-            assertNotNull(row6);
-            assertEquals(1.0, row6.getCell(0).getNumericCellValue());
-            assertEquals("HK2", row6.getCell(1).getStringCellValue());
-            assertEquals("2025-2026", row6.getCell(2).getStringCellValue());
-            assertNull(row6.getCell(5));
-            assertNull(row6.getCell(6));
-            for (int r = 6; r <= ws.getLastRowNum(); r++) {
-                assertNull(ws.getRow(r), "Expected no rows after Row 6 but found row index " + r);
+            assertEquals(4, hdr.getLastCellNum());
+            assertEquals("Học kỳ", hdr.getCell(0).getStringCellValue());
+            assertEquals("Năm học", hdr.getCell(1).getStringCellValue());
+            Row row5 = ws.getRow(4);
+            assertNotNull(row5);
+            assertEquals("HK2", row5.getCell(0).getStringCellValue());
+            assertEquals("2025-2026", row5.getCell(1).getStringCellValue());
+            assertNull(row5.getCell(4));
+            assertNull(row5.getCell(5));
+            for (int r = 5; r <= ws.getLastRowNum(); r++) {
+                assertNull(ws.getRow(r), "Expected no rows after Row 5 but found row index " + r);
             }
         }
     }
@@ -165,7 +168,7 @@ class KpiT108ControllerTest {
     @Test
     void uploadMatchingCardTermSucceeds() throws Exception {
         byte[] bytes = buildT108Excel(new Object[][]{
-                {1, "HK2", "2025-2026", 100, 95}
+                {"HK2", "2025-2026", 100, 95}
         });
         when(jdbcTemplate.queryForList(anyString())).thenReturn(List.of(
                 dbRow(1L, "TERM_2025-2026_HK2", "HK2", "2025-2026", 100, 95, 95.0, "t108_hk2.xlsx")
@@ -190,7 +193,7 @@ class KpiT108ControllerTest {
     @Test
     void uploadMismatchedTermRejectedWithoutDbWrites() throws Exception {
         byte[] bytes = buildT108Excel(new Object[][]{
-                {1, "HK2", "2025-2026", 100, 95}
+                {"HK2", "2025-2026", 100, 95}
         });
         MockMultipartFile file = new MockMultipartFile("file", "t108_hk2.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
@@ -210,8 +213,8 @@ class KpiT108ControllerTest {
     @Test
     void uploadMultiTermRejectedWithoutDbWrites() throws Exception {
         byte[] bytes = buildT108Excel(new Object[][]{
-                {1, "HK1", "2025-2026", 100, 95},
-                {2, "HK2", "2025-2026", 110, 100}
+                {"HK1", "2025-2026", 100, 95},
+                {"HK2", "2025-2026", 110, 100}
         });
         MockMultipartFile file = new MockMultipartFile("file", "t108_multi.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
@@ -230,8 +233,8 @@ class KpiT108ControllerTest {
     @Test
     void uploadExtraBlankRowForOtherTermRejectedWithoutDbWrites() throws Exception {
         byte[] bytes = buildT108Excel(new Object[][]{
-                {1, "HK1", "2025-2026", 100, 95},
-                {2, "HK2", "2025-2026", null, null}
+                {"HK1", "2025-2026", 100, 95},
+                {"HK2", "2025-2026", null, null}
         });
         MockMultipartFile file = new MockMultipartFile("file", "t108_extra_blank.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);
@@ -251,7 +254,7 @@ class KpiT108ControllerTest {
     @Test
     void uploadInvalidSemesterOrSchoolYearRejectedWithoutDbWrites() throws Exception {
         byte[] badSemBytes = buildT108Excel(new Object[][]{
-                {1, "HK4", "2025-2026", 100, 95}
+                {"HK4", "2025-2026", 100, 95}
         });
         mockMvc.perform(multipart("/kpi/t108/upload")
                         .file(new MockMultipartFile("file", "t108_bad_sem.xlsx",
@@ -262,7 +265,7 @@ class KpiT108ControllerTest {
                 .andExpect(jsonPath("$.message", containsString("HK4")));
 
         byte[] badSyBytes = buildT108Excel(new Object[][]{
-                {1, "HK1", "2025-2027", 100, 95}
+                {"HK1", "2025-2027", 100, 95}
         });
         mockMvc.perform(multipart("/kpi/t108/upload")
                         .file(new MockMultipartFile("file", "t108_bad_sy.xlsx",
@@ -279,8 +282,8 @@ class KpiT108ControllerTest {
     @Test
     void uploadDuplicateSameTermRowsRejectedWithoutDbWrites() throws Exception {
         byte[] bytes = buildT108Excel(new Object[][]{
-                {1, "HK1", "2025-2026", 100, 90},
-                {2, "HK1", "2025-2026", 120, 110}
+                {"HK1", "2025-2026", 100, 90},
+                {"HK1", "2025-2026", 120, 110}
         });
         MockMultipartFile file = new MockMultipartFile("file", "t108_dup.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes);

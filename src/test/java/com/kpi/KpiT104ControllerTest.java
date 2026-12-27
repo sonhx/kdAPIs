@@ -147,4 +147,71 @@ class KpiT104ControllerTest {
         assertEquals(3.0, combined.allTotal.rate, 0.001);
         assertTrue(combined.calcNote.contains("t104.xlsx"));
     }
+
+    @Test
+    void shortTemplateHasThreeColumnsWithoutSttAndUpdatedHeader() throws Exception {
+        byte[] bytes = KpiT104Controller.buildShortTemplateWorkbook("2025-2026");
+        assertTrue(bytes.length > 0);
+
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            Sheet tongHop = wb.getSheet("TongHop");
+            assertNotNull(tongHop);
+
+            Row header = tongHop.getRow(3);
+            assertNotNull(header);
+            assertEquals(3, header.getLastCellNum());
+            assertEquals("Năm học", header.getCell(0).getStringCellValue());
+            assertEquals("Số SV học vượt tiến độ", header.getCell(1).getStringCellValue());
+            assertEquals("Tổng SV khóa học", header.getCell(2).getStringCellValue());
+
+            Row dataRow = tongHop.getRow(4);
+            assertNotNull(dataRow);
+            assertEquals("2025-2026", dataRow.getCell(0).getStringCellValue());
+
+            Sheet guide = wb.getSheet("Huongdan");
+            assertNotNull(guide);
+            StringBuilder sb = new StringBuilder();
+            for (Row r : guide) {
+                for (Cell c : r) {
+                    if (c.getCellType() == CellType.STRING) {
+                        sb.append(c.getStringCellValue()).append('\n');
+                    }
+                }
+            }
+            String guideText = sb.toString();
+            assertTrue(guideText.contains("Cột B — Số SV học vượt tiến độ"));
+            assertTrue(guideText.contains("Cột C — Tổng SV khóa học"));
+            assertFalse(guideText.contains("SV hoàn thành CTĐT sớm"));
+        }
+    }
+
+    @Test
+    void downloadTemplateLongFormReturnsShortStructureWithLongProfile() throws Exception {
+        KpiT104Controller controller = new KpiT104Controller();
+        var response = controller.downloadTemplate(true, "SCHOOLYEAR_2025-2026");
+        assertEquals(200, response.getStatusCode().value());
+        byte[] bytes = response.getBody();
+        assertNotNull(bytes);
+        assertTrue(bytes.length > 0);
+
+        KpiTemplateProfileHelper.TemplateMetadata meta = KpiTemplateProfileHelper.readMetadata(bytes);
+        assertNotNull(meta);
+        assertEquals("LONG", meta.profile);
+        assertTrue(meta.kpiCodes.contains("T1.04"));
+
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            Sheet tongHop = wb.getSheet("TongHop");
+            assertNotNull(tongHop);
+            assertNotNull(wb.getSheet("Huongdan"));
+
+            Row header = tongHop.getRow(3);
+            assertNotNull(header);
+            assertEquals(3, header.getLastCellNum());
+            assertEquals("Năm học", header.getCell(0).getStringCellValue());
+            assertEquals("Số SV học vượt tiến độ", header.getCell(1).getStringCellValue());
+            assertEquals("Tổng SV khóa học", header.getCell(2).getStringCellValue());
+        }
+    }
 }
