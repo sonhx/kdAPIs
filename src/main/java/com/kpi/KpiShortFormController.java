@@ -889,8 +889,10 @@ public class KpiShortFormController {
         in.rowCount = 1;
         in.sourceMode = sourceMode;
         in.batchLabel = batchLabel;
-        in.sourceOrgId = sourceOrgId;
-        in.sourceOrgName = sourceOrgName;
+        // Dashboard short-form (ADMIN_SHORT) submissions represent the institution-level
+        // value and must not be attributed to the admin's own department.
+        in.sourceOrgId = null;
+        in.sourceOrgName = null;
         in.fileName = fileName;
         in.fileSha256 = fileSha256;
         in.notes = notes;

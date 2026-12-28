@@ -625,6 +625,117 @@ class KpiShortFormAndProfileTest {
         assertTrue(failures.isEmpty(), "Short-form template upload failures:\n" + String.join("\n", failures));
     }
 
+    @Test
+    void adminShortSubmissionOmitsAdminDepartment() throws Exception {
+        Map<String, Object> existingBatch = new LinkedHashMap<>();
+        existingBatch.put("id", 1L);
+        existingBatch.put("batch_id", "batch-admin-1");
+        existingBatch.put("kpi_code", "T1.02");
+        existingBatch.put("period_code", "SCHOOLYEAR_2024-2025");
+        existingBatch.put("report_period_label", "2024-2025");
+        existingBatch.put("input_profile", "ADMIN_SHORT");
+        existingBatch.put("batch_no", 1);
+        existingBatch.put("batch_label", "Đợt 1");
+        existingBatch.put("source_org_id", "ADMIN_ORG");
+        existingBatch.put("source_org_name", "Phòng Quản trị");
+        existingBatch.put("source_mode", "MANUAL_DIRECT");
+        existingBatch.put("upload_mode", "APPEND");
+        existingBatch.put("status", "ACTIVE");
+        existingBatch.put("short_shape", "RATIO");
+        existingBatch.put("numerator", 4.0);
+        existingBatch.put("denominator", 7.0);
+        existingBatch.put("shared_denominator", 0);
+        existingBatch.put("computed_value", 57.14);
+        existingBatch.put("row_count", 1);
+        existingBatch.put("uploaded_at", "2026-12-28T10:00:00");
+
+        when(jdbcTemplate.queryForList(contains("kpi_upload_batches"), any(Object[].class)))
+                .thenReturn(List.of(existingBatch));
+
+        // 1. Dry-run manual save with admin source_org_id/source_org_name must NOT trigger DUPLICATE_SOURCE_ORG
+        MvcResult savePreviewRes = mockMvc.perform(post("/kpi/short/T1.02/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"SCHOOLYEAR_2024-2025\",\"numerator\":5,\"denominator\":10,"
+                                + "\"upload_mode\":\"APPEND\",\"dry_run\":true,"
+                                + "\"source_org_id\":\"ADMIN_ORG\",\"source_org_name\":\"Phòng Quản trị\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PREVIEW"))
+                .andReturn();
+        String savePreviewBody = savePreviewRes.getResponse().getContentAsString();
+        String saveWarnings = new JSONObject(savePreviewBody).getJSONObject("preview").getJSONArray("warnings").toString();
+        assertFalse(saveWarnings.contains("DUPLICATE_SOURCE_ORG"),
+                "ADMIN_SHORT save must ignore source_org_id: " + saveWarnings);
+        assertFalse(saveWarnings.contains("Phòng Quản trị"),
+                "ADMIN_SHORT save must not leak source_org_name in warnings: " + saveWarnings);
+
+        // 2. Upload with admin source_org_id/source_org_name must clear both and not use dept name as batch_label
+        MvcResult tplRes = mockMvc.perform(get("/kpi/short/T1.02/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(tplRes.getResponse().getContentAsByteArray()));
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row row5 = sheet.getRow(4);
+            if (row5 == null) row5 = sheet.createRow(4);
+            setCellString(row5, 0, "2024-2025");
+            setCellNumber(row5, 1, 5);
+            setCellNumber(row5, 2, 10);
+            wb.write(bos);
+            filledBytes = bos.toByteArray();
+        }
+        filledBytes = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                filledBytes, "SHORT", "T1.02", "mau_t102_duy_tri_sv.xlsx"
+        );
+
+        MvcResult uploadPreviewRes = mockMvc.perform(multipart("/kpi/short/T1.02/upload")
+                        .file(new MockMultipartFile("file", "mau_t102_duy_tri_sv.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filledBytes))
+                        .param("period", "SCHOOLYEAR_2024-2025")
+                        .param("upload_mode", "APPEND")
+                        .param("dry_run", "true")
+                        .param("source_org_id", "ADMIN_ORG")
+                        .param("source_org_name", "Phòng Quản trị"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PREVIEW"))
+                .andReturn();
+        String uploadPreviewBody = uploadPreviewRes.getResponse().getContentAsString();
+        String uploadWarnings = new JSONObject(uploadPreviewBody).getJSONObject("preview").getJSONArray("warnings").toString();
+        assertFalse(uploadWarnings.contains("DUPLICATE_SOURCE_ORG"),
+                "ADMIN_SHORT upload must ignore source_org_id: " + uploadWarnings);
+        assertFalse(uploadWarnings.contains("Phòng Quản trị"),
+                "ADMIN_SHORT upload must not leak source_org_name in warnings: " + uploadWarnings);
+
+        // 3. Commit upload without explicit batch_label and verify SQL INSERT args omit source_org_id/source_org_name
+        when(jdbcTemplate.queryForList(contains("kpi_upload_batches"), any(Object[].class)))
+                .thenReturn(Collections.emptyList());
+        mockMvc.perform(multipart("/kpi/short/T1.02/upload")
+                        .file(new MockMultipartFile("file", "mau_t102_duy_tri_sv.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filledBytes))
+                        .param("period", "SCHOOLYEAR_2024-2025")
+                        .param("upload_mode", "APPEND")
+                        .param("source_org_id", "ADMIN_ORG")
+                        .param("source_org_name", "Phòng Quản trị"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"));
+
+        org.mockito.invocation.Invocation insertInv = mockingDetails(jdbcTemplate).getInvocations().stream()
+                .filter(inv -> "update".equals(inv.getMethod().getName())
+                        && inv.getArguments().length >= 2
+                        && String.valueOf(inv.getArguments()[0]).contains("INSERT INTO dbo.kpi_upload_batches"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Expected ADMIN_SHORT INSERT into dbo.kpi_upload_batches"));
+        Object[] rawArgs = insertInv.getArguments();
+        Object[] insertArgs = (rawArgs.length == 2 && rawArgs[1] instanceof Object[] arr)
+                ? arr
+                : Arrays.copyOfRange(rawArgs, 1, rawArgs.length);
+        assertEquals("ADMIN_SHORT", insertArgs[4], "Expected ADMIN_SHORT profile");
+        assertFalse(String.valueOf(insertArgs[6]).contains("Phòng Quản trị"),
+                "batch_label must not default to admin department: " + insertArgs[6]);
+        assertNull(insertArgs[7], "source_org_id must be null for ADMIN_SHORT");
+        assertNull(insertArgs[8], "source_org_name must be null for ADMIN_SHORT");
+    }
+
     private static String normalizeHeaderForTest(String s) {
         if (s == null) return "";
         String n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD);
