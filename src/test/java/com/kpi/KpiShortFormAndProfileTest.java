@@ -366,4 +366,63 @@ class KpiShortFormAndProfileTest {
                 filled, "SHORT", "H4.08", "mau_h408_khao_sat_viec_lam_cuu_sv.xlsx"
         );
     }
+
+    @Test
+    void t101V2ShortFormTemplateSaveAndUploadWorkWithStrictRatioValidation() throws Exception {
+        // 1. Template returns SHORT stamped mau_t101_nhap_hoc_trung_tuyen.xlsx
+        MvcResult tplRes = mockMvc.perform(get("/kpi/short/T1.01/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+        byte[] tplBytes = tplRes.getResponse().getContentAsByteArray();
+        KpiTemplateProfileHelper.TemplateMetadata meta = KpiTemplateProfileHelper.readMetadata(tplBytes);
+        assertNotNull(meta);
+        assertEquals("SHORT", meta.profile);
+        assertTrue(meta.kpiCodes.contains("T1.01"));
+
+        // 2. Direct save valid: 4500 / 5000 = 90.0%
+        mockMvc.perform(post("/kpi/short/T1.01/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"SCHOOLYEAR_2025-2026\",\"numerator\":4500,\"denominator\":5000}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_value").value(90.0));
+
+        // 3. Direct save invalid: 5100 > 5000 rejected with 400
+        mockMvc.perform(post("/kpi/short/T1.01/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"SCHOOLYEAR_2025-2026\",\"numerator\":5100,\"denominator\":5000}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // 4. Direct save invalid: decimal rejected for T1.01
+        mockMvc.perform(post("/kpi/short/T1.01/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"period\":\"SCHOOLYEAR_2025-2026\",\"numerator\":4500.5,\"denominator\":5000}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // 5. Excel upload valid: Năm học=2025-2026, Trúng tuyển=5000, Nhập học=4500
+        byte[] validFilled;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(tplBytes));
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            Sheet ws = wb.getSheetAt(0);
+            Row row5 = ws.getRow(4);
+            if (row5 == null) row5 = ws.createRow(4);
+            row5.createCell(0).setCellValue("2025-2026");
+            row5.createCell(1).setCellValue(5000);
+            row5.createCell(2).setCellValue(4500);
+            wb.write(bos);
+            validFilled = bos.toByteArray();
+        }
+        validFilled = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                validFilled, "SHORT", "T1.01", "mau_t101_nhap_hoc_trung_tuyen.xlsx"
+        );
+        mockMvc.perform(multipart("/kpi/short/T1.01/upload")
+                        .file(new MockMultipartFile("file", "mau_t101_nhap_hoc_trung_tuyen.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", validFilled))
+                        .param("period", "SCHOOLYEAR_2025-2026"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_value").value(90.0));
+    }
 }

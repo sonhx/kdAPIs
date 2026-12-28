@@ -220,6 +220,12 @@ public class KpiShortFormController {
                 List.of("diem trung binh", "diem tb", "hai long"), List.of(), true);
 
         // ── Standard single-variant RATIO / AVG_RATIO / SCORE KPIs ──
+        reg(m, "T1.01", "Tỷ lệ sinh viên nhập học / Số lượng sinh viên trúng tuyển", ShortShape.RATIO, "schoolyear",
+                "mau_t101_nhap_hoc_trung_tuyen.xlsx",
+                "Số SV nhập học thực tế", "Số lượng sinh viên trúng tuyển", "%",
+                List.of("nhap hoc", "thuc te"),
+                List.of("trung tuyen", "so luong sinh vien trung tuyen"), false);
+
         reg(m, "T1.02", "Tỷ lệ duy trì sinh viên qua các năm học", ShortShape.RATIO, "schoolyear",
                 "mau_t102_duy_tri_sv.xlsx",
                 "Số SV duy trì", "Tổng số SV ban đầu", "%",
@@ -1229,6 +1235,14 @@ public class KpiShortFormController {
         }
         if (den == null || den <= 0) {
             return ParsedValues.error("Vui lòng nhập " + spec.denominatorLabel + " hợp lệ (> 0).");
+        }
+        if ("T1.01".equals(spec.kpiCode)) {
+            if (Math.floor(num) != num) {
+                return ParsedValues.error(spec.numeratorLabel + " phải là số nguyên không âm.");
+            }
+            if (Math.floor(den) != den) {
+                return ParsedValues.error(spec.denominatorLabel + " phải là số nguyên dương (> 0).");
+            }
         }
         if ("H4.08".equals(spec.kpiCode)) {
             if (Math.floor(num) != num) {

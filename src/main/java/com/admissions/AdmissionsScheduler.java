@@ -4,10 +4,12 @@ import java.time.Year;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 @Service
+@ConditionalOnProperty(name = "admissions.scraper.enabled", havingValue = "true", matchIfMissing = false)
 public class AdmissionsScheduler {
 
     private static final Logger logger = LoggerFactory.getLogger(AdmissionsScheduler.class);

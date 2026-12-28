@@ -3,6 +3,8 @@ package com.admissions;
 import java.util.List;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
@@ -17,11 +19,21 @@ public class AdmissionsController {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Value("${admissions.scraper.enabled:false}")
+    private boolean scraperEnabled;
+
     /**
      * Manually triggers sync for a specific admission year (e.g. 2026).
      */
     @PostMapping("/sync")
     public ResponseEntity<?> syncAdmissions(@RequestParam(value = "year", defaultValue = "2026") int year) {
+        if (!scraperEnabled) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "success", false,
+                "disabled", true,
+                "message", "PTIT Admissions web scraper is currently disabled (admissions.scraper.enabled=false)."
+            ));
+        }
         int count = scraperService.scrapeAndSaveForYear(year);
         if (count > 0) {
             return ResponseEntity.ok(Map.of(
