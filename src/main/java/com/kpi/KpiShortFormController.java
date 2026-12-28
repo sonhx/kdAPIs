@@ -107,7 +107,7 @@ public class KpiShortFormController {
         reg(m, "K6.04", "Số báo cáo tự đánh giá cấp cơ sở", ShortShape.COUNT, "annual",
                 "mau_k604_bao_cao_tu_danh_gia_cap_co_so.xlsx",
                 "Số báo cáo tự đánh giá hoàn thiện", null, "báo cáo",
-                List.of("so bao cao", "hoan thien", "bao cao tu danh gia"), List.of(), true);
+                List.of("hoan thien", "bao cao tu danh gia"), List.of(), true);
 
         reg(m, "K6.05", "Tỷ lệ minh chứng QA được số hóa", ShortShape.RATIO, "annual",
                 "mau_k605_minh_chung_qa_so_hoa.xlsx",
@@ -147,7 +147,7 @@ public class KpiShortFormController {
         reg(m, "C5.04", "Số báo cáo SAR được cập nhật đúng kỳ", ShortShape.COUNT, "annual",
                 "mau_c504_bao_cao_sar_dung_ky.xlsx",
                 "Số báo cáo SAR cập nhật đúng kỳ", null, "báo cáo",
-                List.of("dung ky", "bao cao sar", "so bao cao"), List.of(), true);
+                List.of("dung han", "dung ky"), List.of(), true);
 
         reg(m, "N3.01", "Số đề tài NCKH cấp Bộ/ HV được phê duyệt", ShortShape.COUNT, "schoolyear",
                 "mau_n301_de_tai_nckh_phe_duyet.xlsx",
@@ -182,7 +182,7 @@ public class KpiShortFormController {
         reg(m, "N3.03", "Tỷ lệ công bố quốc tế", ShortShape.RATIO, "schoolyear",
                 "mau_n303_cong_bo_quoc_te.xlsx",
                 "Số bài báo công bố quốc tế", "Tổng số bài báo", "%",
-                List.of("quoc te"), List.of("tong so", "tong bai bao"), true);
+                List.of("scopus", "wos", "quoc te"), List.of("tong so", "tong bai bao"), true);
 
         reg(m, "N3.08", "Tỷ lệ bài báo trên tạp chí uy tín (Q1-Q2)", ShortShape.RATIO, "schoolyear",
                 "mau_n308_bai_bao_tap_chi_uy_tin.xlsx",
@@ -228,8 +228,8 @@ public class KpiShortFormController {
 
         reg(m, "T1.02", "Tỷ lệ duy trì sinh viên qua các năm học", ShortShape.RATIO, "schoolyear",
                 "mau_t102_duy_tri_sv.xlsx",
-                "Số SV duy trì", "Tổng số SV ban đầu", "%",
-                List.of("duy tri"), List.of("tong", "ban dau"), false);
+                "Số SV tiếp tục học", "Tổng SV đầu năm", "%",
+                List.of("tiep tuc", "duy tri"), List.of("tong", "dau nam", "ban dau"), false);
 
         reg(m, "T1.05", "Tỷ lệ SV thôi học, bảo lưu", ShortShape.RATIO, "schoolyear",
                 "mau_t105_sv_thoi_hoc_bao_luu.xlsx",
@@ -244,7 +244,7 @@ public class KpiShortFormController {
         reg(m, "T1.09", "Tỷ lệ SV tham gia NCKH", ShortShape.RATIO, "schoolyear",
                 "mau_t109_sv_tham_gia_nckh.xlsx",
                 "Số SV tham gia NCKH", "Tổng số SV", "%",
-                List.of("tham gia nckh", "sv nckh"), List.of("tong so sv", "tong sv"), false);
+                List.of("tham gia nckh", "sv nckh", "nckh", "cong trinh"), List.of("tong so sv", "tong sv"), false);
 
         reg(m, "T1.10", "Tỷ lệ SV đạt giải thưởng học thuật", ShortShape.RATIO, "schoolyear",
                 "mau_t110_sv_dat_giai_hoc_thuat.xlsx",
@@ -294,7 +294,7 @@ public class KpiShortFormController {
         reg(m, "N3.05", "Tỷ lệ SV tham gia nghiên cứu với GV", ShortShape.RATIO, "schoolyear",
                 "mau_n305_sv_tham_gia_nckh_voi_gv.xlsx",
                 "Số SV NCKH với GV", "Tổng số SV", "%",
-                List.of("nckh", "nghien cuu"), List.of("tong so sv", "tong sv"), false);
+                List.of("nckh", "nghien cuu", "de tai voi gv", "tham gia de tai"), List.of("tong so sv", "tong sv"), false);
 
         reg(m, "N3.06", "Tỷ lệ GV có công trình được trích dẫn", ShortShape.RATIO, "schoolyear",
                 "mau_n306_gv_co_cong_trinh_trich_dan.xlsx",
@@ -360,12 +360,12 @@ public class KpiShortFormController {
         reg(m, "D8.02", "Tỷ lệ GV sử dụng LMS thường xuyên", ShortShape.RATIO, "term",
                 "mau_d802_gv_su_dung_lms.xlsx",
                 "Số GV sử dụng LMS thường xuyên", "Tổng số GV", "%",
-                List.of("su dung lms", "lms"), List.of("tong so gv", "tong gv"), false);
+                List.of("su dung lms", "lms", "truy cap"), List.of("tong so gv", "tong gv"), false);
 
         reg(m, "D8.03", "Tỷ lệ SV truy cập LMS trung bình mỗi tuần", ShortShape.RATIO, "term",
                 "mau_d803_sv_truy_cap_lms.xlsx",
                 "Số SV truy cập LMS", "Tổng số SV", "%",
-                List.of("truy cap lms", "lms"), List.of("tong so sv", "tong sv"), false);
+                List.of("truy cap lms", "lms", "truy cap"), List.of("tong so sv", "tong sv"), false);
 
         reg(m, "D8.04", "Tỷ lệ dữ liệu cập nhật trên Dashboard QA", ShortShape.RATIO, "quarterly",
                 "mau_d804_du_lieu_dashboard_qa.xlsx",
@@ -1282,10 +1282,17 @@ public class KpiShortFormController {
             for (int r = 0; r <= maxScan; r++) {
                 Row row = dataSheet.getRow(r);
                 if (row == null) continue;
+                int nonEmptyCells = 0;
+                for (int c = 0; c < row.getLastCellNum(); c++) {
+                    String h = normalizeText(getCellString(row.getCell(c), evaluator));
+                    if (!h.isEmpty()) nonEmptyCells++;
+                }
+                if (nonEmptyCells < 2) continue;
+
                 int rTerm = -1, rQuarter = -1, rPeriod = -1, rNum = -1, rDen = -1, rSample = -1, rNotes = -1;
                 for (int c = 0; c < row.getLastCellNum(); c++) {
                     String h = normalizeText(getCellString(row.getCell(c), evaluator));
-                    if (h.isEmpty() || h.equals("stt")) continue;
+                    if (h.isEmpty() || h.equals("stt") || h.startsWith("bieu mau") || h.startsWith("hoc vien")) continue;
                     if (rTerm < 0 && h.contains("hoc ky")) {
                         rTerm = c;
                     } else if (rQuarter < 0 && (h.startsWith("quy") || h.contains("quarter"))) {
@@ -1299,10 +1306,10 @@ public class KpiShortFormController {
                             && (h.contains("so phieu") || h.contains("co mau") || h.contains("luot khao sat") || h.contains("so nguoi"))) {
                         rSample = c;
                     } else {
-                        if (rDen < 0 && matchesAny(h, spec.denominatorKeywords)) {
-                            rDen = c;
-                        } else if (rNum < 0 && matchesAny(h, spec.numeratorKeywords)) {
+                        if (rNum < 0 && matchesAny(h, spec.numeratorKeywords)) {
                             rNum = c;
+                        } else if (rDen < 0 && matchesAny(h, spec.denominatorKeywords)) {
+                            rDen = c;
                         }
                     }
                 }

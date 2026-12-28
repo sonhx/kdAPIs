@@ -425,4 +425,233 @@ class KpiShortFormAndProfileTest {
                 .andExpect(jsonPath("$.status").value("SUCCESS"))
                 .andExpect(jsonPath("$.active_value").value(90.0));
     }
+
+    @Test
+    void t102ShortFormTemplateUploadMatchesTemplateHeadersAndComputesRate() throws Exception {
+        MvcResult tplRes = mockMvc.perform(get("/kpi/short/T1.02/template"))
+                .andExpect(status().isOk())
+                .andReturn();
+        byte[] tplBytes = tplRes.getResponse().getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(tplBytes));
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row row5 = sheet.getRow(4);
+            if (row5 == null) row5 = sheet.createRow(4);
+            Cell yrCell = row5.getCell(0);
+            if (yrCell == null) yrCell = row5.createCell(0);
+            KpiTemplateProfileHelper.setCellStringSafely(yrCell, "2024-2025");
+            Cell retainedCell = row5.getCell(1);
+            if (retainedCell == null) retainedCell = row5.createCell(1);
+            KpiTemplateProfileHelper.setCellNumericSafely(retainedCell, 4);
+            Cell initialCell = row5.getCell(2);
+            if (initialCell == null) initialCell = row5.createCell(2);
+            KpiTemplateProfileHelper.setCellNumericSafely(initialCell, 7);
+            wb.write(bos);
+            filledBytes = bos.toByteArray();
+        }
+        filledBytes = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                filledBytes, "SHORT", "T1.02", "mau_t102_duy_tri_sv.xlsx"
+        );
+
+        MvcResult uploadRes = mockMvc.perform(multipart("/kpi/short/T1.02/upload")
+                        .file(new MockMultipartFile("file", "mau_t102_duy_tri_sv.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filledBytes))
+                        .param("period", "SCHOOLYEAR_2024-2025"))
+                .andReturn();
+
+        String body = uploadRes.getResponse().getContentAsString();
+        assertEquals(200, uploadRes.getResponse().getStatus(), "T1.02 upload failed: " + body);
+        JSONObject json = new JSONObject(body);
+        assertEquals("SUCCESS", json.getString("status"));
+        assertEquals(57.14, json.getDouble("active_value"), 0.01);
+    }
+
+    @Test
+    void allRegisteredShortTemplatesParseAndUploadCleanly() throws Exception {
+        MvcResult regRes = mockMvc.perform(get("/kpi/short/registry"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JSONObject regJson = new JSONObject(regRes.getResponse().getContentAsString());
+        org.json.JSONArray items = regJson.getJSONArray("kpis");
+        assertTrue(items.length() >= 50, "Expected >= 50 registered short-form KPIs, got " + items.length());
+
+        List<String> failures = new ArrayList<>();
+        for (int i = 0; i < items.length(); i++) {
+            String code = items.getJSONObject(i).getString("kpi_code");
+            KpiShortFormController.ShortKpiSpec spec = KpiShortFormController.resolveSpec(code);
+            assertNotNull(spec, "Missing spec for " + code);
+
+            MvcResult tplRes = mockMvc.perform(get("/kpi/short/" + code + "/template"))
+                    .andReturn();
+            if (tplRes.getResponse().getStatus() != 200) {
+                failures.add(code + ": template HTTP " + tplRes.getResponse().getStatus());
+                continue;
+            }
+
+            byte[] tplBytes = tplRes.getResponse().getContentAsByteArray();
+            String periodParam = switch (spec.cycleType) {
+                case "annual" -> "ANNUAL_2026";
+                case "term" -> "TERM_2025-2026_HK1";
+                case "quarterly" -> "QUARTERLY_2026_Q1";
+                default -> "SCHOOLYEAR_2025-2026";
+            };
+            double expectedValue = switch (spec.shape) {
+                case SCORE -> 4.25;
+                case COUNT -> 5.0;
+                case AVG_RATIO -> 2.0;
+                case RATIO -> 80.0;
+            };
+
+            byte[] filledBytes;
+            try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(tplBytes));
+                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                FormulaEvaluator evaluator = wb.getCreationHelper().createFormulaEvaluator();
+                Sheet sheet = null;
+                for (int s = 0; s < wb.getNumberOfSheets(); s++) {
+                    String sn = normalizeHeaderForTest(wb.getSheetName(s));
+                    if (!sn.contains("huong") && !sn.contains("guide")) {
+                        sheet = wb.getSheetAt(s);
+                        break;
+                    }
+                }
+                if (sheet == null) sheet = wb.getSheetAt(0);
+
+                Row headerRow = sheet.getRow(3); // Row 4 (0-indexed 3)
+                if (headerRow == null) {
+                    failures.add(code + ": missing header row 4");
+                    continue;
+                }
+
+                // Clear any pre-filled numeric values in rows 5+
+                for (int r = 4; r <= sheet.getLastRowNum(); r++) {
+                    Row existing = sheet.getRow(r);
+                    if (existing == null) continue;
+                    for (int c = 0; c < existing.getLastCellNum(); c++) {
+                        Cell cell = existing.getCell(c);
+                        if (cell != null && (cell.getCellType() == CellType.NUMERIC || cell.getCellType() == CellType.FORMULA)) {
+                            KpiTemplateProfileHelper.setCellBlankSafely(cell);
+                        }
+                    }
+                }
+
+                Row row5 = sheet.getRow(4);
+                if (row5 == null) row5 = sheet.createRow(4);
+
+                int colTerm = -1, colQuarter = -1, colPeriod = -1, colNum = -1, colDen = -1;
+                List<Integer> extraNumericCols = new ArrayList<>();
+                for (int c = 0; c < headerRow.getLastCellNum(); c++) {
+                    Cell hc = headerRow.getCell(c);
+                    String raw = hc == null ? "" : (hc.getCellType() == CellType.STRING ? hc.getStringCellValue() : String.valueOf(hc));
+                    String h = normalizeHeaderForTest(raw);
+                    if (h.isEmpty() || h.equals("stt")) continue;
+                    if (colTerm < 0 && h.contains("hoc ky")) {
+                        colTerm = c;
+                    } else if (colQuarter < 0 && (h.startsWith("quy") || h.contains("quarter"))) {
+                        colQuarter = c;
+                    } else if (colPeriod < 0 && (h.contains("nam hoc") || h.contains("ky bao cao")
+                            || h.contains("nam / ky") || h.equals("nam") || h.startsWith("nam ("))) {
+                        colPeriod = c;
+                    } else if (h.contains("ghi chu")) {
+                        // ignore notes
+                    } else if (colNum < 0 && matchesAnyKeywordForTest(h, spec.numeratorKeywords)) {
+                        colNum = c;
+                    } else if (colDen < 0 && matchesAnyKeywordForTest(h, spec.denominatorKeywords)) {
+                        colDen = c;
+                    } else {
+                        extraNumericCols.add(c);
+                    }
+                }
+
+                if (colTerm >= 0) {
+                    setCellString(row5, colTerm, "HK1");
+                }
+                if (colQuarter >= 0) {
+                    setCellString(row5, colQuarter, "Q1");
+                }
+                if (colPeriod >= 0) {
+                    String pVal = ("annual".equals(spec.cycleType) || "quarterly".equals(spec.cycleType)) ? "2026" : "2025-2026";
+                    setCellString(row5, colPeriod, pVal);
+                }
+
+                if (spec.shape == KpiShortFormController.ShortShape.SCORE) {
+                    if (colNum >= 0) setCellNumber(row5, colNum, 4.25);
+                } else if (spec.shape == KpiShortFormController.ShortShape.COUNT) {
+                    // For 3-column sheets like K6.04/C5.04, fill planned/total column with 10 and target column with 5
+                    for (int extraCol : extraNumericCols) {
+                        setCellNumber(row5, extraCol, 10);
+                    }
+                    if (colNum >= 0) setCellNumber(row5, colNum, 5);
+                } else if (spec.shape == KpiShortFormController.ShortShape.AVG_RATIO) {
+                    if (colNum >= 0) setCellNumber(row5, colNum, 40);
+                    if (colDen >= 0) setCellNumber(row5, colDen, 20);
+                } else {
+                    if (colNum >= 0) setCellNumber(row5, colNum, 16);
+                    if (colDen >= 0) setCellNumber(row5, colDen, 20);
+                }
+
+                wb.write(bos);
+                filledBytes = bos.toByteArray();
+            }
+
+            filledBytes = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                    filledBytes, "SHORT", code, spec.templateFilename
+            );
+
+            MvcResult res = mockMvc.perform(multipart("/kpi/short/" + code + "/upload")
+                            .file(new MockMultipartFile("file", spec.templateFilename,
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filledBytes))
+                            .param("period", periodParam))
+                    .andReturn();
+
+            int status = res.getResponse().getStatus();
+            String body = res.getResponse().getContentAsString();
+            if (status != 200) {
+                failures.add(code + " (" + spec.templateFilename + "): HTTP " + status + " -> " + body);
+                continue;
+            }
+            JSONObject json = new JSONObject(body);
+            if (!"SUCCESS".equals(json.optString("status"))) {
+                failures.add(code + ": status=" + json.optString("status") + " -> " + body);
+                continue;
+            }
+            double actual = json.getDouble("active_value");
+            if (Math.abs(actual - expectedValue) > 0.01) {
+                failures.add(code + ": expected active_value=" + expectedValue + " but got " + actual);
+            }
+        }
+
+        assertTrue(failures.isEmpty(), "Short-form template upload failures:\n" + String.join("\n", failures));
+    }
+
+    private static String normalizeHeaderForTest(String s) {
+        if (s == null) return "";
+        String n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD);
+        return n.replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('đ', 'd')
+                .replace('Đ', 'D')
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
+    private static boolean matchesAnyKeywordForTest(String normalizedHeader, List<String> keywords) {
+        for (String kw : keywords) {
+            if (normalizedHeader.contains(kw)) return true;
+        }
+        return false;
+    }
+
+    private static void setCellString(Row row, int col, String value) {
+        Cell cell = row.getCell(col);
+        if (cell == null) cell = row.createCell(col);
+        KpiTemplateProfileHelper.setCellStringSafely(cell, value);
+    }
+
+    private static void setCellNumber(Row row, int col, double value) {
+        Cell cell = row.getCell(col);
+        if (cell == null) cell = row.createCell(col);
+        KpiTemplateProfileHelper.setCellNumericSafely(cell, value);
+    }
 }
