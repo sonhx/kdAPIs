@@ -103,6 +103,14 @@ public class KpiG209CalculationService {
         }
     }
 
+    private boolean isFlagTrue(Object obj) {
+        if (obj == null) return false;
+        if (obj instanceof Boolean) return (Boolean) obj;
+        if (obj instanceof Number) return ((Number) obj).intValue() != 0;
+        String s = obj.toString().trim();
+        return "1".equals(s) || "true".equalsIgnoreCase(s);
+    }
+
     /**
      * Calculate and save KPI G2.09 data points into kpi_data_points and kpi_g209_survey_details.
      *
@@ -111,8 +119,30 @@ public class KpiG209CalculationService {
      * @return JSONObject containing status and summary of calculated periods
      */
     public JSONObject calculateAndSaveG209(Date referenceDate, boolean forceAll) {
+        return calculateAndSaveG209(referenceDate, forceAll, null, null, false);
+    }
+
+    /**
+     * Calculate and save KPI G2.09 data points, optionally scoped to a single target cycle
+     * (used for Hồi tố / retrospective on-demand sync).
+     *
+     * @param referenceDate    Optional reference date
+     * @param forceAll         If true, recalculates even closed campaigns
+     * @param targetPeriodCode Optional period_code (e.g. TERM_2024-2025_HK2) to scope calculation strictly to that cycle
+     * @param targetPeriodId   Optional period_id in period_instances to scope calculation strictly to that cycle
+     * @param overwriteLocked  If true, confirms overwriting a manually locked (is_auto_locked = 1) period
+     * @return JSONObject containing status and summary of calculated periods
+     */
+    public JSONObject calculateAndSaveG209(Date referenceDate, boolean forceAll,
+                                           String targetPeriodCode, Integer targetPeriodId,
+                                           boolean overwriteLocked) {
         JSONObject result = new JSONObject();
         JSONArray processedPeriods = new JSONArray();
+
+        String cleanTargetCode = targetPeriodCode != null && !targetPeriodCode.trim().isEmpty()
+                ? targetPeriodCode.trim()
+                : null;
+        boolean isTargetedPeriod = cleanTargetCode != null || (targetPeriodId != null && targetPeriodId > 0);
 
         try {
             Date refDate = referenceDate != null ? referenceDate : new Date();
@@ -134,6 +164,37 @@ public class KpiG209CalculationService {
             int cycleId = toInt(kpiRows.get(0).get("cycle_id"), 6);
             double targetVal = toDouble(kpiRows.get(0).get("target"), 3.5);
 
+            // Resolve canonical target period if requested (Hồi tố / single-cycle sync)
+            Integer resolvedTargetPeriodId = (targetPeriodId != null && targetPeriodId > 0) ? targetPeriodId : null;
+            String resolvedTargetPeriodCode = cleanTargetCode;
+            if (isTargetedPeriod) {
+                try {
+                    if (resolvedTargetPeriodId != null && resolvedTargetPeriodCode == null) {
+                        List<Map<String, Object>> pRows = jdbcTemplate.queryForList(
+                            "SELECT TOP 1 period_id, period_code FROM dbo.period_instances WITH (NOLOCK) WHERE period_id = ? OPTION (MAXDOP 1)",
+                            resolvedTargetPeriodId
+                        );
+                        if (!pRows.isEmpty() && pRows.get(0).get("period_code") != null) {
+                            resolvedTargetPeriodCode = pRows.get(0).get("period_code").toString().trim();
+                        }
+                    } else if (resolvedTargetPeriodCode != null && resolvedTargetPeriodId == null) {
+                        List<Map<String, Object>> pRows = jdbcTemplate.queryForList(
+                            "SELECT TOP 1 period_id, period_code FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ? OPTION (MAXDOP 1)",
+                            cycleId, resolvedTargetPeriodCode
+                        );
+                        if (!pRows.isEmpty()) {
+                            resolvedTargetPeriodId = toInt(pRows.get(0).get("period_id"), 0);
+                            if (resolvedTargetPeriodId <= 0) resolvedTargetPeriodId = null;
+                        }
+                    }
+                } catch (Exception exTarget) {
+                    log.warn("Notice resolving target period ({}, {}): {}", cleanTargetCode, targetPeriodId, exTarget.getMessage());
+                }
+            }
+            String resolvedTargetKey = resolvedTargetPeriodCode != null
+                    ? KpiPeriodValidationHelper.canonicalKey(resolvedTargetPeriodCode)
+                    : "";
+
             // 2. Dynamically scan all surveys starting with prefix
             List<Map<String, Object>> matchingSurveys = jdbcTemplate.queryForList(
                 "SELECT id, title, is_active FROM dbo.surveys WITH (NOLOCK) WHERE title LIKE ? ORDER BY created_at DESC OPTION (MAXDOP 1)",
@@ -147,19 +208,21 @@ public class KpiG209CalculationService {
                 return result;
             }
 
-            log.info("Found {} survey(s) matching prefix '{}'", matchingSurveys.size(), surveyPrefix);
+            log.info("Found {} survey(s) matching prefix '{}' (targetedPeriod={})",
+                    matchingSurveys.size(), surveyPrefix, isTargetedPeriod ? resolvedTargetPeriodCode : "ALL");
 
             // Group campaigns by resolved periodId
             Map<Integer, PeriodCampaignData> periodCampaignMap = new LinkedHashMap<>();
+            Set<String> syncedSurveyIds = new HashSet<>();
 
             for (Map<String, Object> sRow : matchingSurveys) {
                 String surveyId = (String) sRow.get("id");
                 String surveyTitle = (String) sRow.get("title");
 
-                // Find all campaigns for this survey
+                // Find all campaigns for this survey (latest first)
                 List<Map<String, Object>> campaigns = jdbcTemplate.queryForList(
                     "SELECT id, survey_id, title, semester_code, semester_name, start_time, end_time, is_active " +
-                    "FROM dbo.survey_campaigns WITH (NOLOCK) WHERE survey_id = ? ORDER BY start_time DESC OPTION (MAXDOP 1)",
+                    "FROM dbo.survey_campaigns WITH (NOLOCK) WHERE survey_id = ? ORDER BY end_time DESC, start_time DESC OPTION (MAXDOP 1)",
                     surveyId
                 );
 
@@ -174,6 +237,50 @@ public class KpiG209CalculationService {
                         && (startTime == null || !startTime.after(refDate))
                         && (endTime == null || !endTime.before(refDate));
 
+                    if (isTargetedPeriod) {
+                        // Resolve period first so we ONLY touch campaigns belonging to the requested cycle
+                        PeriodResolution periodRes = resolvePeriodForCampaign(cRow, cycleId, refDate);
+                        if (periodRes == null || periodRes.periodId <= 0) {
+                            continue;
+                        }
+                        boolean matchesId = resolvedTargetPeriodId != null && periodRes.periodId == resolvedTargetPeriodId;
+                        boolean matchesCode = resolvedTargetPeriodCode != null && (
+                                resolvedTargetPeriodCode.equalsIgnoreCase(periodRes.periodCode)
+                                || (!resolvedTargetKey.isEmpty() && resolvedTargetKey.equals(KpiPeriodValidationHelper.canonicalKey(periodRes.periodCode)))
+                        );
+                        if (!matchesId && !matchesCode) {
+                            continue;
+                        }
+
+                        // Sync final/latest responses from S-Link for this cycle's survey (even if campaign is closed)
+                        if (surveySyncScheduler != null && syncedSurveyIds.add(surveyId)) {
+                            try {
+                                log.info("Syncing latest responses from S-Link for targeted cycle {} (survey {}, campaign {})...",
+                                        periodRes.periodCode, surveyId, campaignId);
+                                surveySyncScheduler.syncSurveyDetailsById(surveyId);
+                            } catch (Exception ex) {
+                                log.warn("Notice syncing responses from Slink API for survey {}: {}", surveyId, ex.getMessage());
+                            }
+                        }
+
+                        QuestionMeta targetQuestion = findTargetQuestion(surveyId);
+                        if (targetQuestion == null) {
+                            log.warn("Target question '{}' not found in survey {}", questionKeyword, surveyId);
+                            continue;
+                        }
+
+                        LikertCalculationResult calcRes = calculateCampaignLikertScores(surveyId, campaignId, targetQuestion);
+                        if (calcRes.totalRespondents > 0) {
+                            PeriodCampaignData pData = periodCampaignMap.computeIfAbsent(
+                                periodRes.periodId,
+                                k -> new PeriodCampaignData(periodRes.periodId, periodRes.periodCode)
+                            );
+                            pData.addCampaignResult(surveyId, surveyTitle, campaignId, campaignTitle, targetQuestion, isOpen ? "OPEN" : "CLOSED", calcRes);
+                        }
+                        continue;
+                    }
+
+                    // Non-targeted (standard / scheduled) flow:
                     // If not forcing all, and campaign closed, load from cache if already calculated
                     if (!isOpen) {
                         List<Map<String, Object>> existingDetails = jdbcTemplate.queryForList(
@@ -206,7 +313,7 @@ public class KpiG209CalculationService {
                     }
 
                     // If campaign is open, trigger response sync from S-Link if scheduler bean is available
-                    if (isOpen && surveySyncScheduler != null) {
+                    if (isOpen && surveySyncScheduler != null && syncedSurveyIds.add(surveyId)) {
                         try {
                             log.info("Syncing latest responses for open survey {} (campaign {})...", surveyId, campaignId);
                             surveySyncScheduler.syncSurveyDetailsById(surveyId);
@@ -242,6 +349,21 @@ public class KpiG209CalculationService {
                 }
             }
 
+            // If targeted cycle has no survey responses in S-Link, return a clear warning without falling back to another cycle
+            if (isTargetedPeriod && periodCampaignMap.isEmpty()) {
+                String label = resolvedTargetPeriodCode != null
+                        ? KpiPeriodValidationHelper.formatDisplayLabel(resolvedTargetPeriodCode)
+                        : ("period_id=" + resolvedTargetPeriodId);
+                result.put("status", "WARNING");
+                result.put("kpi_code", KPI_CODE);
+                result.put("period_id", resolvedTargetPeriodId != null ? resolvedTargetPeriodId : JSONObject.NULL);
+                result.put("period_code", resolvedTargetPeriodCode != null ? resolvedTargetPeriodCode : JSONObject.NULL);
+                result.put("processed_periods", processedPeriods);
+                result.put("total_periods_updated", 0);
+                result.put("message", String.format("Không tìm thấy dữ liệu khảo sát S-Link của KPI G2.09 cho chu kỳ %s.", label));
+                return result;
+            }
+
             // 3. Persist aggregated results into kpi_data_points and kpi_g209_survey_details
             for (Map.Entry<Integer, PeriodCampaignData> entry : periodCampaignMap.entrySet()) {
                 int periodId = entry.getKey();
@@ -257,7 +379,7 @@ public class KpiG209CalculationService {
                 );
 
                 // Upsert kpi_data_points (Academy-level institutional record: department_id IS NULL)
-                String checkExistSql = "SELECT TOP 1 data_id, is_auto_locked FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL ORDER BY data_id DESC OPTION (MAXDOP 1)";
+                String checkExistSql = "SELECT TOP 1 data_id, actual_value, is_auto_locked, is_approved, entry_source FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL ORDER BY data_id DESC OPTION (MAXDOP 1)";
                 List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(checkExistSql, kpiId, periodId);
 
                 int dataId;
@@ -266,10 +388,49 @@ public class KpiG209CalculationService {
                 if (!existingRows.isEmpty()) {
                     Map<String, Object> existing = existingRows.get(0);
                     dataId = ((Number) existing.get("data_id")).intValue();
-                    boolean isLocked = existing.get("is_auto_locked") != null &&
-                            (Boolean.TRUE.equals(existing.get("is_auto_locked")) || "1".equals(existing.get("is_auto_locked").toString()));
-                    if (isLocked) {
+                    boolean isApproved = isFlagTrue(existing.get("is_approved"));
+                    boolean isLocked = isFlagTrue(existing.get("is_auto_locked"));
+
+                    if (isTargetedPeriod && isApproved) {
+                        result.put("status", "SKIPPED_LOCKED");
+                        result.put("kpi_code", KPI_CODE);
+                        result.put("period_id", periodId);
+                        result.put("period_code", periodCode);
+                        result.put("message", String.format(
+                            "Số liệu KPI G2.09 của kỳ %s đã được phê duyệt. Vui lòng hủy phê duyệt trước khi đồng bộ lại từ S-Link.",
+                            KpiPeriodValidationHelper.formatDisplayLabel(periodCode)
+                        ));
+                        return result;
+                    }
+
+                    if (isLocked && !overwriteLocked) {
+                        if (isTargetedPeriod) {
+                            Object existingValObj = existing.get("actual_value");
+                            double existingVal = toDouble(existingValObj, 0.0);
+                            String existingSource = existing.get("entry_source") != null ? existing.get("entry_source").toString() : "MANUAL";
+                            String displayLabel = KpiPeriodValidationHelper.formatDisplayLabel(periodCode);
+
+                            result.put("status", "CONFIRM_OVERWRITE_LOCKED");
+                            result.put("requires_confirmation", true);
+                            result.put("kpi_code", KPI_CODE);
+                            result.put("period_id", periodId);
+                            result.put("period_code", periodCode);
+                            result.put("existing_value", existingValObj != null ? existingVal : JSONObject.NULL);
+                            result.put("existing_source", existingSource);
+                            result.put("calculated_value", actualValue);
+                            result.put("total_respondents", totalResp);
+                            result.put("notes", notes);
+                            result.put("message", String.format(
+                                "Chu kỳ %s hiện đang có số liệu nhập thủ công/Excel (%.2f Điểm) và đã khóa tự động. Bạn có xác nhận ghi đè bằng số liệu S-Link (%.2f Điểm, %d phản hồi) không?",
+                                displayLabel, existingVal, actualValue, totalResp
+                            ));
+                            return result;
+                        }
                         log.info("Auto-sync IGNORED for institutional KPI G2.09 period {}: Period is locked by manual entry.", periodCode);
+                    } else if (isLocked && overwriteLocked) {
+                        String overwriteSql = "UPDATE kpi_data_points SET actual_value = ?, updated_at = GETDATE(), status_id = ?, notes = ?, entry_source = 'AUTOMATED_SYNC', updated_by_system = 'KpiG209CalculationService', is_auto_locked = 0, locked_at = NULL, locked_by = NULL WHERE data_id = ?";
+                        jdbcTemplate.update(overwriteSql, actualValue, statusId, toNVarChar(notes), dataId);
+                        log.info("Overwrote locked institutional kpi_data_points (data_id: {}) for KPI G2.09 period {}: {} Điểm (user confirmed)", dataId, periodCode, actualValue);
                     } else {
                         String updateSql = "UPDATE kpi_data_points SET actual_value = ?, updated_at = GETDATE(), status_id = ?, notes = ?, entry_source = 'AUTOMATED_SYNC', updated_by_system = 'KpiG209CalculationService' WHERE data_id = ? AND (is_auto_locked = 0 OR is_auto_locked IS NULL)";
                         jdbcTemplate.update(updateSql, actualValue, statusId, toNVarChar(notes), dataId);
@@ -282,7 +443,7 @@ public class KpiG209CalculationService {
                     log.info("Inserted new institutional kpi_data_points (data_id: {}) for KPI G2.09 period {}: {} Điểm", dataId, periodCode, actualValue);
                 }
 
-                // ALSO upsert department-level records for assigned departments in kpi_assignments (respecting lock)
+                // ALSO upsert department-level records for assigned departments in kpi_assignments (respecting lock unless overwriteLocked)
                 try {
                     List<String> assignedDeptIds = jdbcTemplate.queryForList(
                         "SELECT DISTINCT department_id FROM kpi_assignments WITH (NOLOCK) WHERE kpi_id = ? AND department_id IS NOT NULL OPTION (MAXDOP 1)",
@@ -290,14 +451,20 @@ public class KpiG209CalculationService {
                     );
                     for (String deptId : assignedDeptIds) {
                         if (deptId != null && !deptId.trim().isEmpty() && !"null".equalsIgnoreCase(deptId.trim())) {
-                            String deptCheckSql = "SELECT TOP 1 data_id, is_auto_locked FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id = ? ORDER BY data_id DESC OPTION (MAXDOP 1)";
+                            String deptCheckSql = "SELECT TOP 1 data_id, is_auto_locked, is_approved FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id = ? ORDER BY data_id DESC OPTION (MAXDOP 1)";
                             List<Map<String, Object>> deptRows = jdbcTemplate.queryForList(deptCheckSql, kpiId, periodId, deptId);
                             if (!deptRows.isEmpty()) {
                                 Map<String, Object> dRow = deptRows.get(0);
-                                boolean dLocked = dRow.get("is_auto_locked") != null &&
-                                        (Boolean.TRUE.equals(dRow.get("is_auto_locked")) || "1".equals(dRow.get("is_auto_locked").toString()));
+                                boolean dApproved = isFlagTrue(dRow.get("is_approved"));
+                                boolean dLocked = isFlagTrue(dRow.get("is_auto_locked"));
+                                if (dApproved) {
+                                    continue;
+                                }
                                 if (!dLocked) {
                                     jdbcTemplate.update("UPDATE kpi_data_points SET actual_value = ?, updated_at = GETDATE(), status_id = ?, notes = ?, entry_source = 'AUTOMATED_SYNC', updated_by_system = 'KpiG209CalculationService' WHERE data_id = ? AND (is_auto_locked = 0 OR is_auto_locked IS NULL)",
+                                        actualValue, statusId, toNVarChar(notes), dRow.get("data_id"));
+                                } else if (overwriteLocked) {
+                                    jdbcTemplate.update("UPDATE kpi_data_points SET actual_value = ?, updated_at = GETDATE(), status_id = ?, notes = ?, entry_source = 'AUTOMATED_SYNC', updated_by_system = 'KpiG209CalculationService', is_auto_locked = 0, locked_at = NULL, locked_by = NULL WHERE data_id = ?",
                                         actualValue, statusId, toNVarChar(notes), dRow.get("data_id"));
                                 }
                             } else {
@@ -312,10 +479,17 @@ public class KpiG209CalculationService {
 
                 // AND update any unlocked legacy / orphan data points for this KPI and period
                 try {
-                    jdbcTemplate.update(
-                        "UPDATE kpi_data_points SET actual_value = ?, updated_at = GETDATE(), status_id = ?, notes = ?, entry_source = 'AUTOMATED_SYNC', updated_by_system = 'KpiG209CalculationService' WHERE kpi_id = ? AND period_id = ? AND (is_auto_locked = 0 OR is_auto_locked IS NULL)",
-                        actualValue, statusId, toNVarChar(notes), kpiId, periodId
-                    );
+                    if (overwriteLocked) {
+                        jdbcTemplate.update(
+                            "UPDATE kpi_data_points SET actual_value = ?, updated_at = GETDATE(), status_id = ?, notes = ?, entry_source = 'AUTOMATED_SYNC', updated_by_system = 'KpiG209CalculationService', is_auto_locked = 0, locked_at = NULL, locked_by = NULL WHERE kpi_id = ? AND period_id = ? AND (is_approved = 0 OR is_approved IS NULL)",
+                            actualValue, statusId, toNVarChar(notes), kpiId, periodId
+                        );
+                    } else {
+                        jdbcTemplate.update(
+                            "UPDATE kpi_data_points SET actual_value = ?, updated_at = GETDATE(), status_id = ?, notes = ?, entry_source = 'AUTOMATED_SYNC', updated_by_system = 'KpiG209CalculationService' WHERE kpi_id = ? AND period_id = ? AND (is_auto_locked = 0 OR is_auto_locked IS NULL)",
+                            actualValue, statusId, toNVarChar(notes), kpiId, periodId
+                        );
+                    }
                 } catch (Exception exLegacy) {
                     log.warn("Notice updating legacy data points for G2.09: {}", exLegacy.getMessage());
                 }
@@ -341,8 +515,8 @@ public class KpiG209CalculationService {
                 kpiId
             );
 
-            // 5. Synchronize KPI Q7.04 (Mức độ hài lòng cán bộ về môi trường làm việc)
-            if (kpiQ704CalculationService != null) {
+            // 5. Synchronize KPI Q7.04 only on full/scheduled sync (not when targeting a single G2.09 cycle)
+            if (!isTargetedPeriod && kpiQ704CalculationService != null) {
                 try {
                     log.info("Synchronizing KPI Q7.04 alongside G2.09...");
                     kpiQ704CalculationService.calculateAndSaveQ704(refDate, forceAll);
@@ -354,8 +528,8 @@ public class KpiG209CalculationService {
             result.put("status", "SUCCESS");
             result.put("kpi_code", KPI_CODE);
 
-            // Fallback: if no campaign was processed or new periods found, load latest calculated data point
-            if (processedPeriods.length() == 0) {
+            // Fallback: only for non-targeted sync when no new periods were calculated
+            if (!isTargetedPeriod && processedPeriods.length() == 0) {
                 List<Map<String, Object>> latestDp = jdbcTemplate.queryForList(
                     "SELECT TOP 1 dp.period_id, p.period_code, dp.actual_value, dp.notes " +
                     "FROM dbo.kpi_data_points dp WITH (NOLOCK) " +
