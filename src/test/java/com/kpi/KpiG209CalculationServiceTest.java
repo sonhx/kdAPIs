@@ -118,8 +118,9 @@ class KpiG209CalculationServiceTest {
         assertEquals(4.10, res.getDouble("existing_value"), 0.001);
         assertEquals(4.35, res.getDouble("calculated_value"), 0.001);
 
-        // Ensure current cycle campaign was never calculated and Q7.04 was not triggered
+        // Ensure current cycle campaign was never calculated, local DB avoided redundant S-Link sync, and Q7.04 was not triggered
         verify(service, never()).calculateCampaignLikertScores(eq("survey-1"), eq("camp-curr"), any());
+        verify(surveySyncScheduler, never()).syncSurveyDetailsById(anyString(), anyBoolean());
         verify(kpiQ704CalculationService, never()).calculateAndSaveQ704(any(), anyBoolean());
         verify(jdbcTemplate, never()).update(contains("UPDATE kpi_data_points"), any(), any(), any(), any());
 
@@ -154,6 +155,6 @@ class KpiG209CalculationServiceTest {
         assertEquals("WARNING", res.getString("status"));
         assertEquals(0, res.getInt("total_periods_updated"));
         assertEquals("TERM_2023-2024_HK1", res.getString("period_code"));
-        verify(surveySyncScheduler, never()).syncSurveyDetailsById(anyString());
+        verify(surveySyncScheduler, never()).syncSurveyDetailsById(anyString(), anyBoolean());
     }
 }

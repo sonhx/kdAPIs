@@ -31,7 +31,7 @@ public final class KpiBatchPolicyRegistry {
     private static final Set<String> ROSTER_LONG_KPIS = Set.of(
             "N3.01", "N3.07", "G2.02", "G2.07", "T1.06", "T1.10",
             "C5.01", "C5.02", "C5.03", "C5.04",
-            "K6.03", "K6.04", "K6.05",
+            "K6.03", "K6.04",
             "D8.01", "D8.05", "D8.07", "D8.08"
     );
 

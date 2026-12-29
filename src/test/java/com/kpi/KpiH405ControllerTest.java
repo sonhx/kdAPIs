@@ -277,4 +277,37 @@ class KpiH405ControllerTest {
         assertNull(controller.normalizeSchoolYear("2025-2025"));
         assertNull(controller.normalizeSchoolYear("2025-2028"));
     }
+
+    @Test
+    void recalculateSupportsTargetedBackfillPeriodAndOverwriteConfirmation() throws Exception {
+        org.json.JSONObject confirmResp = new org.json.JSONObject();
+        confirmResp.put("status", "CONFIRM_OVERWRITE_LOCKED");
+        confirmResp.put("requires_confirmation", true);
+        confirmResp.put("period_code", "TERM_2024-2025_HK2");
+
+        when(calculationService.calculateAndSaveH405(isNull(), eq(true), eq("TERM_2024-2025_HK2"), eq(42), eq(false)))
+                .thenReturn(confirmResp);
+
+        mockMvc.perform(post("/kpi/calculate/h405")
+                        .param("periodCode", "TERM_2024-2025_HK2")
+                        .param("periodId", "42"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CONFIRM_OVERWRITE_LOCKED"))
+                .andExpect(jsonPath("$.requires_confirmation").value(true));
+
+        org.json.JSONObject successResp = new org.json.JSONObject();
+        successResp.put("status", "SUCCESS");
+        successResp.put("period_code", "TERM_2024-2025_HK2");
+        successResp.put("actual_value", 4.24);
+
+        when(calculationService.calculateAndSaveH405(isNull(), eq(true), eq("TERM_2024-2025_HK2"), isNull(), eq(true)))
+                .thenReturn(successResp);
+
+        mockMvc.perform(post("/kpi/h405/recalculate")
+                        .param("period", "HK2 2024-2025")
+                        .param("overwriteLocked", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.actual_value").value(4.24));
+    }
 }

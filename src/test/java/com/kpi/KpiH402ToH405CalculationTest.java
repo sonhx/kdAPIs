@@ -220,6 +220,73 @@ class KpiH402ToH405CalculationTest {
         verify(kpiExtendService, times(1)).invalidateKpisWithAssignmentsCache();
     }
 
+    @Test
+    void calculateAndSaveTargetedBackfillHandlesLockConfirmationOverwriteApprovedAndWarning() {
+        when(jdbcTemplate.queryForList(contains("FROM kpi_definitions"), eq("H4.02")))
+            .thenReturn(List.of(Map.of("kpi_id", 33, "cycle_id", 6, "target", 3.5)));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.surveys WITH (NOLOCK)"), any(SqlParameterValue.class), any(SqlParameterValue.class)))
+            .thenReturn(List.of(Map.of("id", "T1.07", "title", "Khảo sát T1.07", "is_active", true, "input_method", "MANUAL_EXCEL")));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.survey_campaigns WITH (NOLOCK)"), eq("T1.07")))
+            .thenReturn(List.of(
+                mapCampaign("C_PREV", "TERM_2024-2025_HK2"),
+                mapCampaign("C_CURR", "TERM_2025-2026_HK1")
+            ));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?"), eq(6), eq("TERM_2024-2025_HK2")))
+            .thenReturn(List.of(Map.of("period_id", 42, "period_code", "TERM_2024-2025_HK2")));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?"), eq(6), eq("TERM_2025-2026_HK1")))
+            .thenReturn(List.of(Map.of("period_id", 50, "period_code", "TERM_2025-2026_HK1")));
+
+        String prevChoice = new JSONArray(List.of(
+            Map.of("idHang", "R1", "textHang", "Tư vấn việc làm", "textCot", "4")
+        )).toString();
+        when(jdbcTemplate.queryForList(contains("FROM dbo.survey_responses r"), eq("T1.07"), eq("C_PREV"), eq("Q21")))
+            .thenReturn(List.of(Map.of("choices", prevChoice)));
+
+        Map<String, Object> lockedDp = new LinkedHashMap<>();
+        lockedDp.put("data_id", 701);
+        lockedDp.put("actual_value", 3.80);
+        lockedDp.put("is_auto_locked", 1);
+        lockedDp.put("is_approved", 0);
+        lockedDp.put("entry_source", "MANUAL_DIRECT");
+        when(jdbcTemplate.queryForList(contains("FROM kpi_data_points WITH (NOLOCK)"), eq(33), eq(42)))
+            .thenReturn(List.of(lockedDp));
+
+        QuestionMeta targetQ = new QuestionMeta("Q21", "GridSingleChoice", "Tư vấn việc làm",
+            Map.of("R1", "Tư vấn việc làm"), Collections.emptyMap());
+        KpiSpec spec = new KpiSpec("H4.02", 33, 6, 3.5, "dbo.kpi_h402_survey_details",
+            "Phiếu khảo sát sinh viên", "Khảo sát mức độ hài lòng của sinh viên");
+
+        // 1) Locked period -> CONFIRM_OVERWRITE_LOCKED (and C_CURR never queried)
+        JSONObject confirm = support.calculateAndSave(spec, sid -> List.of(targetQ), null, false, "TERM_2024-2025_HK2", null, false);
+        assertEquals("CONFIRM_OVERWRITE_LOCKED", confirm.getString("status"));
+        assertTrue(confirm.getBoolean("requires_confirmation"));
+        assertEquals("TERM_2024-2025_HK2", confirm.getString("period_code"));
+        assertEquals(3.80, confirm.getDouble("existing_value"), 0.001);
+        assertEquals(4.00, confirm.getDouble("calculated_value"), 0.001);
+        verify(jdbcTemplate, never()).queryForList(contains("FROM dbo.survey_responses r"), eq("T1.07"), eq("C_CURR"), anyString());
+
+        // 2) Confirmed overwrite -> SUCCESS & unlocks
+        when(jdbcTemplate.queryForObject(contains("FROM dbo.kpi_h402_survey_details"), eq(Integer.class), eq(42), eq("C_PREV")))
+            .thenReturn(0);
+        JSONObject success = support.calculateAndSave(spec, sid -> List.of(targetQ), null, false, "TERM_2024-2025_HK2", null, true);
+        assertEquals("SUCCESS", success.getString("status"));
+        assertEquals("TERM_2024-2025_HK2", success.getString("period_code"));
+        assertEquals(4.00, success.getDouble("actual_value"), 0.001);
+        verify(jdbcTemplate).update(contains("is_auto_locked = 0, locked_at = NULL"), eq(4.0), eq(5), any(), eq(701));
+
+        // 3) Approved period -> SKIPPED_LOCKED even with overwriteLocked=true
+        lockedDp.put("is_approved", 1);
+        JSONObject skipped = support.calculateAndSave(spec, sid -> List.of(targetQ), null, false, "TERM_2024-2025_HK2", null, true);
+        assertEquals("SKIPPED_LOCKED", skipped.getString("status"));
+
+        // 4) Missing cycle -> WARNING
+        when(jdbcTemplate.queryForList(contains("FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?"), eq(6), eq("TERM_2022-2023_HK1")))
+            .thenReturn(List.of(Map.of("period_id", 10, "period_code", "TERM_2022-2023_HK1")));
+        JSONObject warn = support.calculateAndSave(spec, sid -> List.of(targetQ), null, false, "TERM_2022-2023_HK1", null, false);
+        assertEquals("WARNING", warn.getString("status"));
+        assertEquals(0, warn.getInt("total_periods_updated"));
+    }
+
     private Map<String, Object> mapCampaign(String id, String semCode) {
         Map<String, Object> m = new HashMap<>();
         m.put("id", id);

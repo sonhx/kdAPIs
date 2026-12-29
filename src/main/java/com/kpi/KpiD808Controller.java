@@ -267,17 +267,16 @@ public class KpiD808Controller {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             XSSFSheet wsDetail = wb.createSheet("Danh_sach_quy_trinh_QA");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 6));
             wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI D8.08: DANH SÁCH QUY TRÌNH QA & TRẠNG THÁI VẬN HÀNH TỰ ĐỘNG");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 6));
             wsDetail.createRow(1).createCell(0).setCellValue("D8.08 = (Quy trình tự động / Tổng quy trình QA) × 100% | TT KT&ĐBCLGD | Năm học");
 
             Row hRow = wsDetail.createRow(3);
             String[] headers = {
-                "STT", "Năm học (*)", "Mã quy trình", "Tên quy trình QA (*)",
+                "STT", "Năm học (*)", "Tên quy trình QA (*)",
                 "Nhóm quy trình QA", "Đơn vị chủ trì / Vận hành", "Trạng thái vận hành (*)",
-                "Hệ thống / Nền tảng vận hành", "Hình thức tự động hóa",
-                "Ngày vận hành tự động / Rà soát"
+                "Hệ thống / Nền tảng vận hành"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -288,13 +287,11 @@ public class KpiD808Controller {
                 if (i <= DEFAULT_PTIT_PROCESSES.length) {
                     String[] p = DEFAULT_PTIT_PROCESSES[i - 1];
                     r.createCell(1).setCellValue("2025-2026");
-                    r.createCell(2).setCellValue(p[0]);
-                    r.createCell(3).setCellValue(p[1]);
-                    r.createCell(4).setCellValue(p[2]);
-                    r.createCell(5).setCellValue(p[3]);
-                    r.createCell(6).setCellValue(p[4]);
-                    r.createCell(7).setCellValue(p[5]);
-                    r.createCell(8).setCellValue(p[6]);
+                    r.createCell(2).setCellValue(p[1]);
+                    r.createCell(3).setCellValue(p[2]);
+                    r.createCell(4).setCellValue(p[3]);
+                    r.createCell(5).setCellValue(p[4]);
+                    r.createCell(6).setCellValue(p[5]);
                 }
             }
 
@@ -1102,8 +1099,8 @@ public class KpiD808Controller {
             List<String> validationErrors) {
 
         int headerRowIdx = -1;
-        int colPeriod = 1, colCode = 2, colName = 3, colGroup = 4, colUnit = 5;
-        int colStatus = 6, colPlatform = 7, colLevel = 8, colDate = 9, colNotes = -1;
+        int colPeriod = -1, colCode = -1, colName = -1, colGroup = -1, colUnit = -1;
+        int colStatus = -1, colPlatform = -1, colLevel = -1, colDate = -1, colNotes = -1;
 
         int maxScan = Math.min(12, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
@@ -1111,41 +1108,63 @@ public class KpiD808Controller {
             if (row == null) continue;
             boolean hasProcessName = false;
             boolean hasStatus = false;
+            int rPeriod = -1, rCode = -1, rName = -1, rGroup = -1, rUnit = -1;
+            int rStatus = -1, rPlatform = -1, rLevel = -1, rDate = -1, rNotes = -1;
             for (int c = 0; c < row.getLastCellNum(); c++) {
                 String txt = normalizeText(getCellString(row.getCell(c), evaluator));
                 if (txt.isEmpty()) continue;
                 if (txt.contains("ten quy trinh")) {
                     hasProcessName = true;
-                    colName = c;
+                    rName = c;
                 } else if (txt.contains("nam hoc") || txt.contains("nam") || txt.contains("ky")) {
-                    colPeriod = c;
+                    rPeriod = c;
                 } else if (txt.contains("ma quy trinh") || txt.equals("ma qt")) {
-                    colCode = c;
+                    rCode = c;
                 } else if (txt.contains("nhom quy trinh") || txt.contains("nhom")) {
-                    colGroup = c;
+                    rGroup = c;
                 } else if (txt.contains("don vi")) {
-                    colUnit = c;
+                    rUnit = c;
                 } else if (txt.contains("trang thai")) {
                     hasStatus = true;
-                    colStatus = c;
+                    rStatus = c;
                 } else if (txt.contains("he thong") || txt.contains("nen tang")) {
-                    colPlatform = c;
+                    rPlatform = c;
                 } else if (txt.contains("hinh thuc") || txt.contains("muc do")) {
-                    colLevel = c;
+                    rLevel = c;
                 } else if (txt.contains("ngay")) {
-                    colDate = c;
+                    rDate = c;
                 } else if (txt.contains("ghi chu")) {
-                    colNotes = c;
+                    rNotes = c;
                 }
             }
             if (hasProcessName && hasStatus) {
                 headerRowIdx = r;
+                colPeriod = rPeriod;
+                colCode = rCode;
+                colName = rName;
+                colGroup = rGroup;
+                colUnit = rUnit;
+                colStatus = rStatus;
+                colPlatform = rPlatform;
+                colLevel = rLevel;
+                colDate = rDate;
+                colNotes = rNotes;
                 break;
             }
         }
 
         if (headerRowIdx < 0) {
-            headerRowIdx = 3; // Default Row 4 (0-based 3)
+            headerRowIdx = 3; // Default Row 4 (0-based 3), 7-column layout
+            colPeriod = 1;
+            colCode = -1;
+            colName = 2;
+            colGroup = 3;
+            colUnit = 4;
+            colStatus = 5;
+            colPlatform = 6;
+            colLevel = -1;
+            colDate = -1;
+            colNotes = -1;
         }
 
         int orderCounter = 1;
@@ -1153,9 +1172,9 @@ public class KpiD808Controller {
             Row row = sheet.getRow(r);
             if (row == null) continue;
 
-            String processName = getCellString(row.getCell(colName), evaluator);
-            String processCode = getCellString(row.getCell(colCode), evaluator);
-            String statusStr = getCellString(row.getCell(colStatus), evaluator);
+            String processName = colName >= 0 ? getCellString(row.getCell(colName), evaluator) : "";
+            String processCode = colCode >= 0 ? getCellString(row.getCell(colCode), evaluator) : "";
+            String statusStr = colStatus >= 0 ? getCellString(row.getCell(colStatus), evaluator) : "";
 
             if (processName.isEmpty() && processCode.isEmpty() && statusStr.isEmpty()) {
                 continue;
@@ -1166,13 +1185,13 @@ public class KpiD808Controller {
                 continue;
             }
 
-            String periodRaw = getCellString(row.getCell(colPeriod), evaluator);
+            String periodRaw = colPeriod >= 0 ? getCellString(row.getCell(colPeriod), evaluator) : "";
             PeriodInfo pi = normalizePeriod(periodRaw, defaultPeriod.periodCode);
             periodMeta.putIfAbsent(pi.periodCode, pi);
 
-            String automationLevel = getCellString(row.getCell(colLevel), evaluator);
+            String automationLevel = colLevel >= 0 ? getCellString(row.getCell(colLevel), evaluator) : "";
             String status = parseAutomationStatus(statusStr, automationLevel);
-            LocalDate goLiveDate = parseLocalDate(row.getCell(colDate), evaluator);
+            LocalDate goLiveDate = colDate >= 0 ? parseLocalDate(row.getCell(colDate), evaluator) : null;
 
             QaProcessDetailRow dr = new QaProcessDetailRow();
             dr.rowOrder = orderCounter++;
@@ -1180,11 +1199,11 @@ public class KpiD808Controller {
             dr.reportPeriodLabel = pi.label;
             dr.processCode = processCode;
             dr.processName = processName;
-            dr.processGroup = normalizeProcessGroup(getCellString(row.getCell(colGroup), evaluator));
-            dr.ownerUnit = getCellString(row.getCell(colUnit), evaluator);
+            dr.processGroup = normalizeProcessGroup(colGroup >= 0 ? getCellString(row.getCell(colGroup), evaluator) : "");
+            dr.ownerUnit = colUnit >= 0 ? getCellString(row.getCell(colUnit), evaluator) : "";
             dr.automationStatus = status;
             dr.isAutomated = "AUTOMATED".equals(status);
-            dr.platformSystem = getCellString(row.getCell(colPlatform), evaluator);
+            dr.platformSystem = colPlatform >= 0 ? getCellString(row.getCell(colPlatform), evaluator) : "";
             dr.automationLevel = automationLevel;
             dr.goLiveDate = goLiveDate;
             dr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";

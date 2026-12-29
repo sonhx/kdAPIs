@@ -241,9 +241,6 @@ class KpiT106ControllerTest {
 
     @Test
     void longFormFlagStillServesDetailedCourseTemplate() throws Exception {
-        when(jdbcTemplate.queryForList(contains("FROM dbo.courses c")))
-                .thenReturn(sampleCourses());
-
         MvcResult res = mockMvc.perform(get("/kpi/t106/template").param("long_form", "true"))
                 .andExpect(status().isOk())
                 .andReturn();
@@ -257,12 +254,173 @@ class KpiT106ControllerTest {
             Sheet dataSheet = wb.getSheetAt(0);
             Row headerRow = dataSheet.getRow(0);
             assertNotNull(headerRow);
-            assertEquals(10, headerRow.getLastCellNum());
+            assertEquals(4, headerRow.getLastCellNum());
+            assertEquals("Mã học phần", headerRow.getCell(0).getStringCellValue());
+            assertEquals("Tên học phần", headerRow.getCell(1).getStringCellValue());
+            assertEquals("Chương trình đào tạo", headerRow.getCell(2).getStringCellValue());
+            assertEquals("Có đánh giá CLO", headerRow.getCell(3).getStringCellValue());
+            assertNull(headerRow.getCell(4));
 
+            // No sample data in data rows
             Row row1 = dataSheet.getRow(1);
-            assertNotNull(row1);
-            assertEquals(101.0, row1.getCell(0).getNumericCellValue());
-            assertEquals("BAS1203", row1.getCell(1).getStringCellValue());
+            if (row1 != null) {
+                for (int c = 0; c < 4; c++) {
+                    Cell cell = row1.getCell(c);
+                    assertTrue(cell == null || cell.getCellType() == CellType.BLANK
+                            || (cell.getCellType() == CellType.STRING && cell.getStringCellValue().isEmpty()));
+                }
+            }
+
+            // Strict STOP list validation on Column D ("Có", "Không")
+            List<? extends DataValidation> validations = dataSheet.getDataValidations();
+            assertFalse(validations.isEmpty(), "Template must include DataValidation dropdown for Có đánh giá CLO");
+            DataValidation dv = validations.get(0);
+            assertEquals(DataValidation.ErrorStyle.STOP, dv.getErrorStyle());
+            assertTrue(dv.getShowErrorBox());
+            String[] allowed = dv.getValidationConstraint().getExplicitListValues();
+            assertNotNull(allowed);
+            assertArrayEquals(new String[]{"Có", "Không"}, allowed);
+
+            // Huongdan updated for 4-column schema
+            Sheet guide = wb.getSheet("Huongdan");
+            StringBuilder guideText = new StringBuilder();
+            for (Row r : guide) {
+                for (Cell c : r) {
+                    if (c.getCellType() == CellType.STRING) {
+                        guideText.append(c.getStringCellValue()).append('\n');
+                    }
+                }
+            }
+            String guideStr = guideText.toString();
+            assertTrue(guideStr.contains("Có đánh giá CLO"));
+            assertFalse(guideStr.contains("ID HP"));
+            assertFalse(guideStr.contains("Số TC"));
+            assertFalse(guideStr.contains("Tổng số CLO"));
+            assertFalse(guideStr.contains("Hình thức đánh giá"));
+            assertFalse(guideStr.contains("Giảng viên / Bộ môn"));
         }
+    }
+
+    @Test
+    void longFormUploadAcceptsFourColumnTemplateWithStandardValues() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/t106/template").param("long_form", "true"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        byte[] filledBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheet("Danh sach CLO Hoc phan");
+            Row r1 = sheet.getRow(1) != null ? sheet.getRow(1) : sheet.createRow(1);
+            r1.createCell(0).setCellValue("BAS1203");
+            r1.createCell(1).setCellValue("Giải tích 1");
+            r1.createCell(2).setCellValue("[7480201] Ngành Công nghệ thông tin");
+            r1.createCell(3).setCellValue("Có");
+
+            Row r2 = sheet.getRow(2) != null ? sheet.getRow(2) : sheet.createRow(2);
+            r2.createCell(0).setCellValue("INT1306");
+            r2.createCell(1).setCellValue("Cấu trúc dữ liệu và giải thuật");
+            r2.createCell(2).setCellValue("[7480201] Ngành Công nghệ thông tin");
+            r2.createCell(3).setCellValue("Không");
+
+            wb.write(out);
+            filledBytes = out.toByteArray();
+        }
+
+        List<Map<String, Object>> dbCourses = new ArrayList<>();
+        Map<String, Object> c1 = new HashMap<>();
+        c1.put("id", 101L);
+        c1.put("course_code", "BAS1203");
+        dbCourses.add(c1);
+        Map<String, Object> c2 = new HashMap<>();
+        c2.put("id", 102L);
+        c2.put("course_code", "INT1306");
+        dbCourses.add(c2);
+
+        when(jdbcTemplate.queryForList("SELECT id, course_code FROM dbo.courses"))
+                .thenReturn(dbCourses);
+
+        MockMultipartFile file = new MockMultipartFile(
+                "file",
+                "mau_t106_danh_gia_clo.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filledBytes
+        );
+
+        mockMvc.perform(multipart("/kpi/t106/upload")
+                        .file(file)
+                        .param("long_form", "true")
+                        .param("period", "SEMESTER_1_2025-2026"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.total_courses").value(2))
+                .andExpect(jsonPath("$.total_evaluated").value(2))
+                .andExpect(jsonPath("$.fully_assessed").value(1))
+                .andExpect(jsonPath("$.unassessed").value(1))
+                .andExpect(jsonPath("$.ratio").value(50.0));
+    }
+
+    @Test
+    void longFormUploadRejectsInvalidOrBlankHasCloValue() throws Exception {
+        byte[] templateBytes = mockMvc.perform(get("/kpi/t106/template").param("long_form", "true"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        // 1. Invalid value ("Đạt") -> 400
+        byte[] invalidBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheet("Danh sach CLO Hoc phan");
+            Row r1 = sheet.getRow(1) != null ? sheet.getRow(1) : sheet.createRow(1);
+            r1.createCell(0).setCellValue("BAS1203");
+            r1.createCell(1).setCellValue("Giải tích 1");
+            r1.createCell(2).setCellValue("[7480201] Ngành Công nghệ thông tin");
+            r1.createCell(3).setCellValue("Đạt");
+            wb.write(out);
+            invalidBytes = out.toByteArray();
+        }
+
+        when(jdbcTemplate.queryForList("SELECT id, course_code FROM dbo.courses"))
+                .thenReturn(List.of(Map.of("id", 101L, "course_code", "BAS1203")));
+
+        mockMvc.perform(multipart("/kpi/t106/upload")
+                        .file(new MockMultipartFile(
+                                "file",
+                                "mau_t106_danh_gia_clo.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                invalidBytes))
+                        .param("long_form", "true")
+                        .param("period", "SEMESTER_1_2025-2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
+
+        // 2. Blank value on populated row -> 400
+        byte[] blankBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(templateBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheet("Danh sach CLO Hoc phan");
+            Row r1 = sheet.getRow(1) != null ? sheet.getRow(1) : sheet.createRow(1);
+            r1.createCell(0).setCellValue("BAS1203");
+            r1.createCell(1).setCellValue("Giải tích 1");
+            r1.createCell(2).setCellValue("[7480201] Ngành Công nghệ thông tin");
+            r1.createCell(3).setCellValue("");
+            wb.write(out);
+            blankBytes = out.toByteArray();
+        }
+
+        mockMvc.perform(multipart("/kpi/t106/upload")
+                        .file(new MockMultipartFile(
+                                "file",
+                                "mau_t106_danh_gia_clo.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                blankBytes))
+                        .param("long_form", "true")
+                        .param("period", "SEMESTER_1_2025-2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("ERROR"));
     }
 }

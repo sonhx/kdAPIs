@@ -314,10 +314,12 @@ class KpiShortFormAndProfileTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value("ERROR"));
 
-        // 7. Long template from KpiH408Controller is stamped LONG & rejected by short upload
+        // 7. KpiH408Controller long_form=true returns unified 3-column template stamped LONG; legacy_long_form=true returns 18-column survey
         KpiH408Controller h408LongController = new KpiH408Controller();
+        org.springframework.test.util.ReflectionTestUtils.setField(h408LongController, "jdbcTemplate", jdbcTemplate);
         MockMvc h408LongMockMvc = MockMvcBuilders.standaloneSetup(h408LongController).build();
-        MvcResult longTplRes = h408LongMockMvc.perform(get("/kpi/h408/template"))
+
+        MvcResult longTplRes = h408LongMockMvc.perform(get("/kpi/h408/template").param("long_form", "true"))
                 .andExpect(status().isOk())
                 .andReturn();
         byte[] longTemplateBytes = longTplRes.getResponse().getContentAsByteArray();
@@ -325,21 +327,46 @@ class KpiShortFormAndProfileTest {
         assertNotNull(longMeta);
         assertEquals("LONG", longMeta.profile);
         assertTrue(longMeta.kpiCodes.contains("H4.08"));
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(longTemplateBytes))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            assertEquals("TongHop", wb.getSheetName(0));
+            assertEquals("Huongdan", wb.getSheetName(1));
+            assertEquals(3, wb.getSheetAt(0).getRow(3).getLastCellNum());
+        }
+
+        MvcResult legacyTplRes = h408LongMockMvc.perform(get("/kpi/h408/template").param("legacy_long_form", "true"))
+                .andExpect(status().isOk())
+                .andReturn();
+        byte[] legacyTemplateBytes = legacyTplRes.getResponse().getContentAsByteArray();
+        KpiTemplateProfileHelper.TemplateMetadata legacyMeta = KpiTemplateProfileHelper.readMetadata(legacyTemplateBytes);
+        assertNotNull(legacyMeta);
+        assertEquals("LONG", legacyMeta.profile);
+        assertTrue(legacyMeta.kpiCodes.contains("H4.08"));
 
         mockMvc.perform(multipart("/kpi/short/H4.08/upload")
-                        .file(new MockMultipartFile("file", "mau_h408_long.xlsx",
-                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", longTemplateBytes))
+                        .file(new MockMultipartFile("file", "mau_h408_legacy_long.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", legacyTemplateBytes))
                         .param("period", "ANNUAL_2026"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value("ERROR"));
 
-        // 8. Canonical SHORT H4.08 template is rejected by long KpiH408Controller upload
+        // 8. Unified 3-column H4.08 workbook (both LONG and SHORT) is accepted by KpiH408Controller upload
+        byte[] validLong = fillH408ShortWorkbook(longTemplateBytes, "2026", 90.0, 100.0);
+        h408LongMockMvc.perform(multipart("/kpi/h408/upload")
+                        .file(new MockMultipartFile("file", "mau_h408_long.xlsx",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", validLong))
+                        .param("period", "ANNUAL_2026"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_value").value(90.0));
+
         h408LongMockMvc.perform(multipart("/kpi/h408/upload")
                         .file(new MockMultipartFile("file", "mau_h408_short.xlsx",
                                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", validShort))
                         .param("period", "ANNUAL_2026"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.status").value("ERROR"));
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.active_value").value(90.0));
     }
 
     private byte[] fillH408ShortWorkbook(byte[] templateBytes, String year, double employed, double total) throws Exception {

@@ -58,6 +58,8 @@ import java.util.regex.Pattern;
 public class KpiH408Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiH408Controller.class);
+    // Feature flag: set to true to re-enable the legacy 18-column alumni survey template by default
+    private static final boolean LONG_FORM = false;
     private static final String TEMPLATE_FILENAME = "mau_h408_khao_sat_viec_lam_cuu_sv.xlsx";
     private static final DateTimeFormatter DISPLAY_DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -293,10 +295,76 @@ public class KpiH408Controller {
 
     /**
      * GET /api/kpi/h408/template
-     * Download sanitized Excel template (without Email, Phone, DoB columns).
+     * Downloads the unified 3-column Excel template for H4.08 (for both short and long profiles).
+     * Legacy 18-column alumni survey template is preserved behind legacy_long_form=true (or LONG_FORM=true).
      */
     @GetMapping("/template")
-    public ResponseEntity<byte[]> downloadTemplate() {
+    public ResponseEntity<byte[]> downloadTemplate(
+        @RequestParam(value = "long_form", defaultValue = "false") boolean longForm,
+        @RequestParam(value = "legacy_long_form", defaultValue = "false") boolean legacyLongForm
+    ) {
+        try {
+            byte[] data;
+            if (LONG_FORM || legacyLongForm) {
+                data = generateLegacyAlumniSurveyTemplate();
+                data = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                        data,
+                        KpiTemplateProfileHelper.PROFILE_LONG,
+                        "H4.08",
+                        TEMPLATE_FILENAME
+                );
+            } else {
+                String profile = longForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
+                byte[] canonicalBytes = KpiTemplateProfileHelper.loadCanonicalTemplate(TEMPLATE_FILENAME, profile, TEMPLATE_FILENAME);
+                data = canonicalBytes != null ? canonicalBytes : generateShortTemplateFallback();
+                data = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                        data,
+                        profile,
+                        "H4.08",
+                        TEMPLATE_FILENAME
+                );
+            }
+
+            HttpHeaders respHeaders = new HttpHeaders();
+            respHeaders.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+            respHeaders.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
+            respHeaders.setContentLength(data.length);
+            return ResponseEntity.ok().headers(respHeaders).body(data);
+        } catch (Exception e) {
+            log.error("Error generating H4.08 template", e);
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] generateShortTemplateFallback() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            XSSFSheet sheet = wb.createSheet("TongHop");
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
+            sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
+            sheet.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI H4.08 — TỶ LỆ SINH VIÊN CÓ VIỆC LÀM SAU 12 THÁNG TỐT NGHIỆP");
+
+            Row hdr = sheet.createRow(3);
+            hdr.createCell(0).setCellValue("Năm");
+            hdr.createCell(1).setCellValue("Số SV có việc làm trong 12 tháng");
+            hdr.createCell(2).setCellValue("Tổng SV khảo sát");
+            sheet.setColumnWidth(0, 4500);
+            sheet.setColumnWidth(1, 9000);
+            sheet.setColumnWidth(2, 6500);
+
+            sheet.createRow(4).createCell(0).setCellValue(String.valueOf(Year.now().getValue()));
+
+            XSSFSheet guide = wb.createSheet("Huongdan");
+            guide.setColumnWidth(0, 22000);
+            guide.createRow(0).createCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI H4.08 — TỶ LỆ SINH VIÊN CÓ VIỆC LÀM SAU 12 THÁNG TỐT NGHIỆP");
+            guide.createRow(1).createCell(0).setCellValue("Nhập Năm (yyyy), Số SV có việc làm trong 12 tháng (số nguyên >= 0) và Tổng SV khảo sát (số nguyên > tử số) tại sheet TongHop.");
+
+            wb.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private byte[] generateLegacyAlumniSurveyTemplate() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet sheet = wb.createSheet("Khao sat cuu SV (H4.08)");
 
@@ -366,22 +434,7 @@ public class KpiH408Controller {
             }
 
             wb.write(out);
-            byte[] data = out.toByteArray();
-            data = KpiTemplateProfileHelper.stampKeywordsIfMissing(
-                    data,
-                    KpiTemplateProfileHelper.PROFILE_LONG,
-                    "H4.08",
-                    TEMPLATE_FILENAME
-            );
-
-            HttpHeaders respHeaders = new HttpHeaders();
-            respHeaders.setContentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
-            respHeaders.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + TEMPLATE_FILENAME + "\"");
-            respHeaders.setContentLength(data.length);
-            return ResponseEntity.ok().headers(respHeaders).body(data);
-        } catch (Exception e) {
-            log.error("Error generating H4.08 template", e);
-            return ResponseEntity.internalServerError().build();
+            return out.toByteArray();
         }
     }
 
@@ -646,6 +699,7 @@ public class KpiH408Controller {
         @RequestParam(value = "source_org_id", required = false) String sourceOrgId,
         @RequestParam(value = "source_org_name", required = false) String sourceOrgName,
         @RequestParam(value = "duplicate_strategy", required = false, defaultValue = "SKIP_DUPLICATES") String duplicateStrategy,
+        @RequestParam(value = "shared_denominator", required = false, defaultValue = "false") boolean sharedDenominator,
         @RequestParam(value = "dry_run", required = false, defaultValue = "false") boolean dryRun,
         @RequestParam(value = "confirm_warnings", required = false, defaultValue = "false") boolean confirmWarnings
     ) {
@@ -669,12 +723,58 @@ public class KpiH408Controller {
                         fileBytes,
                         "H4.08",
                         KpiTemplateProfileHelper.PROFILE_LONG,
-                        true
+                        false
                 );
                 if (profileError != null) {
                     res.put("status", "ERROR");
                     res.put("message", profileError);
                     return ResponseEntity.badRequest().body(res.toString());
+                }
+
+                ShortSummaryParseResult shortResult = parseShortSummaryExcel(fileBytes, period);
+                if (shortResult != null) {
+                    if (shortResult.error != null) {
+                        res.put("status", "ERROR");
+                        res.put("message", shortResult.error);
+                        return ResponseEntity.badRequest().body(res.toString());
+                    }
+                    BigDecimal employmentRate = calcRate(shortResult.employedWithin12m, shortResult.totalSurveyed);
+                    if (batchLedgerService != null) {
+                        return handleMultiBatchUploadH408(
+                            shortResult.periodInfo, Collections.emptyList(),
+                            shortResult.totalSurveyed, shortResult.employedWithin12m, employmentRate.doubleValue(),
+                            fileBytes, fileName, actorId, uploadedByName,
+                            KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
+                            batchLabel, sourceOrgId, sourceOrgName, duplicateStrategy, sharedDenominator, dryRun, confirmWarnings
+                        );
+                    }
+                    String summaryNotes = String.format(
+                        "H4.08 (%s): %d/%d SV có việc làm trong 12 tháng (%.2f%%).",
+                        fileName, shortResult.employedWithin12m, shortResult.totalSurveyed, employmentRate.doubleValue()
+                    );
+                    jdbcTemplate.update("DELETE FROM dbo.alumni_responses WHERE period_code = ?", shortResult.periodInfo.periodCode);
+                    jdbcTemplate.update("DELETE FROM dbo.kpi_h408_employment_summary WHERE period_code = ?", shortResult.periodInfo.periodCode);
+                    jdbcTemplate.update(
+                        "INSERT INTO dbo.kpi_h408_employment_summary (" +
+                        "period_code, report_period_label, total_raw_rows, duplicate_ignored_count, total_responders, " +
+                        "employed_within_12m_count, over_12m_count, blank_time_count, " +
+                        "under_3m_count, from_3_to_6m_count, from_6_to_12m_count, other_time_count, " +
+                        "employment_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id" +
+                        ") VALUES (?, ?, ?, 0, ?, ?, 0, 0, 0, 0, 0, 0, ?, N'EXCEL_UPLOAD', N'OK', ?, ?, ?, ?)",
+                        shortResult.periodInfo.periodCode, shortResult.periodInfo.label,
+                        shortResult.totalSurveyed, shortResult.totalSurveyed, shortResult.employedWithin12m,
+                        employmentRate, truncate(summaryNotes, 1000), truncate(fileName, 255), actorId, batchId
+                    );
+                    JSONObject payload = buildDataPayload(shortResult.periodInfo.periodCode, false);
+                    payload.put("status", "SUCCESS");
+                    payload.put("active_value", employmentRate.doubleValue());
+                    payload.put("batch_id", batchId);
+                    payload.put("file_name", fileName);
+                    payload.put("message", String.format(
+                        "Đã tải lên dữ liệu H4.08 kỳ %s: %d/%d SV = %.2f%%.",
+                        shortResult.periodInfo.label, shortResult.employedWithin12m, shortResult.totalSurveyed, employmentRate.doubleValue()
+                    ));
+                    return ResponseEntity.ok(payload.toString());
                 }
             }
 
@@ -742,7 +842,7 @@ public class KpiH408Controller {
                     pInfo, parsedRows, totalResponders, employedWithin12mCount, employmentRate.doubleValue(),
                     fileBytes, fileName, actorId, uploadedByName,
                     KpiBatchLedgerService.UploadMode.parse(uploadModeParam), targetBatchId,
-                    batchLabel, sourceOrgId, sourceOrgName, duplicateStrategy, dryRun, confirmWarnings
+                    batchLabel, sourceOrgId, sourceOrgName, duplicateStrategy, sharedDenominator, dryRun, confirmWarnings
                 );
             }
             String summaryNotes = String.format(
@@ -948,14 +1048,14 @@ public class KpiH408Controller {
             PeriodInfo pInfo, List<AlumniRow> parsedRows, int totalResponders, int employedWithin12mCount, double empRate,
             byte[] fileBytes, String fileName, Integer actorId, String uploadedByName,
             KpiBatchLedgerService.UploadMode requestedMode, String targetBatchId, String batchLabel,
-            String sourceOrgId, String sourceOrgName, String duplicateStrategy, boolean dryRun, boolean confirmWarnings) {
+            String sourceOrgId, String sourceOrgName, String duplicateStrategy, boolean sharedDenominator, boolean dryRun, boolean confirmWarnings) {
         if (!dryRun && batchLedgerService.isPeriodApproved("H4.08", pInfo.periodCode)) {
             return KpiBatchLedgerService.buildPeriodApprovedResponse("H4.08", pInfo.periodCode);
         }
         ensureLegacySeededH408(pInfo.periodCode);
         List<KpiBatchLedgerService.BatchRecord> activeBatches = batchLedgerService.listBatches("H4.08", pInfo.periodCode, KpiSourcePrecedenceService.PROFILE_DEPT_LONG, false);
         KpiBatchLedgerService.RosterOverlapResult overlap = null;
-        if (!activeBatches.isEmpty() && requestedMode != KpiBatchLedgerService.UploadMode.REPLACE_ALL) {
+        if (!parsedRows.isEmpty() && !activeBatches.isEmpty() && requestedMode != KpiBatchLedgerService.UploadMode.REPLACE_ALL) {
             Map<String, String> incomingKeys = new LinkedHashMap<>();
             for (AlumniRow r : parsedRows) {
                 if (r.isLatestBySid && r.sidNormalized != null && !r.sidNormalized.isEmpty()) {
@@ -988,6 +1088,7 @@ public class KpiH408Controller {
         incoming.kpiCode = "H4.08"; incoming.periodCode = pInfo.periodCode; incoming.reportPeriodLabel = pInfo.label;
         incoming.inputProfile = KpiSourcePrecedenceService.PROFILE_DEPT_LONG; incoming.shortShape = KpiShortFormController.ShortShape.RATIO;
         incoming.numerator = (double) effEmp; incoming.denominator = (double) effTotal;
+        incoming.sharedDenominator = sharedDenominator;
         incoming.computedValue = effRate; incoming.rowCount = Math.max(effectiveRows.size(), 1);
         incoming.sourceMode = "EXCEL_UPLOAD"; incoming.batchLabel = batchLabel; incoming.sourceOrgId = sourceOrgId;
         incoming.sourceOrgName = sourceOrgName; incoming.fileName = fileName;
@@ -1037,6 +1138,28 @@ public class KpiH408Controller {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
             "SELECT id, sid_normalized, submitted_at, row_order, is_latest_by_sid, employment_status, time_to_employment_code " +
             "FROM dbo.alumni_responses WHERE period_code = ? AND batch_id IN (" + KpiBatchLedgerService.buildInPlaceholders(activeIds.size()) + ") ORDER BY id ASC", args);
+
+        if (rows.isEmpty() && agg != null && agg.computedValue != null) {
+            int empWithin12m = agg.numerator != null ? (int) Math.round(agg.numerator) : 0;
+            int totalResp = agg.denominator != null ? (int) Math.round(agg.denominator) : 0;
+            BigDecimal rate = BigDecimal.valueOf(agg.computedValue).setScale(2, RoundingMode.HALF_UP);
+            KpiBatchLedgerService.BatchRecord latest = activeBatches.get(activeBatches.size() - 1);
+            String fileSummary = activeBatches.size() == 1 ? (latest.fileName != null ? latest.fileName : "Excel") : (activeBatches.size() + " đợt dữ liệu");
+            String notes = activeBatches.size() > 1
+                ? String.format("Tổng hợp từ %d đợt (%d/%d SV có việc làm trong 12 tháng = %.2f%%).", activeBatches.size(), empWithin12m, totalResp, rate.doubleValue())
+                : String.format("H4.08 (%s): %d/%d SV có việc làm trong 12 tháng (%.2f%%).", fileSummary, empWithin12m, totalResp, rate.doubleValue());
+            jdbcTemplate.update(
+                "INSERT INTO dbo.kpi_h408_employment_summary (" +
+                "period_code, report_period_label, total_raw_rows, duplicate_ignored_count, total_responders, " +
+                "employed_within_12m_count, over_12m_count, blank_time_count, " +
+                "under_3m_count, from_3_to_6m_count, from_6_to_12m_count, other_time_count, " +
+                "employment_rate, source_mode, validation_status, notes, file_name, uploaded_by, batch_id" +
+                ") VALUES (?, ?, ?, 0, ?, ?, 0, 0, 0, 0, 0, 0, ?, N'EXCEL_UPLOAD', N'OK', ?, ?, ?, ?)",
+                pInfo.periodCode, pInfo.label, totalResp, totalResp,
+                empWithin12m, rate, truncate(notes, 1000), truncate(fileSummary, 255), actorId, latest.batchId
+            );
+            return;
+        }
 
         int totalRaw = rows.size();
         int totalResp = 0, empWithin12m = 0, over12m = 0, blankCnt = 0, under3m = 0, from3To6 = 0, from6To12 = 0, otherCnt = 0, notEmp = 0, dupIgnored = 0;
@@ -1132,8 +1255,229 @@ public class KpiH408Controller {
     }
 
     // =========================================================================
-    // Header Mapping & Parsing (Excel + CSV)
+    // Header Mapping & Parsing (Short Summary + Legacy Excel/CSV)
     // =========================================================================
+
+    private static class ShortSummaryParseResult {
+        final PeriodInfo periodInfo;
+        final int employedWithin12m;
+        final int totalSurveyed;
+        final String error;
+
+        ShortSummaryParseResult(PeriodInfo periodInfo, int employedWithin12m, int totalSurveyed, String error) {
+            this.periodInfo = periodInfo;
+            this.employedWithin12m = employedWithin12m;
+            this.totalSurveyed = totalSurveyed;
+            this.error = error;
+        }
+
+        static ShortSummaryParseResult error(String message) {
+            return new ShortSummaryParseResult(null, 0, 0, message);
+        }
+    }
+
+    private Double parseStrictNumberCell(Cell cell, FormulaEvaluator evaluator) {
+        if (cell == null) return null;
+        CellType type = cell.getCellType();
+        if (type == CellType.FORMULA && evaluator != null) {
+            try {
+                CellValue cv = evaluator.evaluate(cell);
+                if (cv == null || cv.getCellType() == CellType.BLANK || cv.getCellType() == CellType.ERROR) {
+                    return null;
+                }
+                if (cv.getCellType() == CellType.NUMERIC) {
+                    return cv.getNumberValue();
+                }
+                if (cv.getCellType() == CellType.STRING) {
+                    String s = cv.getStringValue().trim().replace(",", "");
+                    return s.isEmpty() ? null : Double.parseDouble(s);
+                }
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        if (type == CellType.NUMERIC) {
+            return cell.getNumericCellValue();
+        }
+        if (type == CellType.STRING) {
+            String s = cell.getStringCellValue().trim().replace(",", "");
+            if (s.isEmpty()) return null;
+            try {
+                return Double.parseDouble(s);
+            } catch (NumberFormatException ignored) {
+                return Double.NaN;
+            }
+        }
+        if (type == CellType.BLANK) {
+            return null;
+        }
+        return Double.NaN;
+    }
+
+    private String getEvaluatedCellString(Cell cell, DataFormatter formatter, FormulaEvaluator evaluator) {
+        if (cell == null) return "";
+        if (cell.getCellType() == CellType.FORMULA && evaluator != null) {
+            try {
+                CellValue cv = evaluator.evaluate(cell);
+                if (cv == null) return "";
+                if (cv.getCellType() == CellType.NUMERIC) {
+                    double v = cv.getNumberValue();
+                    if (v == Math.floor(v) && !Double.isInfinite(v)) {
+                        return String.valueOf((long) v);
+                    }
+                    return String.valueOf(v);
+                }
+                if (cv.getCellType() == CellType.STRING) {
+                    return cv.getStringValue().trim();
+                }
+            } catch (Exception ignored) {}
+        }
+        return getCellString(cell, formatter);
+    }
+
+    /**
+     * Detect and parse the unified 3-column H4.08 summary Excel format.
+     * Returns null when the workbook is a legacy 18-column alumni survey Excel file.
+     */
+    private ShortSummaryParseResult parseShortSummaryExcel(byte[] fileBytes, String requestedPeriod) throws Exception {
+        DataFormatter formatter = new DataFormatter();
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(fileBytes))) {
+            FormulaEvaluator evaluator = wb.getCreationHelper().createFormulaEvaluator();
+
+            Sheet sheet = null;
+            for (int s = 0; s < wb.getNumberOfSheets(); s++) {
+                String sn = normalizeText(wb.getSheetName(s));
+                if (sn.contains("tonghop") || sn.contains("tong hop") || sn.contains("summary")) {
+                    sheet = wb.getSheetAt(s);
+                    break;
+                }
+            }
+            if (sheet == null) {
+                for (int s = 0; s < wb.getNumberOfSheets(); s++) {
+                    String sn = normalizeText(wb.getSheetName(s));
+                    if (!sn.contains("huong") && !sn.contains("guide")) {
+                        sheet = wb.getSheetAt(s);
+                        break;
+                    }
+                }
+            }
+            if (sheet == null) {
+                return null;
+            }
+
+            int headerRowIdx = -1;
+            int colYear = -1;
+            int colEmployed = -1;
+            int colTotal = -1;
+            int maxScan = Math.min(10, sheet.getLastRowNum());
+
+            for (int r = 0; r <= maxScan; r++) {
+                Row row = sheet.getRow(r);
+                if (row == null) continue;
+                int lastCol = Math.max(row.getLastCellNum(), 0);
+                boolean hasLegacyTimeCol = false;
+                int foundYear = -1;
+                int foundEmployed = -1;
+                int foundTotal = -1;
+
+                for (int c = 0; c < lastCol; c++) {
+                    String h = normalizeText(getEvaluatedCellString(row.getCell(c), formatter, evaluator));
+                    if (h.isEmpty()) continue;
+                    if (h.contains("thoi gian") && h.contains("viec lam")) {
+                        hasLegacyTimeCol = true;
+                        break;
+                    }
+                    if (foundYear < 0 && (h.equals("nam") || h.startsWith("nam (") || h.contains("nam hoc")
+                            || h.contains("ky bao cao") || h.contains("nam / ky") || h.contains("nam/ky"))) {
+                        foundYear = c;
+                    } else if (foundEmployed < 0 && !h.contains("thoi gian") && !h.contains("tinh hinh")
+                            && (h.contains("co viec lam") || h.contains("viec lam trong 12") || h.contains("viec lam"))) {
+                        foundEmployed = c;
+                    } else if (foundTotal < 0 && (h.contains("tong sv khao sat") || h.contains("tong so sv") || h.contains("tong sv"))) {
+                        foundTotal = c;
+                    }
+                }
+
+                if (hasLegacyTimeCol) {
+                    return null;
+                }
+                if (foundYear >= 0 && foundEmployed >= 0 && foundTotal >= 0) {
+                    headerRowIdx = r;
+                    colYear = foundYear;
+                    colEmployed = foundEmployed;
+                    colTotal = foundTotal;
+                    break;
+                }
+            }
+
+            if (headerRowIdx < 0) {
+                return null;
+            }
+
+            Set<String> discoveredPeriods = new LinkedHashSet<>();
+            PeriodInfo selectedPeriod = null;
+            Integer selectedEmployed = null;
+            Integer selectedTotal = null;
+
+            for (int r = headerRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+                Row row = sheet.getRow(r);
+                if (row == null) continue;
+
+                String firstCol = normalizeText(getEvaluatedCellString(row.getCell(0), formatter, evaluator));
+                if (firstCol.startsWith("ghi chu") || firstCol.startsWith("luu y")
+                        || firstCol.startsWith("huong dan") || firstCol.startsWith("tong")) {
+                    break;
+                }
+
+                String yearRaw = getEvaluatedCellString(row.getCell(colYear), formatter, evaluator).trim();
+                Double empVal = parseStrictNumberCell(row.getCell(colEmployed), evaluator);
+                Double totVal = parseStrictNumberCell(row.getCell(colTotal), evaluator);
+
+                if (empVal == null && totVal == null) {
+                    continue;
+                }
+
+                if (!yearRaw.matches("^\\d{4}$")) {
+                    return ShortSummaryParseResult.error("Dòng " + (r + 1) + ": Cột Năm phải đúng định dạng yyyy (4 chữ số, ví dụ: 2026).");
+                }
+                int yrInt = Integer.parseInt(yearRaw);
+                if (yrInt < 2000 || yrInt > 2100) {
+                    return ShortSummaryParseResult.error("Dòng " + (r + 1) + ": Cột Năm phải nằm trong khoảng 2000 đến 2100.");
+                }
+
+                if (empVal == null || Double.isNaN(empVal) || Double.isInfinite(empVal) || empVal < 0 || Math.floor(empVal) != empVal) {
+                    return ShortSummaryParseResult.error("Dòng " + (r + 1) + ": Số SV có việc làm trong 12 tháng phải là số nguyên không âm.");
+                }
+                if (totVal == null || Double.isNaN(totVal) || Double.isInfinite(totVal) || totVal <= 0 || Math.floor(totVal) != totVal) {
+                    return ShortSummaryParseResult.error("Dòng " + (r + 1) + ": Tổng SV khảo sát phải là số nguyên dương (> 0).");
+                }
+
+                int empInt = (int) Math.round(empVal);
+                int totInt = (int) Math.round(totVal);
+                if (totInt <= empInt) {
+                    return ShortSummaryParseResult.error("Dòng " + (r + 1) + ": Tổng SV khảo sát (" + totInt
+                            + ") phải lớn hơn Số SV có việc làm trong 12 tháng (" + empInt + ").");
+                }
+
+                String pCode = "ANNUAL_" + yearRaw;
+                discoveredPeriods.add(pCode);
+                selectedPeriod = new PeriodInfo(pCode, yearRaw);
+                selectedEmployed = empInt;
+                selectedTotal = totInt;
+            }
+
+            if (selectedPeriod == null || selectedEmployed == null || selectedTotal == null) {
+                return ShortSummaryParseResult.error("Không tìm thấy dòng số liệu nào đã được điền trong tệp Excel.");
+            }
+
+            String cycleError = KpiPeriodValidationHelper.validateSingleCycle(requestedPeriod, discoveredPeriods);
+            if (cycleError != null) {
+                return ShortSummaryParseResult.error(cycleError);
+            }
+
+            return new ShortSummaryParseResult(selectedPeriod, selectedEmployed, selectedTotal, null);
+        }
+    }
 
     private static class ColumnMap {
         int timestampCol = -1;

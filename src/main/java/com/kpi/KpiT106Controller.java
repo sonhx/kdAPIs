@@ -58,7 +58,7 @@ public class KpiT106Controller {
     private static final String T106_TEMPLATE_FILENAME = "mau_t106_danh_gia_clo.xlsx";
     private static final String[] VALID_SEMESTERS = { "HK1", "HK2", "HK3" };
     private static final String[] VALID_ASSESSMENT_STATUSES = {
-        "Day du", "Chua day du"
+        "Có", "Không"
     };
 
     @Autowired
@@ -302,162 +302,171 @@ public class KpiT106Controller {
 
     private ResponseEntity<byte[]> downloadLongFormTemplate() {
         try {
-            List<Map<String, Object>> courses = jdbcTemplate.queryForList(
-                "SELECT c.id AS course_id, " +
-                "       COALESCE(NULLIF(RTRIM(LTRIM(c.course_code)), ''), CONCAT('HP', RIGHT(CONCAT('0000', c.id), 5))) AS course_code, " +
-                "       c.course_name, c.credits, " +
-                "       p.code AS program_code, p.name AS program_name " +
-                "FROM dbo.courses c " +
-                "LEFT JOIN dbo.training_programs p ON c.program_id = p.id " +
-                "ORDER BY p.code, c.course_name"
-            );
-
-            try (XSSFWorkbook workbook = new XSSFWorkbook()) {
-
-                // Data sheet (first / active sheet)
-                XSSFSheet dataSheet = workbook.createSheet("Danh sach CLO Hoc phan");
-                dataSheet.setColumnWidth(0, 3500);
-                dataSheet.setColumnWidth(1, 4500);
-                dataSheet.setColumnWidth(2, 14000);
-                dataSheet.setColumnWidth(3, 3000);
-                dataSheet.setColumnWidth(4, 12000);
-                dataSheet.setColumnWidth(5, 7000);
-                dataSheet.setColumnWidth(6, 4000);
-                dataSheet.setColumnWidth(7, 5000);
-                dataSheet.setColumnWidth(8, 7000);
-                dataSheet.setColumnWidth(9, 8000);
-
-                XSSFCellStyle headerStyle = workbook.createCellStyle();
-                XSSFFont headerFont = workbook.createFont();
-                headerFont.setBold(true);
-                headerFont.setFontHeightInPoints((short) 11);
-                headerFont.setColor(IndexedColors.WHITE.getIndex());
-                headerStyle.setFont(headerFont);
-                headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 16, (byte) 100, (byte) 190}, null));
-                headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-                headerStyle.setAlignment(HorizontalAlignment.CENTER);
-                headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
-                headerStyle.setBorderBottom(BorderStyle.THIN);
-                headerStyle.setBorderRight(BorderStyle.THIN);
-
-                XSSFCellStyle lockedStyle = workbook.createCellStyle();
-                lockedStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 245, (byte) 247, (byte) 250}, null));
-                lockedStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-                lockedStyle.setBorderBottom(BorderStyle.THIN);
-                lockedStyle.setBorderRight(BorderStyle.THIN);
-
-                XSSFCellStyle lockedCenterStyle = workbook.createCellStyle();
-                lockedCenterStyle.cloneStyleFrom(lockedStyle);
-                lockedCenterStyle.setAlignment(HorizontalAlignment.CENTER);
-
-                XSSFCellStyle editStyle = workbook.createCellStyle();
-                editStyle.setBorderBottom(BorderStyle.THIN);
-                editStyle.setBorderRight(BorderStyle.THIN);
-
-                XSSFCellStyle editCenterStyle = workbook.createCellStyle();
-                editCenterStyle.cloneStyleFrom(editStyle);
-                editCenterStyle.setAlignment(HorizontalAlignment.CENTER);
-
-                Row headerRow = dataSheet.createRow(0);
-                headerRow.setHeightInPoints(26);
-                String[] headers = {
-                    "ID HP", "Ma hoc phan", "Ten hoc phan", "So TC", "Chuong trinh dao tao",
-                    "Danh gia CLO day du?", "Tong so CLO", "So CLO da danh gia", "Hinh thuc danh gia",
-                    "Giang vien / Bo mon"
-                };
-                for (int col = 0; col < headers.length; col++) {
-                    Cell cell = headerRow.createCell(col);
-                    cell.setCellValue(headers[col]);
-                    cell.setCellStyle(headerStyle);
+            byte[] canonical = KpiTemplateProfileHelper.loadCanonicalTemplate(
+                    T106_TEMPLATE_FILENAME, KpiTemplateProfileHelper.PROFILE_LONG, null);
+            if (canonical != null) {
+                KpiTemplateProfileHelper.TemplateMetadata meta = KpiTemplateProfileHelper.readMetadata(canonical);
+                if (meta != null && KpiTemplateProfileHelper.PROFILE_LONG.equals(meta.profile)) {
+                    return buildXlsxDownloadResponse(canonical, T106_TEMPLATE_FILENAME);
                 }
-
-                for (int i = 0; i < courses.size(); i++) {
-                    Map<String, Object> crs = courses.get(i);
-                    Row row = dataSheet.createRow(i + 1);
-                    row.setHeightInPoints(20);
-
-                    Cell idCell = row.createCell(0);
-                    idCell.setCellValue(crs.get("course_id") != null ? Long.parseLong(crs.get("course_id").toString()) : 0L);
-                    idCell.setCellStyle(lockedCenterStyle);
-
-                    Cell codeCell = row.createCell(1);
-                    codeCell.setCellValue(crs.get("course_code") != null ? crs.get("course_code").toString() : "");
-                    codeCell.setCellStyle(lockedCenterStyle);
-
-                    Cell nameCell = row.createCell(2);
-                    nameCell.setCellValue(crs.get("course_name") != null ? crs.get("course_name").toString() : "");
-                    nameCell.setCellStyle(lockedStyle);
-
-                    Cell credCell = row.createCell(3);
-                    credCell.setCellValue(crs.get("credits") != null ? crs.get("credits").toString() : "");
-                    credCell.setCellStyle(lockedCenterStyle);
-
-                    Cell progCell = row.createCell(4);
-                    String progName = crs.get("program_name") != null ? crs.get("program_name").toString() : "";
-                    String progCode = crs.get("program_code") != null ? "[" + crs.get("program_code") + "] " : "";
-                    progCell.setCellValue(progCode + progName);
-                    progCell.setCellStyle(lockedStyle);
-
-                    for (int col = 5; col <= 7; col++) {
-                        Cell c = row.createCell(col);
-                        c.setCellValue("");
-                        c.setCellStyle(editCenterStyle);
-                    }
-                    for (int col = 8; col <= 9; col++) {
-                        Cell c = row.createCell(col);
-                        c.setCellValue("");
-                        c.setCellStyle(editStyle);
-                    }
-                }
-
-                if (!courses.isEmpty()) {
-                    XSSFDataValidationHelper dvHelper = new XSSFDataValidationHelper(dataSheet);
-                    XSSFDataValidationConstraint dvConstraint = (XSSFDataValidationConstraint)
-                        dvHelper.createExplicitListConstraint(VALID_ASSESSMENT_STATUSES);
-                    org.apache.poi.ss.util.CellRangeAddressList addressList =
-                        new org.apache.poi.ss.util.CellRangeAddressList(1, courses.size(), 5, 5);
-                    XSSFDataValidation validation = (XSSFDataValidation)
-                        dvHelper.createValidation(dvConstraint, addressList);
-                    validation.setShowErrorBox(false);
-                    dataSheet.addValidationData(validation);
-                }
-
-                dataSheet.createFreezePane(0, 1);
-
-                // Instructions sheet (last sheet)
-                XSSFSheet infoSheet = workbook.createSheet("Huongdan");
-                infoSheet.setColumnWidth(0, 16000);
-                String[] instructions = {
-                    "HUONG DAN SU DUNG FILE MAU T1.06 - TY LE HOC PHAN DUOC DANH GIA CLO DAY DU",
-                    "",
-                    "1. Sheet 'Danh sach CLO Hoc phan' chua danh sach tat ca hoc phan duoc trich xuat tu he thong.",
-                    "2. Cac cot A, B, C, D, E (ID, Ma HP, Ten HP, Tin chi, CTDT): DONG BO TU HE THONG, KHONG THAY DOI.",
-                    "3. Cot F (Danh gia CLO day du?): Chon hoac nhap 'Day du' hoac 'Chua day du'.",
-                    "   - 'Day du': Hoc phan da to chuc danh gia tat ca cac CLO theo de cuong chi tiet.",
-                    "   - 'Chua day du': Chua danh gia hoac chi moi danh gia mot phan CLO.",
-                    "4. Cot G & H (Tong so CLO & So CLO da danh gia): Dien so nguyen (vi du: 4 va 4 neu day du 100%).",
-                    "5. Cot I (Hinh thuc danh gia): Dien hinh thuc (vi du: Do an, Trac nghiem LMS, Van dap, Tu luan, ...).",
-                    "6. Cot J (Giang vien / Bo mon): Ten giang vien hoac bo mon phu trach danh gia.",
-                    "7. Luu file va tai len he thong qua nut 'Nhap tu Excel' tren man hinh KPI T1.06.",
-                    "",
-                    "CONG THUC KPI T1.06 = (So hoc phan danh gia CLO day du) / (Tong so hoc phan) x 100%"
-                };
-                for (int i = 0; i < instructions.length; i++) {
-                    Row r = infoSheet.createRow(i);
-                    Cell c = r.createCell(0);
-                    c.setCellValue(instructions[i]);
-                }
-
-                workbook.setActiveSheet(0);
-
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                workbook.write(baos);
-                return buildXlsxDownloadResponse(baos.toByteArray(), T106_TEMPLATE_FILENAME);
             }
-
+            byte[] fallback = KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                    buildLongFallbackWorkbook(), KpiTemplateProfileHelper.PROFILE_LONG, "T1.06", T106_TEMPLATE_FILENAME);
+            return buildXlsxDownloadResponse(fallback, T106_TEMPLATE_FILENAME);
         } catch (Exception e) {
             log.error("Error generating T1.06 long-form template", e);
             return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private byte[] buildLongFallbackWorkbook() throws Exception {
+        try (XSSFWorkbook workbook = new XSSFWorkbook(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            // Sheet 1: Danh sach CLO Hoc phan (4 columns, 50 blank input rows, no sample data)
+            XSSFSheet dataSheet = workbook.createSheet("Danh sach CLO Hoc phan");
+            dataSheet.setColumnWidth(0, 4800);  // Mã học phần
+            dataSheet.setColumnWidth(1, 12000); // Tên học phần
+            dataSheet.setColumnWidth(2, 13000); // Chương trình đào tạo
+            dataSheet.setColumnWidth(3, 6000);  // Có đánh giá CLO
+
+            XSSFCellStyle navyHeaderStyle = workbook.createCellStyle();
+            XSSFFont headerFont = workbook.createFont();
+            headerFont.setBold(true);
+            headerFont.setFontHeightInPoints((short) 11);
+            headerFont.setColor(IndexedColors.WHITE.getIndex());
+            navyHeaderStyle.setFont(headerFont);
+            navyHeaderStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 30, (byte) 58, (byte) 138}, null));
+            navyHeaderStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            navyHeaderStyle.setAlignment(HorizontalAlignment.CENTER);
+            navyHeaderStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            navyHeaderStyle.setWrapText(true);
+            navyHeaderStyle.setBorderTop(BorderStyle.THIN);
+            navyHeaderStyle.setBorderBottom(BorderStyle.THIN);
+            navyHeaderStyle.setBorderLeft(BorderStyle.THIN);
+            navyHeaderStyle.setBorderRight(BorderStyle.THIN);
+
+            XSSFCellStyle tealHeaderStyle = workbook.createCellStyle();
+            tealHeaderStyle.cloneStyleFrom(navyHeaderStyle);
+            tealHeaderStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 15, (byte) 118, (byte) 110}, null));
+
+            XSSFCellStyle textCenterStyle = workbook.createCellStyle();
+            textCenterStyle.setAlignment(HorizontalAlignment.CENTER);
+            textCenterStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            textCenterStyle.setDataFormat(workbook.createDataFormat().getFormat("@"));
+            textCenterStyle.setBorderTop(BorderStyle.THIN);
+            textCenterStyle.setBorderBottom(BorderStyle.THIN);
+            textCenterStyle.setBorderLeft(BorderStyle.THIN);
+            textCenterStyle.setBorderRight(BorderStyle.THIN);
+
+            XSSFCellStyle textLeftStyle = workbook.createCellStyle();
+            textLeftStyle.setAlignment(HorizontalAlignment.LEFT);
+            textLeftStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            textLeftStyle.setWrapText(true);
+            textLeftStyle.setBorderTop(BorderStyle.THIN);
+            textLeftStyle.setBorderBottom(BorderStyle.THIN);
+            textLeftStyle.setBorderLeft(BorderStyle.THIN);
+            textLeftStyle.setBorderRight(BorderStyle.THIN);
+
+            XSSFCellStyle inputStyle = workbook.createCellStyle();
+            inputStyle.setAlignment(HorizontalAlignment.CENTER);
+            inputStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            inputStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 254, (byte) 249, (byte) 195}, null));
+            inputStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            inputStyle.setBorderTop(BorderStyle.THIN);
+            inputStyle.setBorderBottom(BorderStyle.THIN);
+            inputStyle.setBorderLeft(BorderStyle.THIN);
+            inputStyle.setBorderRight(BorderStyle.THIN);
+
+            Row headerRow = dataSheet.createRow(0);
+            headerRow.setHeightInPoints(28);
+            String[] headers = {
+                "Mã học phần",
+                "Tên học phần",
+                "Chương trình đào tạo",
+                "Có đánh giá CLO"
+            };
+            for (int col = 0; col < headers.length; col++) {
+                Cell cell = headerRow.createCell(col);
+                cell.setCellValue(headers[col]);
+                cell.setCellStyle(col == 3 ? tealHeaderStyle : navyHeaderStyle);
+            }
+
+            // 50 blank styled input rows (rows 2..51 in Excel)
+            for (int rIdx = 1; rIdx <= 50; rIdx++) {
+                Row row = dataSheet.createRow(rIdx);
+                row.setHeightInPoints(22);
+
+                Cell cCode = row.createCell(0);
+                cCode.setBlank();
+                cCode.setCellStyle(textCenterStyle);
+
+                Cell cName = row.createCell(1);
+                cName.setBlank();
+                cName.setCellStyle(textLeftStyle);
+
+                Cell cProgram = row.createCell(2);
+                cProgram.setBlank();
+                cProgram.setCellStyle(textLeftStyle);
+
+                Cell cHasClo = row.createCell(3);
+                cHasClo.setBlank();
+                cHasClo.setCellStyle(inputStyle);
+            }
+
+            // Strict dropdown validation on Column D ("Có đánh giá CLO"), D2:D1001
+            XSSFDataValidationHelper dvHelper = new XSSFDataValidationHelper(dataSheet);
+            XSSFDataValidationConstraint dvConstraint = (XSSFDataValidationConstraint)
+                dvHelper.createExplicitListConstraint(VALID_ASSESSMENT_STATUSES);
+            CellRangeAddressList addressList = new CellRangeAddressList(1, 1000, 3, 3);
+            XSSFDataValidation validation = (XSSFDataValidation)
+                dvHelper.createValidation(dvConstraint, addressList);
+            validation.setErrorStyle(DataValidation.ErrorStyle.STOP);
+            validation.setShowErrorBox(true);
+            validation.createErrorBox("Giá trị không hợp lệ", "Cột \"Có đánh giá CLO\" chỉ chấp nhận giá trị chuẩn: \"Có\" hoặc \"Không\".");
+            validation.setShowPromptBox(true);
+            validation.createPromptBox("Chọn giá trị chuẩn", "Chỉ chọn một trong hai giá trị chuẩn: \"Có\" hoặc \"Không\".");
+            dataSheet.addValidationData(validation);
+
+            dataSheet.createFreezePane(0, 1);
+
+            // Sheet 2: Huongdan (last sheet)
+            XSSFSheet infoSheet = workbook.createSheet("Huongdan");
+            infoSheet.setColumnWidth(0, 9000);
+            infoSheet.setColumnWidth(1, 24000);
+            String[][] guideRows = {
+                {"HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG", ""},
+                {"HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.06 — TỶ LỆ HỌC PHẦN ĐƯỢC ĐÁNH GIÁ CLO ĐẦY ĐỦ", ""},
+                {"", ""},
+                {"1. THÔNG TIN CHUNG", ""},
+                {"Tên chỉ số", "T1.06 — Tỷ lệ học phần được đánh giá CLO đầy đủ (%)"},
+                {"Công thức tính", "(Số học phần có đánh giá CLO ÷ Tổng số học phần) × 100%"},
+                {"Đơn vị cung cấp dữ liệu", "Phòng Đào tạo — Nguồn: Hệ thống LMS / Đào tạo"},
+                {"Sheet dữ liệu", "Danh sach CLO Hoc phan (giữ nguyên tên sheet và dòng tiêu đề ở dòng 1)"},
+                {"2. MÔ TẢ CÁC CỘT TẠI SHEET \"Danh sach CLO Hoc phan\"", ""},
+                {"Cột A — Mã học phần", "Mã học phần theo danh mục chương trình đào tạo (ví dụ: BAS1203, INT1306)."},
+                {"Cột B — Tên học phần", "Tên đầy đủ của học phần."},
+                {"Cột C — Chương trình đào tạo", "Mã và/hoặc tên chương trình đào tạo quản lý học phần."},
+                {"Cột D — Có đánh giá CLO (*)", "Cột bắt buộc nhập (ô màu vàng): chọn giá trị chuẩn từ danh sách xổ xuống — \"Có\" (học phần có đánh giá CLO) hoặc \"Không\" (chưa đánh giá CLO). Không nhập giá trị ngoài danh sách chuẩn."},
+                {"3. LƯU Ý NHẬP LIỆU & TẢI LÊN HỆ THỐNG", ""},
+                {"Quy tắc cấu trúc", "Tệp mẫu không chứa dữ liệu mẫu — nhập danh sách học phần bắt đầu từ dòng 2. Giữ nguyên tên sheet \"Danh sach CLO Hoc phan\" và dòng tiêu đề ở dòng 1 (4 cột: Mã học phần, Tên học phần, Chương trình đào tạo, Có đánh giá CLO)."},
+                {"Giá trị chuẩn cột D", "Cột \"Có đánh giá CLO\" áp dụng kiểm tra dữ liệu bắt buộc (Data Validation) chỉ chấp nhận đúng 2 giá trị chuẩn: \"Có\" hoặc \"Không\". Các giá trị khác sẽ bị từ chối khi nhập liệu và khi tải lên hệ thống."},
+                {"Tải lên hệ thống", "Sau khi điền xong, lưu tệp .xlsx và tải lên qua nút \"Tải lên tệp đã điền\" trên modal KPI T1.06."}
+            };
+            for (int i = 0; i < guideRows.length; i++) {
+                Row r = infoSheet.createRow(i);
+                r.createCell(0).setCellValue(guideRows[i][0]);
+                if (!guideRows[i][1].isEmpty()) {
+                    r.createCell(1).setCellValue(guideRows[i][1]);
+                }
+            }
+            infoSheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 1));
+            infoSheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 1));
+            infoSheet.addMergedRegion(new CellRangeAddress(3, 3, 0, 1));
+            infoSheet.addMergedRegion(new CellRangeAddress(8, 8, 0, 1));
+            infoSheet.addMergedRegion(new CellRangeAddress(13, 13, 0, 1));
+
+            workbook.setActiveSheet(0);
+            workbook.write(baos);
+            return baos.toByteArray();
         }
     }
 
@@ -834,6 +843,7 @@ public class KpiT106Controller {
             int totalCurriculumCourses = dbCourses.size();
 
             List<Map<String, Object>> rowsToInsert = new ArrayList<>();
+            List<String> validationErrors = new ArrayList<>();
             int fullyAssessedCount = 0;
             int partiallyAssessedCount = 0;
             int unassessedCount = 0;
@@ -846,32 +856,136 @@ public class KpiT106Controller {
                 if (sheet == null) sheet = workbook.getSheetAt(0);
                 DataFormatter formatter = new DataFormatter();
 
+                int headerRowIdx = 0;
+                int colId = -1;
+                int colCode = -1;
+                int colName = -1;
+                int colProgram = -1;
+                int colHasClo = -1;
+                int colLegacyStatus = -1;
+                int colTotalClos = -1;
+                int colAssessedClos = -1;
+                int colMethod = -1;
+                int colEvaluatedBy = -1;
                 int colNotes = -1;
-                Row headerRow = sheet.getRow(0);
-                if (headerRow != null) {
-                    for (int ci = 0; ci < headerRow.getLastCellNum(); ci++) {
-                        String hVal = formatter.formatCellValue(headerRow.getCell(ci)).toLowerCase().trim();
-                        if (hVal.contains("ghi chu") || hVal.contains("ghi chú") || hVal.contains("minh chung") || hVal.contains("minh chứng")) {
-                            colNotes = ci;
+
+                for (int r = 0; r <= Math.min(5, sheet.getLastRowNum()); r++) {
+                    Row candidate = sheet.getRow(r);
+                    if (candidate == null) continue;
+                    boolean hasKeyHeader = false;
+                    for (int ci = 0; ci < candidate.getLastCellNum(); ci++) {
+                        String hAscii = stripAccentsUpper(formatter.formatCellValue(candidate.getCell(ci)));
+                        if (hAscii.contains("MA HOC PHAN") || hAscii.equals("MA HP")
+                                || hAscii.contains("CO DANH GIA CLO") || hAscii.contains("DANH GIA CLO DAY DU")) {
+                            hasKeyHeader = true;
+                            break;
                         }
+                    }
+                    if (hasKeyHeader) {
+                        headerRowIdx = r;
+                        for (int ci = 0; ci < candidate.getLastCellNum(); ci++) {
+                            String hAscii = stripAccentsUpper(formatter.formatCellValue(candidate.getCell(ci)));
+                            if (hAscii.isEmpty()) continue;
+                            if (colId < 0 && (hAscii.equals("ID HP") || hAscii.equals("ID"))) {
+                                colId = ci;
+                            } else if (colCode < 0 && (hAscii.contains("MA HOC PHAN") || hAscii.equals("MA HP"))) {
+                                colCode = ci;
+                            } else if (colName < 0 && (hAscii.contains("TEN HOC PHAN") || hAscii.equals("TEN HP"))) {
+                                colName = ci;
+                            } else if (colProgram < 0 && (hAscii.contains("CHUONG TRINH DAO TAO") || hAscii.equals("CTDT"))) {
+                                colProgram = ci;
+                            } else if (colHasClo < 0 && hAscii.contains("CO DANH GIA CLO")) {
+                                colHasClo = ci;
+                            } else if (colLegacyStatus < 0 && hAscii.contains("DANH GIA CLO")) {
+                                colLegacyStatus = ci;
+                            } else if (colTotalClos < 0 && hAscii.contains("TONG SO CLO")) {
+                                colTotalClos = ci;
+                            } else if (colAssessedClos < 0 && hAscii.contains("SO CLO DA DANH GIA")) {
+                                colAssessedClos = ci;
+                            } else if (colMethod < 0 && hAscii.contains("HINH THUC DANH GIA")) {
+                                colMethod = ci;
+                            } else if (colEvaluatedBy < 0 && (hAscii.contains("GIANG VIEN") || hAscii.contains("BO MON"))) {
+                                colEvaluatedBy = ci;
+                            } else if (colNotes < 0 && (hAscii.contains("GHI CHU") || hAscii.contains("MINH CHUNG"))) {
+                                colNotes = ci;
+                            }
+                        }
+                        break;
                     }
                 }
 
-                for (int rowIdx = 1; rowIdx <= sheet.getLastRowNum(); rowIdx++) {
+                // Backward-compatible fallback for legacy 10-column sheets without recognized headers
+                if (colCode < 0 && colName < 0 && colHasClo < 0 && colLegacyStatus < 0) {
+                    colId = 0;
+                    colCode = 1;
+                    colName = 2;
+                    colLegacyStatus = 5;
+                    colTotalClos = 6;
+                    colAssessedClos = 7;
+                    colMethod = 8;
+                    colEvaluatedBy = 9;
+                }
+
+                boolean strictHasCloMode = colHasClo >= 0;
+
+                for (int rowIdx = headerRowIdx + 1; rowIdx <= sheet.getLastRowNum(); rowIdx++) {
                     Row row = sheet.getRow(rowIdx);
                     if (row == null) continue;
 
-                    String rawId           = formatter.formatCellValue(row.getCell(0)).trim();
-                    String courseCode      = formatter.formatCellValue(row.getCell(1)).trim();
-                    String courseName      = formatter.formatCellValue(row.getCell(2)).trim();
-                    String rawStatus       = formatter.formatCellValue(row.getCell(5)).trim();
-                    String rawTotalClos    = formatter.formatCellValue(row.getCell(6)).trim();
-                    String rawAssessedClos = formatter.formatCellValue(row.getCell(7)).trim();
-                    String method          = formatter.formatCellValue(row.getCell(8)).trim();
-                    String evaluatedBy     = formatter.formatCellValue(row.getCell(9)).trim();
+                    String rawId           = colId >= 0 ? formatter.formatCellValue(row.getCell(colId)).trim() : "";
+                    String courseCode      = colCode >= 0 ? formatter.formatCellValue(row.getCell(colCode)).trim() : "";
+                    String courseName      = colName >= 0 ? formatter.formatCellValue(row.getCell(colName)).trim() : "";
+                    String rawProgram      = colProgram >= 0 ? formatter.formatCellValue(row.getCell(colProgram)).trim() : "";
+                    String rawStatus       = strictHasCloMode
+                            ? formatter.formatCellValue(row.getCell(colHasClo)).trim()
+                            : (colLegacyStatus >= 0 ? formatter.formatCellValue(row.getCell(colLegacyStatus)).trim() : "");
+                    String rawTotalClos    = colTotalClos >= 0 ? formatter.formatCellValue(row.getCell(colTotalClos)).trim() : "";
+                    String rawAssessedClos = colAssessedClos >= 0 ? formatter.formatCellValue(row.getCell(colAssessedClos)).trim() : "";
+                    String method          = colMethod >= 0 ? formatter.formatCellValue(row.getCell(colMethod)).trim() : "";
+                    String evaluatedBy     = colEvaluatedBy >= 0 ? formatter.formatCellValue(row.getCell(colEvaluatedBy)).trim() : "";
                     String notes           = colNotes >= 0 ? formatter.formatCellValue(row.getCell(colNotes)).trim() : "";
 
-                    if (rawId.isEmpty() && courseCode.isEmpty() && courseName.isEmpty()) continue;
+                    if (rawId.isEmpty() && courseCode.isEmpty() && courseName.isEmpty()
+                            && rawProgram.isEmpty() && rawStatus.isEmpty()) {
+                        continue;
+                    }
+
+                    boolean isFullyAssessed = false;
+                    Integer totalClos = null;
+                    Integer assessedClos = null;
+
+                    if (strictHasCloMode) {
+                        String stAscii = stripAccentsUpper(rawStatus);
+                        if ("CO".equals(stAscii)) {
+                            isFullyAssessed = true;
+                        } else if ("KHONG".equals(stAscii)) {
+                            isFullyAssessed = false;
+                        } else {
+                            int excelRow = rowIdx + 1;
+                            if (rawStatus.isEmpty()) {
+                                validationErrors.add("Dòng " + excelRow + ": Thiếu giá trị ở cột \"Có đánh giá CLO\". Vui lòng chọn \"Có\" hoặc \"Không\".");
+                            } else {
+                                validationErrors.add("Dòng " + excelRow + ": Giá trị \"" + rawStatus
+                                        + "\" ở cột \"Có đánh giá CLO\" không hợp lệ. Chỉ chấp nhận \"Có\" hoặc \"Không\".");
+                            }
+                            continue;
+                        }
+                    } else {
+                        if (!rawTotalClos.isEmpty()) {
+                            try { totalClos = Integer.parseInt(rawTotalClos); } catch (NumberFormatException ignored) {}
+                        }
+                        if (!rawAssessedClos.isEmpty()) {
+                            try { assessedClos = Integer.parseInt(rawAssessedClos); } catch (NumberFormatException ignored) {}
+                        }
+
+                        String stUpper = rawStatus.toUpperCase();
+                        if (stUpper.contains("DAY DU") || stUpper.contains("ĐẦY ĐỦ") || stUpper.contains("YES") ||
+                            stUpper.contains("DAT") || stUpper.contains("ĐẠT") || stUpper.equals("1") || stUpper.equals("TRUE")) {
+                            isFullyAssessed = true;
+                        } else if (totalClos != null && assessedClos != null && totalClos > 0 && assessedClos >= totalClos) {
+                            isFullyAssessed = true;
+                        }
+                    }
 
                     Long resolvedCourseId = null;
                     if (!rawId.isEmpty()) {
@@ -892,24 +1006,6 @@ public class KpiT106Controller {
                         if (!matched.isEmpty()) resolvedCourseId = matched.get(0);
                     }
                     if (resolvedCourseId == null) continue;
-
-                    Integer totalClos = null;
-                    if (!rawTotalClos.isEmpty()) {
-                        try { totalClos = Integer.parseInt(rawTotalClos); } catch (NumberFormatException ignored) {}
-                    }
-                    Integer assessedClos = null;
-                    if (!rawAssessedClos.isEmpty()) {
-                        try { assessedClos = Integer.parseInt(rawAssessedClos); } catch (NumberFormatException ignored) {}
-                    }
-
-                    boolean isFullyAssessed = false;
-                    String stUpper = rawStatus.toUpperCase();
-                    if (stUpper.contains("DAY DU") || stUpper.contains("ĐẦY ĐỦ") || stUpper.contains("YES") ||
-                        stUpper.contains("DAT") || stUpper.contains("ĐẠT") || stUpper.equals("1") || stUpper.equals("TRUE")) {
-                        isFullyAssessed = true;
-                    } else if (totalClos != null && assessedClos != null && totalClos > 0 && assessedClos >= totalClos) {
-                        isFullyAssessed = true;
-                    }
 
                     if (isFullyAssessed) fullyAssessedCount++;
                     else if (assessedClos != null && assessedClos > 0) partiallyAssessedCount++;
@@ -941,6 +1037,13 @@ public class KpiT106Controller {
                         previewRows.put(pr);
                     }
                 }
+            }
+
+            if (!validationErrors.isEmpty()) {
+                result.put("status", "ERROR");
+                result.put("message", String.join(" ", validationErrors));
+                result.put("errors", new JSONArray(validationErrors));
+                return ResponseEntity.badRequest().body(result.toString());
             }
 
             if (batchLedgerService != null) {

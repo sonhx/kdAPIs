@@ -1,8 +1,15 @@
 package com.surveys;
 
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.security.MessageDigest;
 
 import org.json.JSONArray;
@@ -13,6 +20,7 @@ import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -50,6 +58,20 @@ public class SurveySyncScheduler {
 
     @Value("${slink.survey.sync.enabled:true}")
     private boolean surveySyncEnabled;
+
+    @Value("${slink.survey.details-sync.page-size:200}")
+    private int detailsSyncPageSize = 200;
+
+    @Value("${slink.survey.details-sync.ended-lookback-days:7}")
+    private int endedLookbackDays = 7;
+
+    @Value("${slink.survey.details-sync.no-campaign-lookback-days:14}")
+    private int noCampaignLookbackDays = 14;
+
+    @Value("${slink.survey.details-sync.page-delay-ms:50}")
+    private long detailsSyncPageDelayMs = 50L;
+
+    private static final int DB_BATCH_SIZE = 100;
 
     // Helper method to generate globally unique IDs for shared blocks/questions
     private String generateUniqueId(String surveyId, String originalId) {
@@ -461,16 +483,66 @@ public class SurveySyncScheduler {
 
     private void doSyncOngoingSurveyDetailsInternal() throws Exception {
         System.out.println("Starting Slink Survey Details Sync...");
-        List<String> activeSurveyIds = jdbcTemplate.queryForList("SELECT id FROM surveys WHERE is_active = 1", String.class);
-        for (String surveyId : activeSurveyIds) {
-            syncSurveyDetailsById(surveyId);
+        int safeEndedLookback = Math.max(1, endedLookbackDays);
+        int safeNoCampaignLookback = Math.max(1, noCampaignLookbackDays);
+
+        String eligibleSql =
+            "SELECT s.id, " +
+            "       MAX(CASE " +
+            "           WHEN sc.id IS NOT NULL " +
+            "                AND sc.is_active = 1 " +
+            "                AND (sc.start_time IS NULL OR sc.start_time <= GETDATE()) " +
+            "                AND (sc.end_time IS NULL OR sc.end_time >= GETDATE()) " +
+            "           THEN 1 ELSE 0 " +
+            "       END) AS has_open_campaign, " +
+            "       MAX(CASE WHEN sc.id IS NOT NULL THEN 1 ELSE 0 END) AS has_campaigns " +
+            "FROM dbo.surveys s " +
+            "LEFT JOIN dbo.survey_campaigns sc ON sc.survey_id = s.id " +
+            "WHERE ISNULL(s.input_method, '') NOT IN ('MANUAL_EXCEL', 'EXCEL', 'EXCEL_SUMMARY') " +
+            "  AND ( " +
+            "      (sc.id IS NOT NULL " +
+            "       AND (sc.start_time IS NULL OR sc.start_time <= GETDATE()) " +
+            "       AND ( " +
+            "           (sc.is_active = 1 AND (sc.end_time IS NULL OR sc.end_time >= DATEADD(DAY, -?, GETDATE()))) " +
+            "           OR (sc.end_time IS NOT NULL AND sc.end_time >= DATEADD(DAY, -?, GETDATE()) AND sc.end_time <= GETDATE()) " +
+            "       )) " +
+            "      OR (sc.id IS NULL " +
+            "          AND s.is_active = 1 " +
+            "          AND (s.updated_at IS NULL OR s.updated_at >= DATEADD(DAY, -?, GETDATE()))) " +
+            "  ) " +
+            "GROUP BY s.id";
+
+        List<Map<String, Object>> eligibleSurveys = jdbcTemplate.queryForList(
+            eligibleSql, safeEndedLookback, safeEndedLookback, safeNoCampaignLookback
+        );
+        System.out.println("Found " + eligibleSurveys.size() + " eligible S-Link survey(s) to sync.");
+
+        for (Map<String, Object> row : eligibleSurveys) {
+            String surveyId = (String) row.get("id");
+            if (surveyId == null || surveyId.isBlank()) continue;
+            boolean hasCampaigns = row.get("has_campaigns") instanceof Number
+                && ((Number) row.get("has_campaigns")).intValue() == 1;
+            boolean hasOpenCampaign = row.get("has_open_campaign") instanceof Number
+                && ((Number) row.get("has_open_campaign")).intValue() == 1;
+            boolean allowClosedFastSkip = hasCampaigns && !hasOpenCampaign;
+            syncSurveyDetailsById(surveyId, allowClosedFastSkip);
         }
         System.out.println("Slink Survey Details Sync Completed successfully.");
     }
 
     public int syncSurveyDetailsById(String surveyId) {
+        return syncSurveyDetailsById(surveyId, false);
+    }
+
+    public int syncSurveyDetailsById(String surveyId, boolean allowClosedFastSkip) {
         System.out.println("Starting Slink Survey Details Sync for survey " + surveyId + "...");
-        int totalSaved = 0;
+        int totalSeen = 0;
+        int insertedCount = 0;
+        int updatedCount = 0;
+        int skippedCount = 0;
+        int remoteTotal = 0;
+        boolean earlyStopped = false;
+
         try {
             String cleanApiKey = slinkApiKey != null ? slinkApiKey.replace("\"", "").trim() : "";
             HttpHeaders headers = new HttpHeaders();
@@ -478,8 +550,11 @@ public class SurveySyncScheduler {
             HttpEntity<String> entity = new HttpEntity<>(headers);
 
             int page = 1;
-            int limit = 100;
+            int limit = Math.max(1, detailsSyncPageSize);
             boolean hasMore = true;
+
+            Map<String, Timestamp> existingUpdatedAt = null;
+            Map<String, String> questionTypes = null;
 
             while (hasMore) {
                 String url = "https://gw.aisoftech.vn/ptit/slink/internal/cau-tra-loi-khao-sat/khao-sat/" + surveyId + "/page?page=" + page + "&limit=" + limit;
@@ -487,168 +562,324 @@ public class SurveySyncScheduler {
                     ResponseEntity<byte[]> response = restTemplate.exchange(url, HttpMethod.GET, entity, byte[].class);
                     String responseBody = response.getBody() != null ? new String(response.getBody(), java.nio.charset.StandardCharsets.UTF_8) : "{}";
                     JSONObject jRes = new JSONObject(responseBody);
-                    if (jRes.has("success") && jRes.getBoolean("success")) {
-                        JSONObject data = jRes.getJSONObject("data");
-                        JSONArray items = data.getJSONArray("result");
-
-                        if (items.length() == 0) {
-                            hasMore = false;
-                            break;
-                        }
-
-                        for (int i = 0; i < items.length(); i++) {
-                            updateSurveyResponse(items.getJSONObject(i));
-                            totalSaved++;
-                        }
-
-                        int total = data.getInt("total");
-                        if (page * limit >= total) {
-                            hasMore = false;
-                        } else {
-                            page++;
-                        }
-                    } else {
+                    if (!jRes.has("success") || !jRes.getBoolean("success")) {
                         hasMore = false;
+                        break;
                     }
-                } catch (Exception ex) {
-                    System.out.println("Error syncing details for survey " + surveyId + ": " + ex.getMessage());
-                    hasMore = false;
-                    if (ex.getMessage() != null && ex.getMessage().contains("Fatal database connection error") || 
-                        ex instanceof org.springframework.transaction.CannotCreateTransactionException || 
-                        ex instanceof org.springframework.jdbc.CannotGetJdbcConnectionException ||
-                        (ex.getCause() != null && ex.getCause().getMessage() != null && ex.getCause().getMessage().contains("closed"))) {
-                        throw ex;
+
+                    JSONObject data = jRes.getJSONObject("data");
+                    JSONArray items = data.getJSONArray("result");
+                    int total = data.optInt("total", items.length());
+                    if (page == 1) {
+                        remoteTotal = total;
                     }
-                }
-            }
-            System.out.println("Slink Survey Details Sync for survey " + surveyId + " completed. Total responses: " + totalSaved);
-        } catch (Exception e) {
-            System.out.println("Error in syncSurveyDetailsById: " + e.getMessage());
-            e.printStackTrace();
-        }
-        return totalSaved;
-    }
 
-    private void updateSurveyResponse(JSONObject res) {
-        try {
-            String id = res.getString("_id");
-            String surveyId = res.getString("idKhaoSat");
-            String hoTen = res.optString("hoTen", null);
-            String userCode = res.optString("userCode", null);
-            if (userCode == null || userCode.trim().isEmpty()) {
-                userCode = res.optString("userId", null);
-            }
-            String role = res.optString("vaiTro", null);
-            String classCode = res.optString("maLop", null);
-            String campaignId = res.optString("idDot", null);
-
-            boolean answered = res.optBoolean("answered", false);
-            if (!answered) {
-                if (res.optBoolean("saved", false)) {
-                    answered = true;
-                } else if (res.has("danhSachTraLoi") && !res.isNull("danhSachTraLoi")) {
-                    JSONArray dArray = res.optJSONArray("danhSachTraLoi");
-                    if (dArray != null && dArray.length() > 0) {
-                        answered = true;
+                    if (page == 1 && (total == 0 || items.length() == 0)) {
+                        System.out.println("Slink Survey Details Sync for survey " + surveyId + ": remote total=0, skipping DB queries.");
+                        return 0;
                     }
-                }
-            }
 
-            Timestamp startedAt = parseDate(res.optString("startedAt"));
-            Timestamp createdAt = parseDate(res.optString("createdAt"));
-            Timestamp updatedAt = parseDate(res.optString("updatedAt"));
+                    if (items.length() == 0) {
+                        hasMore = false;
+                        break;
+                    }
 
-            final String finalId = id;
-            final String finalSurveyId = surveyId;
-            final String finalUserCode = userCode;
-            final String finalHoTen = hoTen;
-            final String finalRole = role;
-            final String finalClassCode = classCode;
-            final String finalCampaignId = campaignId;
-            final boolean finalAnswered = answered;
-            final Timestamp finalStartedAt = startedAt;
-            final Timestamp finalCreatedAt = createdAt;
-            final Timestamp finalUpdatedAt = updatedAt;
+                    if (existingUpdatedAt == null) {
+                        existingUpdatedAt = loadExistingResponseUpdatedAt(surveyId);
+                    }
 
-            Timestamp dbUpdatedAt = null;
-            boolean exists = false;
-            try {
-                dbUpdatedAt = jdbcTemplate.queryForObject("SELECT updated_at FROM survey_responses WHERE id = CAST(? AS VARCHAR(100))", Timestamp.class, finalId);
-                exists = true;
-            } catch (EmptyResultDataAccessException e) {
-                // Not found
-            }
+                    List<ParsedSurveyResponse> toInsert = new ArrayList<>();
+                    List<ParsedSurveyResponse> toUpdate = new ArrayList<>();
+                    Set<String> seenIdsOnPage = new HashSet<>();
 
-            final Timestamp finalDbUpdatedAt = dbUpdatedAt;
-            final boolean finalExists = exists;
+                    for (int i = 0; i < items.length(); i++) {
+                        ParsedSurveyResponse parsed = parseSurveyResponse(items.getJSONObject(i));
+                        totalSeen++;
+                        if (!seenIdsOnPage.add(parsed.id)) {
+                            skippedCount++;
+                            continue;
+                        }
+                        if (!existingUpdatedAt.containsKey(parsed.id)) {
+                            toInsert.add(parsed);
+                        } else {
+                            Timestamp dbUpdatedAt = existingUpdatedAt.get(parsed.id);
+                            if (dbUpdatedAt == null || (parsed.updatedAt != null && parsed.updatedAt.after(dbUpdatedAt))) {
+                                toUpdate.add(parsed);
+                            } else {
+                                skippedCount++;
+                            }
+                        }
+                    }
 
-            // Wrap ALL write operations in a single TransactionTemplate so they share ONE
-            // connection that is returned to the pool when the lambda exits, preventing the
-            // HikariCP connection leak that was triggered on the scheduling-1 thread.
-            TransactionTemplate transactionTemplate = new TransactionTemplate(transactionManager);
-            transactionTemplate.executeWithoutResult(status -> {
-                if (finalExists) {
-                    if (finalDbUpdatedAt == null || (finalUpdatedAt != null && finalUpdatedAt.after(finalDbUpdatedAt))) {
-                        String updateSql = "UPDATE survey_responses SET is_answered=?, updated_at=?, campaign_id=COALESCE(?, campaign_id) WHERE id=CAST(? AS VARCHAR(100))";
-                        jdbcTemplate.update(connection -> {
-                            java.sql.PreparedStatement ps = connection.prepareStatement(updateSql);
-                            ps.setBoolean(1, finalAnswered);
-                            ps.setTimestamp(2, finalUpdatedAt);
-                            ps.setString(3, finalCampaignId);
-                            ps.setString(4, finalId);
-                            return ps;
+                    if (page == 1 && allowClosedFastSkip && toInsert.isEmpty() && toUpdate.isEmpty()
+                            && remoteTotal > 0 && existingUpdatedAt.size() == remoteTotal) {
+                        System.out.println("Slink Survey Details Sync for closed survey " + surveyId + ": already fully synced (" + remoteTotal + " responses), stopping at page 1.");
+                        earlyStopped = true;
+                        hasMore = false;
+                        break;
+                    }
+
+                    if (!toInsert.isEmpty() || !toUpdate.isEmpty()) {
+                        if (questionTypes == null) {
+                            questionTypes = loadQuestionTypes(surveyId);
+                        }
+
+                        final Map<String, String> finalQuestionTypes = questionTypes;
+                        TransactionTemplate transactionTemplate = new TransactionTemplate(transactionManager);
+                        transactionTemplate.executeWithoutResult(status -> {
+                            batchInsertResponses(toInsert);
+                            batchUpdateResponses(toUpdate);
+                            batchDeleteAnswersForResponses(toUpdate);
+
+                            List<Object[]> allAnswers = new ArrayList<>();
+                            for (ParsedSurveyResponse r : toInsert) {
+                                collectAnswerParams(surveyId, r.id, r.answers, finalQuestionTypes, allAnswers);
+                            }
+                            for (ParsedSurveyResponse r : toUpdate) {
+                                collectAnswerParams(surveyId, r.id, r.answers, finalQuestionTypes, allAnswers);
+                            }
+                            batchInsertAnswers(allAnswers);
                         });
 
-                        jdbcTemplate.update("DELETE FROM survey_response_answers WHERE response_id = CAST(? AS VARCHAR(100))", finalId);
-                        insertAnswers(finalSurveyId, finalId, res.optJSONArray("danhSachTraLoi"));
+                        for (ParsedSurveyResponse r : toInsert) {
+                            existingUpdatedAt.put(r.id, r.updatedAt);
+                        }
+                        for (ParsedSurveyResponse r : toUpdate) {
+                            existingUpdatedAt.put(r.id, r.updatedAt);
+                        }
+                        insertedCount += toInsert.size();
+                        updatedCount += toUpdate.size();
                     }
-                } else {
-                    String insertSql = "INSERT INTO survey_responses (id, survey_id, user_code, full_name, role, class_code, is_answered, started_at, created_at, updated_at, campaign_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-                    jdbcTemplate.update(connection -> {
-                        java.sql.PreparedStatement ps = connection.prepareStatement(insertSql);
-                        ps.setString(1, finalId);
-                        ps.setString(2, finalSurveyId);
-                        ps.setString(3, finalUserCode);
-                        ps.setNString(4, finalHoTen);
-                        ps.setNString(5, finalRole);
-                        ps.setString(6, finalClassCode);
-                        ps.setBoolean(7, finalAnswered);
-                        ps.setTimestamp(8, finalStartedAt);
-                        ps.setTimestamp(9, finalCreatedAt);
-                        ps.setTimestamp(10, finalUpdatedAt);
-                        ps.setString(11, finalCampaignId);
-                        return ps;
-                    });
 
-                    insertAnswers(finalSurveyId, finalId, res.optJSONArray("danhSachTraLoi"));
+                    if (page * limit >= total) {
+                        hasMore = false;
+                    } else {
+                        page++;
+                        if (detailsSyncPageDelayMs > 0) {
+                            try {
+                                Thread.sleep(detailsSyncPageDelayMs);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                hasMore = false;
+                            }
+                        }
+                    }
+                } catch (Exception ex) {
+                    if (isFatalDbConnectionError(ex)) {
+                        throw new RuntimeException("Fatal database connection error during survey sync", ex);
+                    }
+                    System.out.println("Error syncing details for survey " + surveyId + ": " + ex.getMessage());
+                    hasMore = false;
                 }
-            });
-        } catch (Exception e) {
-            System.out.println("Error updating survey response " + res.optString("_id") + ": " + e.getMessage());
-            e.printStackTrace();
-            if (e instanceof org.springframework.transaction.CannotCreateTransactionException || 
-                e instanceof org.springframework.jdbc.CannotGetJdbcConnectionException ||
-                (e.getCause() != null && e.getCause().getMessage() != null && e.getCause().getMessage().contains("closed"))) {
-                throw new RuntimeException("Fatal database connection error during survey sync", e);
             }
+
+            int resultCount = earlyStopped ? remoteTotal : totalSeen;
+            System.out.println("Slink Survey Details Sync for survey " + surveyId + " completed. "
+                + "fetched=" + totalSeen + ", inserted=" + insertedCount + ", updated=" + updatedCount
+                + ", skipped=" + skippedCount + ", earlyStopped=" + earlyStopped);
+            return resultCount;
+        } catch (Exception e) {
+            if (isFatalDbConnectionError(e)) {
+                throw (e instanceof RuntimeException) ? (RuntimeException) e : new RuntimeException("Fatal database connection error during survey sync", e);
+            }
+            System.out.println("Error in syncSurveyDetailsById: " + e.getMessage());
+            e.printStackTrace();
+            return earlyStopped ? remoteTotal : totalSeen;
         }
     }
 
-    private void insertAnswers(String surveyId, String responseId, JSONArray answers) {
-        if (answers == null || answers.length() == 0) return;
-        
-        java.util.Map<String, String> qTypes = new java.util.HashMap<>();
+    private boolean isFatalDbConnectionError(Throwable ex) {
+        if (ex == null) return false;
+        if (ex instanceof org.springframework.transaction.CannotCreateTransactionException
+                || ex instanceof org.springframework.jdbc.CannotGetJdbcConnectionException) {
+            return true;
+        }
+        String msg = ex.getMessage();
+        if (msg != null && msg.contains("Fatal database connection error")) {
+            return true;
+        }
+        Throwable cause = ex.getCause();
+        while (cause != null) {
+            if (cause instanceof org.springframework.transaction.CannotCreateTransactionException
+                    || cause instanceof org.springframework.jdbc.CannotGetJdbcConnectionException) {
+                return true;
+            }
+            String causeMsg = cause.getMessage();
+            if (causeMsg != null && causeMsg.contains("closed")) {
+                return true;
+            }
+            cause = cause.getCause();
+        }
+        return false;
+    }
+
+    private static final class ParsedSurveyResponse {
+        final String id;
+        final String surveyId;
+        final String userCode;
+        final String fullName;
+        final String role;
+        final String classCode;
+        final String campaignId;
+        final boolean answered;
+        final Timestamp startedAt;
+        final Timestamp createdAt;
+        final Timestamp updatedAt;
+        final JSONArray answers;
+
+        ParsedSurveyResponse(String id, String surveyId, String userCode, String fullName, String role,
+                             String classCode, String campaignId, boolean answered,
+                             Timestamp startedAt, Timestamp createdAt, Timestamp updatedAt, JSONArray answers) {
+            this.id = id;
+            this.surveyId = surveyId;
+            this.userCode = userCode;
+            this.fullName = fullName;
+            this.role = role;
+            this.classCode = classCode;
+            this.campaignId = campaignId;
+            this.answered = answered;
+            this.startedAt = startedAt;
+            this.createdAt = createdAt;
+            this.updatedAt = updatedAt;
+            this.answers = answers;
+        }
+    }
+
+    private ParsedSurveyResponse parseSurveyResponse(JSONObject res) {
+        String id = res.getString("_id");
+        String surveyId = res.getString("idKhaoSat");
+        String hoTen = res.optString("hoTen", null);
+        String userCode = res.optString("userCode", null);
+        if (userCode == null || userCode.trim().isEmpty()) {
+            userCode = res.optString("userId", null);
+        }
+        String role = res.optString("vaiTro", null);
+        String classCode = res.optString("maLop", null);
+        String campaignId = res.optString("idDot", null);
+
+        boolean answered = res.optBoolean("answered", false);
+        JSONArray answers = res.optJSONArray("danhSachTraLoi");
+        if (!answered) {
+            if (res.optBoolean("saved", false)) {
+                answered = true;
+            } else if (answers != null && answers.length() > 0) {
+                answered = true;
+            }
+        }
+
+        Timestamp startedAt = parseDate(res.optString("startedAt"));
+        Timestamp createdAt = parseDate(res.optString("createdAt"));
+        Timestamp updatedAt = parseDate(res.optString("updatedAt"));
+
+        return new ParsedSurveyResponse(id, surveyId, userCode, hoTen, role, classCode, campaignId,
+                answered, startedAt, createdAt, updatedAt, answers);
+    }
+
+    private Map<String, Timestamp> loadExistingResponseUpdatedAt(String surveyId) {
+        Map<String, Timestamp> map = new HashMap<>();
+        jdbcTemplate.query(
+            "SELECT id, updated_at FROM dbo.survey_responses WHERE survey_id = ?",
+            rs -> {
+                map.put(rs.getString("id"), rs.getTimestamp("updated_at"));
+            },
+            surveyId
+        );
+        return map;
+    }
+
+    private Map<String, String> loadQuestionTypes(String surveyId) {
+        Map<String, String> qTypes = new HashMap<>();
         try {
-            List<java.util.Map<String, Object>> rows = jdbcTemplate.queryForList(
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "SELECT q.id, q.question_type FROM survey_questions q JOIN survey_blocks b ON q.block_id = b.id WHERE b.survey_id = ?",
                 surveyId
             );
-            for (java.util.Map<String, Object> r : rows) {
+            for (Map<String, Object> r : rows) {
                 qTypes.put((String) r.get("id"), (String) r.get("question_type"));
             }
         } catch (Exception ignored) {}
+        return qTypes;
+    }
 
-        List<Object[]> batchParams = new java.util.ArrayList<>();
+    private void batchInsertResponses(List<ParsedSurveyResponse> toInsert) {
+        if (toInsert.isEmpty()) return;
+        String insertSql = "INSERT INTO survey_responses (id, survey_id, user_code, full_name, role, class_code, is_answered, started_at, created_at, updated_at, campaign_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        for (int start = 0; start < toInsert.size(); start += DB_BATCH_SIZE) {
+            int end = Math.min(start + DB_BATCH_SIZE, toInsert.size());
+            List<ParsedSurveyResponse> chunk = toInsert.subList(start, end);
+            jdbcTemplate.batchUpdate(insertSql, new BatchPreparedStatementSetter() {
+                @Override
+                public void setValues(PreparedStatement ps, int i) throws SQLException {
+                    ParsedSurveyResponse r = chunk.get(i);
+                    ps.setString(1, r.id);
+                    ps.setString(2, r.surveyId);
+                    ps.setString(3, r.userCode);
+                    ps.setNString(4, r.fullName);
+                    ps.setNString(5, r.role);
+                    ps.setString(6, r.classCode);
+                    ps.setBoolean(7, r.answered);
+                    ps.setTimestamp(8, r.startedAt);
+                    ps.setTimestamp(9, r.createdAt);
+                    ps.setTimestamp(10, r.updatedAt);
+                    ps.setString(11, r.campaignId);
+                }
+
+                @Override
+                public int getBatchSize() {
+                    return chunk.size();
+                }
+            });
+        }
+    }
+
+    private void batchUpdateResponses(List<ParsedSurveyResponse> toUpdate) {
+        if (toUpdate.isEmpty()) return;
+        String updateSql = "UPDATE survey_responses SET is_answered=?, updated_at=?, campaign_id=COALESCE(?, campaign_id) WHERE id=CAST(? AS VARCHAR(100))";
+        for (int start = 0; start < toUpdate.size(); start += DB_BATCH_SIZE) {
+            int end = Math.min(start + DB_BATCH_SIZE, toUpdate.size());
+            List<ParsedSurveyResponse> chunk = toUpdate.subList(start, end);
+            jdbcTemplate.batchUpdate(updateSql, new BatchPreparedStatementSetter() {
+                @Override
+                public void setValues(PreparedStatement ps, int i) throws SQLException {
+                    ParsedSurveyResponse r = chunk.get(i);
+                    ps.setBoolean(1, r.answered);
+                    ps.setTimestamp(2, r.updatedAt);
+                    ps.setString(3, r.campaignId);
+                    ps.setString(4, r.id);
+                }
+
+                @Override
+                public int getBatchSize() {
+                    return chunk.size();
+                }
+            });
+        }
+    }
+
+    private void batchDeleteAnswersForResponses(List<ParsedSurveyResponse> toUpdate) {
+        if (toUpdate.isEmpty()) return;
+        String deleteSql = "DELETE FROM survey_response_answers WHERE response_id = CAST(? AS VARCHAR(100))";
+        for (int start = 0; start < toUpdate.size(); start += DB_BATCH_SIZE) {
+            int end = Math.min(start + DB_BATCH_SIZE, toUpdate.size());
+            List<ParsedSurveyResponse> chunk = toUpdate.subList(start, end);
+            jdbcTemplate.batchUpdate(deleteSql, new BatchPreparedStatementSetter() {
+                @Override
+                public void setValues(PreparedStatement ps, int i) throws SQLException {
+                    ps.setString(1, chunk.get(i).id);
+                }
+
+                @Override
+                public int getBatchSize() {
+                    return chunk.size();
+                }
+            });
+        }
+    }
+
+    private void collectAnswerParams(String surveyId, String responseId, JSONArray answers,
+                                     Map<String, String> qTypes, List<Object[]> batchParams) {
+        if (answers == null || answers.length() == 0) return;
+
         for (int i = 0; i < answers.length(); i++) {
             JSONObject ans = answers.getJSONObject(i);
             String ansId = ans.optString("_id", java.util.UUID.randomUUID().toString());
@@ -656,10 +887,10 @@ public class SurveySyncScheduler {
             String qId = generateUniqueId(surveyId, originalQId);
             String traLoiKhac = ans.optString("traLoiKhac", null);
             String traLoiText = ans.optString("traLoiText", null);
-            
+
             JSONArray listLuaChon = ans.optJSONArray("listLuaChon");
             JSONArray listLuaChonBang = ans.optJSONArray("listLuaChonBang");
-            
+
             String qType = qTypes.get(qId);
             boolean isTextType = "Text".equalsIgnoreCase(qType) || "Paragraph".equalsIgnoreCase(qType);
 
@@ -675,12 +906,18 @@ public class SurveySyncScheduler {
             if (traLoiKhac == null && traLoiText != null && !traLoiText.trim().isEmpty()) {
                 traLoiKhac = traLoiText.trim();
             }
-            
+
             batchParams.add(new Object[]{ansId, responseId, qId, choicesStr, traLoiKhac});
         }
+    }
 
+    private void batchInsertAnswers(List<Object[]> batchParams) {
+        if (batchParams.isEmpty()) return;
         String sql = "INSERT INTO survey_response_answers (id, response_id, question_id, choices, other_answer) VALUES (?, ?, ?, ?, ?)";
-        jdbcTemplate.batchUpdate(sql, batchParams);
+        for (int start = 0; start < batchParams.size(); start += DB_BATCH_SIZE) {
+            int end = Math.min(start + DB_BATCH_SIZE, batchParams.size());
+            jdbcTemplate.batchUpdate(sql, batchParams.subList(start, end));
+        }
     }
 
     private void updateSurveyCampaigns(String surveyId) {

@@ -70,6 +70,8 @@ class KpiBatchLedgerTest {
                 KpiBatchPolicyRegistry.getPolicy("N3.01", "DEPT_LONG"));
         assertEquals(KpiBatchPolicyRegistry.AccumulationPolicy.ADDITIVE_RATIO,
                 KpiBatchPolicyRegistry.getPolicy("K6.03", "ADMIN_SHORT"));
+        assertEquals(KpiBatchPolicyRegistry.AccumulationPolicy.ADDITIVE_RATIO,
+                KpiBatchPolicyRegistry.getPolicy("K6.05", "DEPT_LONG"));
         assertEquals(KpiBatchPolicyRegistry.AccumulationPolicy.ADDITIVE_AVG_RATIO,
                 KpiBatchPolicyRegistry.getPolicy("G2.05", "ADMIN_SHORT"));
         assertEquals(KpiBatchPolicyRegistry.AccumulationPolicy.WEIGHTED_SCORE,

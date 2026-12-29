@@ -597,16 +597,11 @@ public class KpiG204Controller {
                 }
             }
 
-            String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
-            };
-            for (String p : possiblePaths) {
-                File f = new File(p);
-                if (f.exists() && f.canRead()) {
-                    byte[] data = Files.readAllBytes(Paths.get(p));
-                    return buildXlsxDownloadResponse(data);
-                }
+            byte[] canonicalLong = KpiTemplateProfileHelper.loadCanonicalTemplate(
+                TEMPLATE_FILENAME, KpiTemplateProfileHelper.PROFILE_LONG, null
+            );
+            if (canonicalLong != null) {
+                return buildXlsxDownloadResponse(canonicalLong);
             }
             byte[] fallback = buildDynamicWorkbook(extractSchoolYear(normalizePeriod(period)), Collections.emptyList());
             return buildXlsxDownloadResponse(fallback);
@@ -624,120 +619,242 @@ public class KpiG204Controller {
         return ResponseEntity.ok().headers(headers).body(data);
     }
 
+    private XSSFColor rgb(int r, int g, int b) {
+        return new XSSFColor(new byte[]{(byte) r, (byte) g, (byte) b}, null);
+    }
+
+    private void applyThinSlateBorder(XSSFCellStyle style, XSSFColor borderColor) {
+        style.setBorderTop(BorderStyle.THIN);
+        style.setBorderBottom(BorderStyle.THIN);
+        style.setBorderLeft(BorderStyle.THIN);
+        style.setBorderRight(BorderStyle.THIN);
+        style.setTopBorderColor(borderColor);
+        style.setBottomBorderColor(borderColor);
+        style.setLeftBorderColor(borderColor);
+        style.setRightBorderColor(borderColor);
+    }
+
     private byte[] buildDynamicWorkbook(String schoolYear, List<Map<String, Object>> scopeOrgs) throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            // Shared PTIT QA-IMS theme palette (matches scripts/lib/excelTemplateTheme.cjs)
+            XSSFColor navy = rgb(0x1E, 0x3A, 0x8A);
+            XSSFColor teal = rgb(0x0F, 0x76, 0x6E);
+            XSSFColor titleBg = rgb(0xEF, 0xF6, 0xFF);
+            XSSFColor sectionBg = rgb(0xDB, 0xEA, 0xFE);
+            XSSFColor inputBg = rgb(0xFE, 0xF9, 0xC3);
+            XSSFColor zebraBg = rgb(0xF8, 0xFA, 0xFC);
+            XSSFColor noteBg = rgb(0xFF, 0xFB, 0xEB);
+            XSSFColor noteText = rgb(0xB4, 0x53, 0x09);
+            XSSFColor textDark = rgb(0x0F, 0x17, 0x2A);
+            XSSFColor textMuted = rgb(0x47, 0x55, 0x69);
+            XSSFColor borderSlate = rgb(0xCB, 0xD5, 0xE1);
+            XSSFColor white = rgb(0xFF, 0xFF, 0xFF);
+
+            final String fontName = "Calibri";
+            final String kpiTitleUpper = "TỶ LỆ GIẢNG VIÊN HƯỚNG DẪN ĐỒ ÁN TỐT NGHIỆP";
+            final String orgName = "HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG";
+
+            // Sheet 1: Data Sheet ("G2.04 - GV huong dan DATN")
             XSSFSheet sheet = wb.createSheet("G2.04 - GV huong dan DATN");
+            sheet.createFreezePane(0, 4);
+            sheet.setDisplayGridlines(true);
 
-            XSSFCellStyle titleStyle = wb.createCellStyle();
-            XSSFFont titleFont = wb.createFont();
-            titleFont.setBold(true);
-            titleFont.setFontHeightInPoints((short) 13);
-            titleFont.setColor(IndexedColors.WHITE.getIndex());
-            titleStyle.setFont(titleFont);
-            titleStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 29, (byte) 78, (byte) 216}, null));
-            titleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-            titleStyle.setAlignment(HorizontalAlignment.CENTER);
-            titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            int[] widths = {8 * 256, 15 * 256, 14 * 256, 38 * 256, 25 * 256, 27 * 256};
+            for (int i = 0; i < widths.length; i++) {
+                sheet.setColumnWidth(i, widths[i]);
+            }
 
-            XSSFCellStyle subStyle = wb.createCellStyle();
-            XSSFFont subFont = wb.createFont();
-            subFont.setItalic(true);
-            subFont.setFontHeightInPoints((short) 10);
-            subStyle.setFont(subFont);
-            subStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 239, (byte) 246, (byte) 255}, null));
-            subStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-            subStyle.setAlignment(HorizontalAlignment.CENTER);
-
-            XSSFCellStyle hdrStyle = wb.createCellStyle();
-            XSSFFont hdrFont = wb.createFont();
-            hdrFont.setBold(true);
-            hdrFont.setColor(IndexedColors.WHITE.getIndex());
-            hdrStyle.setFont(hdrFont);
-            hdrStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 30, (byte) 64, (byte) 175}, null));
-            hdrStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
-            hdrStyle.setAlignment(HorizontalAlignment.CENTER);
-            hdrStyle.setVerticalAlignment(VerticalAlignment.CENTER);
-            hdrStyle.setWrapText(true);
-
-            XSSFCellStyle dataStyle = wb.createCellStyle();
-            dataStyle.setBorderTop(BorderStyle.THIN);
-            dataStyle.setBorderBottom(BorderStyle.THIN);
-            dataStyle.setBorderLeft(BorderStyle.THIN);
-            dataStyle.setBorderRight(BorderStyle.THIN);
-
-            XSSFCellStyle centerStyle = wb.createCellStyle();
-            centerStyle.cloneStyleFrom(dataStyle);
-            centerStyle.setAlignment(HorizontalAlignment.CENTER);
+            // Row 1: Institution name
+            XSSFCellStyle orgStyle = wb.createCellStyle();
+            XSSFFont orgFont = wb.createFont();
+            orgFont.setFontName(fontName);
+            orgFont.setBold(true);
+            orgFont.setFontHeightInPoints((short) 11);
+            orgFont.setColor(navy);
+            orgStyle.setFont(orgFont);
+            orgStyle.setAlignment(HorizontalAlignment.LEFT);
+            orgStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            orgStyle.setIndention((short) 1);
 
             sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
             Row r0 = sheet.createRow(0);
-            r0.setHeightInPoints(28);
+            r0.setHeightInPoints(22);
             Cell c0 = r0.createCell(0);
-            c0.setCellValue("KÊ KHAI KPI G2.04 — TỶ LỆ GIẢNG VIÊN HƯỚNG DẪN ĐỒ ÁN TỐT NGHIỆP");
-            c0.setCellStyle(titleStyle);
+            c0.setCellValue(orgName);
+            c0.setCellStyle(orgStyle);
+
+            // Row 2: KPI Form Title with soft blue background and medium navy bottom border across A2:F2
+            XSSFCellStyle titleStyle = wb.createCellStyle();
+            XSSFFont titleFont = wb.createFont();
+            titleFont.setFontName(fontName);
+            titleFont.setBold(true);
+            titleFont.setFontHeightInPoints((short) 13);
+            titleFont.setColor(navy);
+            titleStyle.setFont(titleFont);
+            titleStyle.setFillForegroundColor(titleBg);
+            titleStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            titleStyle.setAlignment(HorizontalAlignment.LEFT);
+            titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            titleStyle.setIndention((short) 1);
+            titleStyle.setWrapText(true);
+            titleStyle.setBorderBottom(BorderStyle.MEDIUM);
+            titleStyle.setBottomBorderColor(navy);
 
             sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
             Row r1 = sheet.createRow(1);
-            r1.setHeightInPoints(20);
-            Cell c1 = r1.createCell(0);
-            c1.setCellValue("Công thức toàn trường: (Σ GV hướng dẫn ÷ Σ Tổng GV cơ hữu các Khoa) × 100% | Chu kỳ: Năm học | Để trống dòng Khoa chưa nộp");
-            c1.setCellStyle(subStyle);
+            r1.setHeightInPoints(28);
+            for (int c = 0; c <= 5; c++) {
+                Cell tc = r1.createCell(c);
+                tc.setCellStyle(titleStyle);
+            }
+            r1.getCell(0).setCellValue("Biểu mẫu nhập liệu KPI G2.04 — " + kpiTitleUpper);
+
+            // Row 3: Blank spacer
+            sheet.createRow(2).setHeightInPoints(8);
+
+            // Row 4: Table column headers (Navy for reference A-D, Teal for input E-F)
+            XSSFFont hdrFont = wb.createFont();
+            hdrFont.setFontName(fontName);
+            hdrFont.setBold(true);
+            hdrFont.setFontHeight((short) 210); // 10.5pt
+            hdrFont.setColor(white);
+
+            XSSFCellStyle hdrNavyStyle = wb.createCellStyle();
+            hdrNavyStyle.setFont(hdrFont);
+            hdrNavyStyle.setFillForegroundColor(navy);
+            hdrNavyStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            hdrNavyStyle.setAlignment(HorizontalAlignment.CENTER);
+            hdrNavyStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            hdrNavyStyle.setWrapText(true);
+            applyThinSlateBorder(hdrNavyStyle, borderSlate);
+
+            XSSFCellStyle hdrTealStyle = wb.createCellStyle();
+            hdrTealStyle.cloneStyleFrom(hdrNavyStyle);
+            hdrTealStyle.setFillForegroundColor(teal);
+            hdrTealStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
 
             Row hdr = sheet.createRow(3);
-            hdr.setHeightInPoints(32);
+            hdr.setHeightInPoints(30);
             String[] headers = {
                 "STT", "Năm học", "Mã Khoa", "Tên Khoa chuyên môn",
                 "Số GV hướng dẫn ĐATN", "Tổng GV cơ hữu của Khoa"
             };
-            int[] widths = {2200, 4200, 3800, 10500, 6200, 6600};
             for (int i = 0; i < headers.length; i++) {
-                sheet.setColumnWidth(i, widths[i]);
                 Cell cell = hdr.createCell(i);
                 cell.setCellValue(headers[i]);
-                cell.setCellStyle(hdrStyle);
+                cell.setCellStyle(i >= 4 ? hdrTealStyle : hdrNavyStyle);
             }
+
+            // Data cell styles (even = white, odd = zebraBg)
+            XSSFFont dataFont = wb.createFont();
+            dataFont.setFontName(fontName);
+            dataFont.setFontHeight((short) 210); // 10.5pt
+            dataFont.setColor(textDark);
+
+            XSSFFont yearFont = wb.createFont();
+            yearFont.setFontName(fontName);
+            yearFont.setBold(true);
+            yearFont.setFontHeight((short) 210); // 10.5pt
+            yearFont.setColor(textDark);
+
+            XSSFFont mutedFont = wb.createFont();
+            mutedFont.setFontName(fontName);
+            mutedFont.setFontHeight((short) 210); // 10.5pt
+            mutedFont.setColor(textMuted);
+
+            short textFmt = wb.createDataFormat().getFormat("@");
+            short numFmt = wb.createDataFormat().getFormat("#,##0");
+
+            XSSFCellStyle[] sttStyles = new XSSFCellStyle[2];
+            XSSFCellStyle[] yearStyles = new XSSFCellStyle[2];
+            XSSFCellStyle[] codeStyles = new XSSFCellStyle[2];
+            XSSFCellStyle[] nameStyles = new XSSFCellStyle[2];
+            for (int p = 0; p < 2; p++) {
+                XSSFColor bg = (p == 0) ? white : zebraBg;
+
+                sttStyles[p] = wb.createCellStyle();
+                sttStyles[p].setFont(dataFont);
+                sttStyles[p].setFillForegroundColor(bg);
+                sttStyles[p].setFillPattern(FillPatternType.SOLID_FOREGROUND);
+                sttStyles[p].setAlignment(HorizontalAlignment.CENTER);
+                sttStyles[p].setVerticalAlignment(VerticalAlignment.CENTER);
+                applyThinSlateBorder(sttStyles[p], borderSlate);
+
+                yearStyles[p] = wb.createCellStyle();
+                yearStyles[p].cloneStyleFrom(sttStyles[p]);
+                yearStyles[p].setFont(yearFont);
+                yearStyles[p].setDataFormat(textFmt);
+
+                codeStyles[p] = wb.createCellStyle();
+                codeStyles[p].cloneStyleFrom(sttStyles[p]);
+                codeStyles[p].setFont(mutedFont);
+
+                nameStyles[p] = wb.createCellStyle();
+                nameStyles[p].cloneStyleFrom(sttStyles[p]);
+                nameStyles[p].setAlignment(HorizontalAlignment.LEFT);
+                nameStyles[p].setWrapText(true);
+            }
+
+            XSSFCellStyle inputStyle = wb.createCellStyle();
+            inputStyle.setFont(dataFont);
+            inputStyle.setFillForegroundColor(inputBg);
+            inputStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            inputStyle.setAlignment(HorizontalAlignment.RIGHT);
+            inputStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            inputStyle.setDataFormat(numFmt);
+            inputStyle.setBorderTop(BorderStyle.THIN);
+            inputStyle.setBorderBottom(BorderStyle.THIN);
+            inputStyle.setBorderLeft(BorderStyle.THIN);
+            inputStyle.setBorderRight(BorderStyle.THIN);
+            inputStyle.setTopBorderColor(borderSlate);
+            inputStyle.setBottomBorderColor(borderSlate);
+            inputStyle.setLeftBorderColor(teal);
+            inputStyle.setRightBorderColor(teal);
 
             List<Map<String, Object>> rowsToWrite = scopeOrgs;
             if (rowsToWrite.isEmpty()) {
                 rowsToWrite = Arrays.asList(
-                    Map.of("org_code", "KCN1", "org_name", "Khoa Công nghệ thông tin 1"),
                     Map.of("org_code", "KAT1", "org_name", "Khoa An toàn thông tin"),
-                    Map.of("org_code", "KVT1", "org_name", "Khoa Viễn thông 1"),
+                    Map.of("org_code", "KCN1", "org_name", "Khoa Công nghệ thông tin 1"),
+                    Map.of("org_code", "KCN2", "org_name", "Khoa Công nghệ thông tin 2"),
+                    Map.of("org_code", "KDP1", "org_name", "Khoa Đa phương tiện"),
+                    Map.of("org_code", "KSD1", "org_name", "Khoa Đào tạo Sau đại học"),
                     Map.of("org_code", "KDT1", "org_name", "Khoa Kỹ thuật điện tử 1"),
+                    Map.of("org_code", "KDT2", "org_name", "Khoa Kỹ thuật điện tử 2"),
                     Map.of("org_code", "KQT1", "org_name", "Khoa Quản trị kinh doanh 1"),
+                    Map.of("org_code", "KQT2", "org_name", "Khoa Quản trị kinh doanh 2"),
                     Map.of("org_code", "KTC1", "org_name", "Khoa Tài chính kế toán 1"),
-                    Map.of("org_code", "KTT1", "org_name", "Khoa Đa phương tiện")
+                    Map.of("org_code", "KTN1", "org_name", "Khoa Trí tuệ nhân tạo"),
+                    Map.of("org_code", "KVT1", "org_name", "Khoa Viễn thông 1"),
+                    Map.of("org_code", "KVT2", "org_name", "Khoa Viễn thông 2")
                 );
             }
-
-            XSSFCellStyle yearStyle = wb.createCellStyle();
-            yearStyle.cloneStyleFrom(centerStyle);
-            yearStyle.setDataFormat(wb.createDataFormat().getFormat("@"));
 
             int startRow = 4;
             for (int i = 0; i < rowsToWrite.size(); i++) {
                 int rIdx = startRow + i;
+                int p = i % 2;
                 Row row = sheet.createRow(rIdx);
                 row.setHeightInPoints(22);
 
                 Cell sttCell = row.createCell(0);
                 sttCell.setCellValue(i + 1);
-                sttCell.setCellStyle(centerStyle);
+                sttCell.setCellStyle(sttStyles[p]);
 
                 Cell syCell = row.createCell(1);
                 syCell.setCellValue(schoolYear);
-                syCell.setCellStyle(yearStyle);
+                syCell.setCellStyle(yearStyles[p]);
 
                 Cell codeCell = row.createCell(2);
                 codeCell.setCellValue(Objects.toString(rowsToWrite.get(i).get("org_code"), ""));
-                codeCell.setCellStyle(centerStyle);
+                codeCell.setCellStyle(codeStyles[p]);
 
                 Cell nameCell = row.createCell(3);
                 nameCell.setCellValue(Objects.toString(rowsToWrite.get(i).get("org_name"), ""));
-                nameCell.setCellStyle(dataStyle);
+                nameCell.setCellStyle(nameStyles[p]);
 
-                row.createCell(4).setCellStyle(centerStyle);
-                row.createCell(5).setCellStyle(centerStyle);
+                row.createCell(4).setCellStyle(inputStyle);
+                row.createCell(5).setCellStyle(inputStyle);
             }
 
             if (!rowsToWrite.isEmpty()) {
@@ -756,21 +873,150 @@ public class KpiG204Controller {
                 sheet.addValidationData(syValidation);
             }
 
-            XSSFSheet guide = wb.createSheet("Huong dan");
-            guide.setColumnWidth(0, 26000);
-            String[] lines = {
-                "HƯỚNG DẪN SỬ DỤNG BIỂU MẪU KPI G2.04 — TỶ LỆ GV HƯỚNG DẪN ĐATN (CHU KỲ NĂM HỌC)",
-                "1. Mỗi dòng tương ứng với 01 Khoa chuyên môn trong năm học cần kê khai.",
-                "2. Cột E (Số GV hướng dẫn ĐATN) và Cột F (Tổng GV cơ hữu của Khoa): nhập số nguyên, đảm bảo 0 ≤ Cột E ≤ Cột F và Cột F > 0.",
-                "3. Các dòng Khoa chưa nhập số liệu (để trống Cột E, F) sẽ được hệ thống tự động bỏ qua khi tải lên.",
-                "4. Công thức toàn trường tính theo tỷ lệ có trọng số: (Σ GV hướng dẫn ÷ Σ Tổng GV cơ hữu các Khoa) × 100%."
+            // Sheet 2: Standardized "Huongdan" sheet
+            XSSFSheet guide = wb.createSheet("Huongdan");
+            guide.setDisplayGridlines(true);
+            guide.setColumnWidth(0, 32 * 256);
+            guide.setColumnWidth(1, 88 * 256);
+
+            // Row 1: Institution name
+            guide.addMergedRegion(new CellRangeAddress(0, 0, 0, 1));
+            Row g0 = guide.createRow(0);
+            g0.setHeightInPoints(22);
+            Cell g0c0 = g0.createCell(0);
+            g0c0.setCellValue(orgName);
+            g0c0.setCellStyle(orgStyle);
+
+            // Row 2: Guide title banner (Navy fill across A2:B2)
+            XSSFCellStyle gBannerStyle = wb.createCellStyle();
+            XSSFFont gBannerFont = wb.createFont();
+            gBannerFont.setFontName(fontName);
+            gBannerFont.setBold(true);
+            gBannerFont.setFontHeightInPoints((short) 12);
+            gBannerFont.setColor(white);
+            gBannerStyle.setFont(gBannerFont);
+            gBannerStyle.setFillForegroundColor(navy);
+            gBannerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            gBannerStyle.setAlignment(HorizontalAlignment.LEFT);
+            gBannerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            gBannerStyle.setIndention((short) 1);
+
+            guide.addMergedRegion(new CellRangeAddress(1, 1, 0, 1));
+            Row g1 = guide.createRow(1);
+            g1.setHeightInPoints(28);
+            for (int c = 0; c <= 1; c++) {
+                Cell gc = g1.createCell(c);
+                gc.setCellStyle(gBannerStyle);
+            }
+            g1.getCell(0).setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI G2.04 — " + kpiTitleUpper);
+
+            // Row 3: Blank spacer
+            guide.createRow(2).setHeightInPoints(8);
+
+            // Row 4: Section Header across A4:B4
+            XSSFCellStyle gSectionStyle = wb.createCellStyle();
+            XSSFFont gSectionFont = wb.createFont();
+            gSectionFont.setFontName(fontName);
+            gSectionFont.setBold(true);
+            gSectionFont.setFontHeight((short) 210); // 10.5pt
+            gSectionFont.setColor(navy);
+            gSectionStyle.setFont(gSectionFont);
+            gSectionStyle.setFillForegroundColor(sectionBg);
+            gSectionStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            gSectionStyle.setAlignment(HorizontalAlignment.LEFT);
+            gSectionStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            gSectionStyle.setIndention((short) 1);
+            applyThinSlateBorder(gSectionStyle, borderSlate);
+
+            guide.addMergedRegion(new CellRangeAddress(3, 3, 0, 1));
+            Row g3 = guide.createRow(3);
+            g3.setHeightInPoints(24);
+            for (int c = 0; c <= 1; c++) {
+                Cell gc = g3.createCell(c);
+                gc.setCellStyle(gSectionStyle);
+            }
+            g3.getCell(0).setCellValue("1. HƯỚNG DẪN NHẬP LIỆU & QUY ĐỊNH CHUNG");
+
+            // KV and note styles
+            XSSFFont gLabelFont = wb.createFont();
+            gLabelFont.setFontName(fontName);
+            gLabelFont.setBold(true);
+            gLabelFont.setFontHeightInPoints((short) 10);
+            gLabelFont.setColor(textDark);
+
+            XSSFFont gNoteLabelFont = wb.createFont();
+            gNoteLabelFont.setFontName(fontName);
+            gNoteLabelFont.setBold(true);
+            gNoteLabelFont.setFontHeightInPoints((short) 10);
+            gNoteLabelFont.setColor(noteText);
+
+            XSSFFont gValFont = wb.createFont();
+            gValFont.setFontName(fontName);
+            gValFont.setFontHeightInPoints((short) 10);
+            gValFont.setColor(textDark);
+
+            XSSFCellStyle kvLabelStyle = wb.createCellStyle();
+            kvLabelStyle.setFont(gLabelFont);
+            kvLabelStyle.setAlignment(HorizontalAlignment.LEFT);
+            kvLabelStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            kvLabelStyle.setWrapText(true);
+            kvLabelStyle.setIndention((short) 1);
+            applyThinSlateBorder(kvLabelStyle, borderSlate);
+
+            XSSFCellStyle kvValStyle = wb.createCellStyle();
+            kvValStyle.setFont(gValFont);
+            kvValStyle.setAlignment(HorizontalAlignment.LEFT);
+            kvValStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            kvValStyle.setWrapText(true);
+            applyThinSlateBorder(kvValStyle, borderSlate);
+
+            XSSFCellStyle noteLabelStyle = wb.createCellStyle();
+            noteLabelStyle.cloneStyleFrom(kvLabelStyle);
+            noteLabelStyle.setFont(gNoteLabelFont);
+            noteLabelStyle.setFillForegroundColor(noteBg);
+            noteLabelStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+
+            XSSFCellStyle noteValStyle = wb.createCellStyle();
+            noteValStyle.cloneStyleFrom(kvValStyle);
+            noteValStyle.setFillForegroundColor(noteBg);
+            noteValStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+
+            String[][] guideRows = {
+                {"kv", "1. Tên chỉ số", "G2.04 — Tỷ lệ GV hướng dẫn ĐATN (%)."},
+                {"kv", "2. Công thức tính", "Công thức tổng hợp toàn trường (tỷ lệ có trọng số): (Σ Số GV hướng dẫn ĐATN ÷ Σ Tổng GV cơ hữu các Khoa) × 100%."},
+                {"note", "Lưu ý", "Tổng GV cơ hữu ở đây là tổng GV cơ hữu của từng Khoa chuyên môn (kê khai trực tiếp theo từng Khoa)."},
+                {"kv", "Mục 3", "Hướng dẫn nhập liệu tại sheet \"G2.04 - GV huong dan DATN\":"},
+                {"kv", "Cột B (Năm học)", "Định dạng YYYY-YYYY (ví dụ: 2025-2026)."},
+                {"kv", "Cột C (Mã Khoa) & Cột D (Tên Khoa chuyên môn)", "Dùng để hệ thống khớp chính xác với danh mục Khoa trong QA-IMS — không chỉnh sửa hoặc xóa."},
+                {"kv", "Cột E (Số GV hướng dẫn ĐATN)", "Nhập số nguyên không âm (≥ 0) và không vượt quá Tổng GV cơ hữu của Khoa (Cột F)."},
+                {"kv", "Cột F (Tổng GV cơ hữu của Khoa)", "Nhập số nguyên dương (> 0) của Khoa đó trong năm học."},
+                {"kv", "Mục 4", "Những dòng Khoa chưa có số liệu có thể để trống cả Cột E và Cột F — hệ thống sẽ tự động bỏ qua dòng trống khi tải lên."},
+                {"kv", "Mục 5", "Khi 100% các Khoa áp dụng đã nộp số liệu, hệ thống tự động công bố kết quả G2.04 lên Dashboard."},
+                {"note", "Quy tắc kỳ báo cáo", "Mỗi tệp Excel chỉ được khai báo dữ liệu cho đúng 1 kỳ báo cáo khớp với Kỳ dữ liệu đang chọn trên thẻ KPI. Hệ thống sẽ từ chối tải lên nếu tệp chứa kỳ khác hoặc nhiều kỳ cùng lúc."}
             };
-            for (int i = 0; i < lines.length; i++) {
-                guide.createRow(i).createCell(0).setCellValue(lines[i]);
+
+            for (int i = 0; i < guideRows.length; i++) {
+                boolean isNote = "note".equals(guideRows[i][0]);
+                Row gr = guide.createRow(4 + i);
+                int lineCount = Math.max(1, (int) Math.ceil(guideRows[i][2].length() / 86.0));
+                gr.setHeightInPoints(Math.max(22, lineCount * 17 + 6));
+
+                Cell lc = gr.createCell(0);
+                lc.setCellValue(guideRows[i][1]);
+                lc.setCellStyle(isNote ? noteLabelStyle : kvLabelStyle);
+
+                Cell vc = gr.createCell(1);
+                vc.setCellValue(guideRows[i][2]);
+                vc.setCellStyle(isNote ? noteValStyle : kvValStyle);
             }
 
             wb.write(out);
-            return out.toByteArray();
+            return KpiTemplateProfileHelper.stampKeywordsIfMissing(
+                out.toByteArray(),
+                KpiTemplateProfileHelper.PROFILE_LONG,
+                "G2.04",
+                TEMPLATE_FILENAME
+            );
         }
     }
 

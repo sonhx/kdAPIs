@@ -384,6 +384,54 @@ public class KpiT103Controller {
         }
     }
 
+    private static ProgramItem selectSampleProgram(List<ProgramItem> programs) {
+        if (programs != null && !programs.isEmpty()) {
+            for (ProgramItem p : programs) {
+                if ("7480201".equals(p.code) && p.name != null
+                        && p.name.trim().equalsIgnoreCase("Ngành Công nghệ thông tin")) {
+                    return p;
+                }
+            }
+            return programs.get(0);
+        }
+        return new ProgramItem("7480201", "Ngành Công nghệ thông tin", "KY_THUAT");
+    }
+
+    private static float estimateGuideRowHeight(String text, String styleType) {
+        if (text == null || text.trim().isEmpty()) {
+            return 10f;
+        }
+        int charsPerLine;
+        switch (styleType) {
+            case "TITLE":
+                charsPerLine = 76;
+                break;
+            case "SECTION":
+                charsPerLine = 90;
+                break;
+            case "IMPORTANT":
+                charsPerLine = 86;
+                break;
+            default:
+                charsPerLine = 94;
+                break;
+        }
+        int wrappedLines = 0;
+        for (String seg : text.split("\n", -1)) {
+            wrappedLines += Math.max(1, (int) Math.ceil((double) seg.length() / charsPerLine));
+        }
+        switch (styleType) {
+            case "TITLE":
+                return Math.max(28f, wrappedLines * 22f + 8f);
+            case "SECTION":
+                return Math.max(24f, wrappedLines * 20f + 6f);
+            case "IMPORTANT":
+                return Math.max(22f, wrappedLines * 18f + 10f);
+            default:
+                return Math.max(22f, wrappedLines * 18f + 8f);
+        }
+    }
+
     private static void buildCampusSheet(
             XSSFWorkbook wb, String sheetName, String campusTitle, List<ProgramItem> programs, TemplateStyles styles) {
 
@@ -396,15 +444,15 @@ public class KpiT103Controller {
         Cell c0 = r0.createCell(0);
         c0.setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
         c0.setCellStyle(styles.orgTitle);
-        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 7));
+        sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 5));
 
         // Row 2: Sheet title
         Row r1 = sheet.createRow(1);
-        r1.setHeightInPoints(26);
+        r1.setHeightInPoints(28f);
         Cell c1 = r1.createCell(0);
         c1.setCellValue("BIỂU MẪU NHẬP LIỆU KPI T1.03 — TỶ LỆ SINH VIÊN TỐT NGHIỆP ĐÚNG HẠN (" + campusTitle + ")");
         c1.setCellStyle(styles.sheetTitle);
-        sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 7));
+        sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 5));
 
         // Row 3: Spacer
         Row r2 = sheet.createRow(2);
@@ -412,61 +460,56 @@ public class KpiT103Controller {
 
         // Row 4 (index 3): Table Header
         Row headerRow = sheet.createRow(3);
-        headerRow.setHeightInPoints(32);
+        headerRow.setHeightInPoints(34f);
         String[] headers = {
             "TT",
             "Mã ngành /\nCTĐT",
             "Tên ngành / Chương trình đào tạo (Hệ Đại học)",
             "Khối ngành",
-            "Số SV đầu khóa",
-            "Số SV cuối khóa",
-            "Số SV đủ ĐK\nxét tốt nghiệp",
-            "Số SV tốt nghiệp\nđúng hạn"
+            "Số SV tốt nghiệp\nđúng hạn",
+            "Tổng sinh viên khóa học"
         };
         for (int col = 0; col < headers.length; col++) {
             Cell cell = headerRow.createCell(col);
             cell.setCellValue(headers[col]);
-            cell.setCellStyle(col >= 4 && col <= 7 ? styles.headerNumeric : styles.headerMain);
+            cell.setCellStyle(col >= 4 ? styles.headerNumeric : styles.headerMain);
         }
 
-        // Data rows starting at Row 5 (index 4)
+        // Row 5 (index 4): Single sample row (TT = 1); numeric cells kept blank so untouched sample row never injects fake data
         int startRow = 4;
-        for (int i = 0; i < programs.size(); i++) {
-            ProgramItem p = programs.get(i);
-            Row row = sheet.createRow(startRow + i);
-            row.setHeightInPoints(21);
-            boolean isEcon = "KINH_TE".equalsIgnoreCase(p.facultyGroup);
+        ProgramItem sample = selectSampleProgram(programs);
+        Row sampleRow = sheet.createRow(startRow);
+        sampleRow.setHeightInPoints(22f);
+        boolean isEcon = "KINH_TE".equalsIgnoreCase(sample.facultyGroup);
 
-            Cell cTt = row.createCell(0);
-            cTt.setCellValue(i + 1);
-            cTt.setCellStyle(styles.lockedCenter);
+        Cell scTt = sampleRow.createCell(0);
+        scTt.setCellValue(1);
+        scTt.setCellStyle(styles.editableCenter);
 
-            Cell cCode = row.createCell(1);
-            cCode.setCellValue(p.code);
-            cCode.setCellStyle(styles.lockedCenterBold);
+        Cell scCode = sampleRow.createCell(1);
+        scCode.setCellValue(sample.code);
+        scCode.setCellStyle(styles.lockedCenterBold);
 
-            Cell cName = row.createCell(2);
-            cName.setCellValue(p.name);
-            cName.setCellStyle(styles.lockedLeft);
+        Cell scName = sampleRow.createCell(2);
+        scName.setCellValue(sample.name);
+        scName.setCellStyle(styles.lockedLeft);
 
-            Cell cGroup = row.createCell(3);
-            cGroup.setCellValue(facultyGroupDisplayLabel(p.facultyGroup));
-            cGroup.setCellStyle(isEcon ? styles.groupEcon : styles.groupTech);
+        Cell scGroup = sampleRow.createCell(3);
+        scGroup.setCellValue(facultyGroupDisplayLabel(sample.facultyGroup));
+        scGroup.setCellStyle(isEcon ? styles.groupEcon : styles.groupTech);
 
-            for (int col = 4; col <= 7; col++) {
-                Cell numCell = row.createCell(col);
-                numCell.setBlank();
-                numCell.setCellStyle(styles.editableInt);
-            }
+        for (int col = 4; col <= 5; col++) {
+            Cell numCell = sampleRow.createCell(col);
+            numCell.setBlank();
+            numCell.setCellStyle(styles.editableInt);
         }
 
-        // Add 3 blank styled rows at bottom so users can easily append new majors if needed
-        int extraStart = startRow + programs.size();
-        for (int k = 0; k < 3; k++) {
-            Row row = sheet.createRow(extraStart + k);
-            row.setHeightInPoints(21);
+        // Rows 6..44 (indices 5..43): 39 blank rows underneath with TT = 2..40 for pasting campus-specific programs
+        for (int tt = 2; tt <= 40; tt++) {
+            Row row = sheet.createRow(startRow + tt - 1);
+            row.setHeightInPoints(21f);
             Cell cTt = row.createCell(0);
-            cTt.setBlank();
+            cTt.setCellValue(tt);
             cTt.setCellStyle(styles.editableCenter);
             Cell cCode = row.createCell(1);
             cCode.setBlank();
@@ -477,7 +520,7 @@ public class KpiT103Controller {
             Cell cGroup = row.createCell(3);
             cGroup.setBlank();
             cGroup.setCellStyle(styles.editableCenter);
-            for (int col = 4; col <= 7; col++) {
+            for (int col = 4; col <= 5; col++) {
                 Cell numCell = row.createCell(col);
                 numCell.setBlank();
                 numCell.setCellStyle(styles.editableInt);
@@ -489,7 +532,7 @@ public class KpiT103Controller {
         DataValidationConstraint dvConstraint = dvHelper.createExplicitListConstraint(
             new String[]{GROUP_LABEL_TECH, GROUP_LABEL_ECON}
         );
-        CellRangeAddressList groupRange = new CellRangeAddressList(startRow, Math.max(extraStart + 30, 150), 3, 3);
+        CellRangeAddressList groupRange = new CellRangeAddressList(startRow, 149, 3, 3);
         DataValidation validation = dvHelper.createValidation(dvConstraint, groupRange);
         validation.setShowErrorBox(false);
         sheet.addValidationData(validation);
@@ -499,46 +542,43 @@ public class KpiT103Controller {
 
         // Column widths
         sheet.setColumnWidth(0, 1600);  // TT
-        sheet.setColumnWidth(1, 3600);  // Mã ngành
-        sheet.setColumnWidth(2, 14500); // Tên ngành / CTĐT
+        sheet.setColumnWidth(1, 3800);  // Mã ngành / CTĐT
+        sheet.setColumnWidth(2, 14500); // Tên ngành / Chương trình đào tạo (Hệ Đại học)
         sheet.setColumnWidth(3, 5200);  // Khối ngành
-        sheet.setColumnWidth(4, 4400);  // SV đầu khóa
-        sheet.setColumnWidth(5, 4400);  // SV cuối khóa
-        sheet.setColumnWidth(6, 4400);  // SV đủ ĐK
-        sheet.setColumnWidth(7, 4600);  // SV tốt nghiệp
+        sheet.setColumnWidth(4, 5600);  // Số SV tốt nghiệp đúng hạn
+        sheet.setColumnWidth(5, 6000);  // Tổng sinh viên khóa học
     }
 
     private static void buildGuideSheet(XSSFWorkbook wb, TemplateStyles styles) {
         XSSFSheet ws = wb.createSheet("Huongdan");
-        ws.setColumnWidth(0, 32000);
+        ws.setColumnWidth(0, 34000);
 
         String[][] lines = {
             {"HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.03 — TỶ LỆ SINH VIÊN TỐT NGHIỆP ĐÚNG HẠN", "TITLE"},
             {"", "NORMAL"},
-            {"1. CẤU TRÚC BIỂU MẪU (ĐÃ CHUẨN HÓA THEO TỪNG NGÀNH / CHƯƠNG TRÌNH ĐÀO TẠO ĐẠI HỌC)", "SECTION"},
+            {"1. CẤU TRÚC BIỂU MẪU (THEO TỪNG NGÀNH / CHƯƠNG TRÌNH ĐÀO TẠO ĐẠI HỌC)", "SECTION"},
             {"   • Sheet \"HN\": Dành cho Cơ sở Hà Nội (BVH).", "NORMAL"},
             {"   • Sheet \"HCM\": Dành cho Cơ sở TP. Hồ Chí Minh (BVS).", "NORMAL"},
-            {"   • Danh sách ngành/CTĐT được lấy tự động từ danh mục CTĐT trình độ Đại học (mã 7xxxxxx), không bao gồm Sau đại học (8xxxxxx) và các đơn vị không đào tạo.", "NORMAL"},
-            {"   • Nếu có ngành/CTĐT mới chưa có trong danh sách, có thể điền trực tiếp vào các dòng trống cuối bảng (chọn Khối ngành tương ứng).", "NORMAL"},
+            {"   • Do danh mục ngành/CTĐT giữa Cơ sở Hà Nội (HN) và Cơ sở TP. Hồ Chí Minh (HCM) không hoàn toàn giống nhau, mỗi sheet chỉ giữ lại 1 dòng mẫu đầu tiên (TT = 1) và các dòng trống đã đánh số TT phía dưới để đơn vị dán (paste) hoặc nhập danh sách ngành/CTĐT thực tế của từng cơ sở.", "NORMAL"},
+            {"   • Chọn Khối ngành tương ứng (\"Khối Kỹ thuật\" hoặc \"Khối Kinh tế & TT\") tại cột D cho từng ngành/CTĐT.", "NORMAL"},
             {"", "NORMAL"},
             {"2. QUY TẮC NHẬP SỐ LIỆU (CHỈ NHẬP SỐ NGUYÊN — KHÔNG NHẬP TỶ LỆ %)", "SECTION"},
-            {"   • Chỉ điền số lượng (số nguyên) vào 4 cột: SV đầu khóa, SV cuối khóa, SV đủ ĐK xét tốt nghiệp, SV tốt nghiệp đúng hạn.", "NORMAL"},
+            {"   • Chỉ điền số lượng (số nguyên ≥ 0) vào 2 cột: \"Số SV tốt nghiệp đúng hạn\" và \"Tổng sinh viên khóa học\".", "NORMAL"},
             {"   • KHÔNG cần nhập cột tỷ lệ (%) hay công thức cộng tổng — hệ thống tự động tính toàn bộ tỷ lệ (%) theo từng ngành, từng khối ngành, từng cơ sở và Toàn Học viện.", "NORMAL"},
-            {"   • Các ngành/CTĐT chưa có khóa tốt nghiệp hoặc không phát sinh trong đợt hiện tại: để trống (hoặc 0), hệ thống sẽ tự động bỏ qua.", "NORMAL"},
+            {"   • Các dòng trống (hoặc các ngành không phát sinh số liệu trong đợt hiện tại) có thể để trống, hệ thống sẽ tự động bỏ qua.", "NORMAL"},
             {"", "NORMAL"},
             {"3. QUY TRÌNH NHẬP THEO 2 ĐỢT TRONG CÙNG NĂM HỌC", "SECTION"},
             {"   • Đợt 1 (Tháng 5 – Khối Kỹ thuật): Điền số liệu các ngành Khối Kỹ thuật; các ngành Khối Kinh tế & TT có thể để trống.", "NORMAL"},
             {"   • Đợt 2 (Tháng 10 – Khối Kinh tế & TT + bổ sung Kỹ thuật): Điền đầy đủ số liệu Khối Kinh tế & TT.", "NORMAL"},
-            {"   • Trường hợp có SV Khối Kỹ thuật lỡ Đợt 1 và xét tốt nghiệp bổ sung ở Đợt 2: Tại dòng ngành Kỹ thuật tương ứng ở file Đợt 2, CHỈ điền số SV xét & tốt nghiệp BỔ SUNG của Đợt 2 (không nhập cộng dồn Đợt 1). Hệ thống sẽ tự cộng dồn SV tốt nghiệp giữa 2 đợt và giữ nguyên mẫu số SV đầu/cuối khóa (không tính trùng).", "IMPORTANT"},
+            {"   • Trường hợp có SV Khối Kỹ thuật lỡ Đợt 1 và xét tốt nghiệp bổ sung ở Đợt 2: Tại dòng ngành Kỹ thuật tương ứng ở file Đợt 2, CHỈ điền số SV tốt nghiệp đúng hạn BỔ SUNG của Đợt 2 (không nhập cộng dồn Đợt 1). Hệ thống sẽ tự cộng dồn SV tốt nghiệp giữa 2 đợt và giữ nguyên mẫu số Tổng sinh viên khóa học (không tính trùng).", "IMPORTANT"},
             {"", "NORMAL"},
             {"4. CÔNG THỨC TÍNH KPI T1.03", "SECTION"},
-            {"   • KPI T1.03 = (Tổng SV tốt nghiệp đúng hạn Toàn Học viện) / (Tổng SV cuối khóa Toàn Học viện) × 100%", "IMPORTANT"},
-            {"   • Hệ thống cũng tự động tính và hiển thị tỷ lệ so với SV đầu khóa để đối chiếu.", "NORMAL"}
+            {"   • KPI T1.03 = (Tổng Số SV tốt nghiệp đúng hạn Toàn Học viện) / (Tổng sinh viên khóa học Toàn Học viện) × 100%", "IMPORTANT"}
         };
 
         for (int i = 0; i < lines.length; i++) {
             Row r = ws.createRow(i);
-            r.setHeightInPoints("TITLE".equals(lines[i][1]) ? 26 : 20);
+            r.setHeightInPoints(estimateGuideRowHeight(lines[i][0], lines[i][1]));
             Cell c = r.createCell(0);
             c.setCellValue(lines[i][0]);
             if ("TITLE".equals(lines[i][1])) c.setCellStyle(styles.sheetTitle);
@@ -1336,10 +1376,17 @@ public class KpiT103Controller {
         return result;
     }
 
+    private static boolean hasNonZeroStats(FacultyGroupStats s) {
+        return s != null && (s.initialStudents > 0 || s.finalStudents > 0 || s.eligibleStudents > 0 || s.graduatedStudents > 0);
+    }
+
     private static boolean isShortFormBatches(List<BatchSnapshot> batches) {
         if (batches == null || batches.isEmpty()) return false;
         for (BatchSnapshot b : batches) {
-            if (b.hasCampusRows || (b.majors != null && !b.majors.isEmpty())) {
+            if (b.hasCampusRows
+                    || (b.majors != null && !b.majors.isEmpty())
+                    || hasNonZeroStats(b.hnTechnical) || hasNonZeroStats(b.hnEconomics)
+                    || hasNonZeroStats(b.hcmTechnical) || hasNonZeroStats(b.hcmEconomics)) {
                 return false;
             }
         }
@@ -1615,7 +1662,7 @@ public class KpiT103Controller {
                     spec.groupCol = c;
                 } else if (spec.initialCol == -1 && val.contains("dau khoa")) {
                     spec.initialCol = c;
-                } else if (spec.finalCol == -1 && val.contains("cuoi khoa")) {
+                } else if (spec.finalCol == -1 && (val.contains("cuoi khoa") || val.contains("khoa hoc") || val.contains("tong sv") || val.contains("tong sinh vien"))) {
                     spec.finalCol = c;
                 } else if (spec.eligibleCol == -1 && (val.contains("du dk") || val.contains("du dieu kien"))) {
                     spec.eligibleCol = c;
@@ -1998,6 +2045,7 @@ public class KpiT103Controller {
             sheetTitle.setFont(fTitle);
             sheetTitle.setAlignment(HorizontalAlignment.CENTER);
             sheetTitle.setVerticalAlignment(VerticalAlignment.CENTER);
+            sheetTitle.setWrapText(true);
 
             XSSFFont fMetaLbl = wb.createFont();
             fMetaLbl.setFontName("Calibri");
@@ -2124,6 +2172,7 @@ public class KpiT103Controller {
             editableText.setFont(fBody);
             editableText.setAlignment(HorizontalAlignment.LEFT);
             editableText.setVerticalAlignment(VerticalAlignment.CENTER);
+            editableText.setWrapText(true);
             applyThinBorders(editableText);
 
             editableCenter = wb.createCellStyle();
@@ -2139,6 +2188,8 @@ public class KpiT103Controller {
             fSec.setColor(new XSSFColor(new byte[]{(byte) 15, (byte) 23, (byte) 42}, null));
             guideSection = wb.createCellStyle();
             guideSection.setFont(fSec);
+            guideSection.setWrapText(true);
+            guideSection.setVerticalAlignment(VerticalAlignment.CENTER);
 
             XSSFFont fImp = wb.createFont();
             fImp.setFontName("Calibri");
@@ -2148,10 +2199,12 @@ public class KpiT103Controller {
             guideImportant = wb.createCellStyle();
             guideImportant.setFont(fImp);
             guideImportant.setWrapText(true);
+            guideImportant.setVerticalAlignment(VerticalAlignment.CENTER);
 
             guideNormal = wb.createCellStyle();
             guideNormal.setFont(fBody);
             guideNormal.setWrapText(true);
+            guideNormal.setVerticalAlignment(VerticalAlignment.CENTER);
         }
 
         private static void applyThinBorders(XSSFCellStyle style) {

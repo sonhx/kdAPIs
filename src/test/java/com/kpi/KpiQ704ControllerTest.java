@@ -277,4 +277,40 @@ class KpiQ704ControllerTest {
         assertNull(controller.normalizeSchoolYear("2025-2025"));
         assertNull(controller.normalizeSchoolYear("2025-2028"));
     }
+
+    @Test
+    void recalculateSupportsTargetedBackfillPeriodAndOverwriteConfirmation() throws Exception {
+        org.json.JSONObject confirmResp = new org.json.JSONObject();
+        confirmResp.put("status", "CONFIRM_OVERWRITE_LOCKED");
+        confirmResp.put("requires_confirmation", true);
+        confirmResp.put("period_code", "TERM_2024-2025_HK2");
+        confirmResp.put("existing_value", 3.90);
+        confirmResp.put("calculated_value", 4.28);
+
+        when(calculationService.calculateAndSaveQ704(isNull(), eq(false), eq("TERM_2024-2025_HK2"), eq(42), eq(false)))
+                .thenReturn(confirmResp);
+
+        mockMvc.perform(post("/kpi/calculate/q704")
+                        .param("periodCode", "TERM_2024-2025_HK2")
+                        .param("periodId", "42"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CONFIRM_OVERWRITE_LOCKED"))
+                .andExpect(jsonPath("$.requires_confirmation").value(true))
+                .andExpect(jsonPath("$.period_code").value("TERM_2024-2025_HK2"));
+
+        org.json.JSONObject successResp = new org.json.JSONObject();
+        successResp.put("status", "SUCCESS");
+        successResp.put("period_code", "TERM_2024-2025_HK2");
+        successResp.put("actual_value", 4.28);
+
+        when(calculationService.calculateAndSaveQ704(isNull(), eq(false), eq("TERM_2024-2025_HK2"), isNull(), eq(true)))
+                .thenReturn(successResp);
+
+        mockMvc.perform(post("/kpi/q704/recalculate")
+                        .param("period", "HK2 2024-2025")
+                        .param("overwriteLocked", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.actual_value").value(4.28));
+    }
 }

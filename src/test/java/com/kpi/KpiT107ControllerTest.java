@@ -67,12 +67,17 @@ class KpiT107ControllerTest {
     }
 
     @Test
-    void templateHasTwoSheetsAndFourColumns() throws Exception {
+    void templateHasTwoSheetsAndThreeColumns() throws Exception {
         MvcResult res = mockMvc.perform(get("/kpi/t107/template"))
                 .andExpect(status().isOk())
                 .andReturn();
 
-        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(res.getResponse().getContentAsByteArray()))) {
+        byte[] content = res.getResponse().getContentAsByteArray();
+        KpiTemplateProfileHelper.TemplateMetadata meta = KpiTemplateProfileHelper.readMetadata(content);
+        assertNotNull(meta);
+        assertEquals("SHORT", meta.profile);
+
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(content))) {
             assertEquals(2, wb.getNumberOfSheets());
             assertEquals("T1.07 - Hai long SV", wb.getSheetName(0));
             assertEquals("Huongdan", wb.getSheetName(1));
@@ -81,23 +86,39 @@ class KpiT107ControllerTest {
             Sheet sheet = wb.getSheetAt(0);
             Row headerRow = sheet.getRow(3);
             assertNotNull(headerRow);
-            assertEquals(4, headerRow.getLastCellNum());
-            assertTrue(headerRow.getCell(1).getStringCellValue().contains("Học kỳ"));
-            assertTrue(headerRow.getCell(2).getStringCellValue().contains("Năm học"));
-            assertTrue(headerRow.getCell(3).getStringCellValue().contains("Điểm trung bình"));
+            assertEquals(3, headerRow.getLastCellNum());
+            assertTrue(headerRow.getCell(0).getStringCellValue().contains("Học kỳ"));
+            assertTrue(headerRow.getCell(1).getStringCellValue().contains("Năm học"));
+            assertTrue(headerRow.getCell(2).getStringCellValue().contains("Điểm trung bình"));
         }
     }
 
     @Test
-    void longFormTemplateDelegatesToSurveyT107Service() throws Exception {
-        byte[] dummyLong = new byte[]{1, 2, 3, 4};
-        when(surveyT107Service.generateT107ExcelTemplate()).thenReturn(dummyLong);
-
-        MvcResult res = mockMvc.perform(get("/kpi/t107/template").param("long_form", "true"))
+    void longFormUsesShortTemplateAndLegacyFlagDelegatesToSurveyT107Service() throws Exception {
+        MvcResult longRes = mockMvc.perform(get("/kpi/t107/template").param("long_form", "true"))
                 .andExpect(status().isOk())
                 .andReturn();
 
-        assertArrayEquals(dummyLong, res.getResponse().getContentAsByteArray());
+        byte[] longContent = longRes.getResponse().getContentAsByteArray();
+        KpiTemplateProfileHelper.TemplateMetadata longMeta = KpiTemplateProfileHelper.readMetadata(longContent);
+        assertNotNull(longMeta);
+        assertEquals("LONG", longMeta.profile);
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(longContent))) {
+            assertEquals(2, wb.getNumberOfSheets());
+            assertEquals("T1.07 - Hai long SV", wb.getSheetName(0));
+            assertEquals("Huongdan", wb.getSheetName(1));
+            assertEquals(3, wb.getSheetAt(0).getRow(3).getLastCellNum());
+        }
+        verify(surveyT107Service, never()).generateT107ExcelTemplate();
+
+        byte[] dummyLegacyLong = new byte[]{1, 2, 3, 4};
+        when(surveyT107Service.generateT107ExcelTemplate()).thenReturn(dummyLegacyLong);
+
+        MvcResult legacyRes = mockMvc.perform(get("/kpi/t107/template").param("legacy_long_form", "true"))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        assertArrayEquals(dummyLegacyLong, legacyRes.getResponse().getContentAsByteArray());
         verify(surveyT107Service).generateT107ExcelTemplate();
     }
 
@@ -168,10 +189,10 @@ class KpiT107ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("T1.07 - Hai long SV");
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("HK2");
-            row.getCell(2).setCellValue("2025-2026");
-            if (row.getCell(3) == null) row.createCell(3);
-            row.getCell(3).setCellValue(4.25);
+            row.getCell(0).setCellValue("HK2");
+            row.getCell(1).setCellValue("2025-2026");
+            if (row.getCell(2) == null) row.createCell(2);
+            row.getCell(2).setCellValue(4.25);
             wb.write(out);
             validBytes = out.toByteArray();
         }
@@ -209,10 +230,10 @@ class KpiT107ControllerTest {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             Sheet sheet = wb.getSheet("T1.07 - Hai long SV");
             Row row = sheet.getRow(4);
-            row.getCell(1).setCellValue("HK1");
-            row.getCell(2).setCellValue("2025-2026");
-            if (row.getCell(3) == null) row.createCell(3);
-            row.getCell(3).setCellValue(6.0);
+            row.getCell(0).setCellValue("HK1");
+            row.getCell(1).setCellValue("2025-2026");
+            if (row.getCell(2) == null) row.createCell(2);
+            row.getCell(2).setCellValue(6.0);
             wb.write(out);
             badScoreBytes = out.toByteArray();
         }

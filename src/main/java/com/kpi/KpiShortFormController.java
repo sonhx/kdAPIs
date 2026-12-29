@@ -217,7 +217,7 @@ public class KpiShortFormController {
         reg(m, "T1.07", "Mức độ hài lòng SV về CTĐT", ShortShape.SCORE, "term",
                 "mau_t107_hai_long_sv_ctdt.xlsx",
                 "Điểm trung bình hài lòng (1–5)", null, "điểm",
-                List.of("diem trung binh", "diem tb", "hai long"), List.of(), true);
+                List.of("diem trung binh", "diem tb", "hai long"), List.of(), false);
 
         // ── Standard single-variant RATIO / AVG_RATIO / SCORE KPIs ──
         reg(m, "T1.01", "Tỷ lệ sinh viên nhập học / Số lượng sinh viên trúng tuyển", ShortShape.RATIO, "schoolyear",
@@ -330,7 +330,7 @@ public class KpiShortFormController {
                 "mau_h408_khao_sat_viec_lam_cuu_sv.xlsx",
                 "Số SV có việc làm trong 12 tháng", "Tổng SV khảo sát", "%",
                 List.of("co viec lam", "viec lam trong 12", "viec lam"),
-                List.of("tong sv khao sat", "tong so sv", "tong sv"), true);
+                List.of("tong sv khao sat", "tong so sv", "tong sv"), false);
 
         reg(m, "C5.05", "Mức độ hài lòng về phản hồi cải tiến", ShortShape.SCORE, "term",
                 "mau_c505_hai_long_phan_hoi_cai_tien.xlsx",

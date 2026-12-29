@@ -251,8 +251,8 @@ public class KpiK605Controller {
                     .body(canonicalBytes);
             }
 
-            // Dynamic fallback generation using Apache POI
-            byte[] bytes = useLongForm ? generateTemplateFallback() : generateShortTemplateFallback();
+            // Dynamic fallback generation using Apache POI (short form is used for both profiles)
+            byte[] bytes = generateShortTemplateFallback();
             bytes = KpiTemplateProfileHelper.stampKeywordsIfMissing(bytes, profile, "K6.05", TEMPLATE_FILENAME);
             return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + targetFilename + "\"")

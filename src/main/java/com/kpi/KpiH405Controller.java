@@ -97,10 +97,26 @@ public class KpiH405Controller {
      * Supports both POST and GET for seamless UI integration.
      */
     @RequestMapping(value = {"", "/recalculate", "/calculate"}, method = {RequestMethod.GET, RequestMethod.POST}, produces = "application/json;charset=UTF-8")
-    public ResponseEntity<String> recalculate(@RequestParam(value = "forceAll", defaultValue = "true") boolean forceAll) {
-        log.info("Received recalculation request for KPI H4.05 (forceAll={})", forceAll);
+    public ResponseEntity<String> recalculate(
+            @RequestParam(value = "forceAll", defaultValue = "true") boolean forceAll,
+            @RequestParam(value = "periodCode", required = false) String periodCode,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "periodId", required = false) Integer periodId,
+            @RequestParam(value = "overwriteLocked", defaultValue = "false") boolean overwriteLocked) {
+        String rawPeriod = (periodCode != null && !periodCode.trim().isEmpty())
+                ? periodCode.trim()
+                : (period != null && !period.trim().isEmpty() ? period.trim() : null);
+        String normalizedPeriodCode = null;
+        if (rawPeriod != null) {
+            TermPeriodInfo parsed = parseTermPeriod(rawPeriod);
+            normalizedPeriodCode = parsed != null ? parsed.periodCode : rawPeriod;
+        }
+        log.info("Received recalculation request for KPI H4.05 (forceAll={}, periodCode={}, periodId={}, overwriteLocked={})",
+                forceAll, normalizedPeriodCode, periodId, overwriteLocked);
         try {
-            JSONObject result = calculationService.calculateAndSaveH405(null, forceAll);
+            JSONObject result = (normalizedPeriodCode != null || periodId != null || overwriteLocked)
+                    ? calculationService.calculateAndSaveH405(null, forceAll, normalizedPeriodCode, periodId, overwriteLocked)
+                    : calculationService.calculateAndSaveH405(null, forceAll);
             return jsonOk(result);
         } catch (Exception e) {
             log.error("Error triggering H4.05 recalculation: ", e);

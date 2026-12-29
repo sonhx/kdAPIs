@@ -638,7 +638,7 @@ public class KpiG202Controller {
             Row r0 = ws1.createRow(0);
             r0.setHeightInPoints(28);
             Cell c0 = r0.createCell(0);
-            c0.setCellValue("BIỂU MẪU DÙNG CHUNG KPI G2.02 & G2.07 - CHỨNG CHỈ GIẢNG VIÊN (P. TCCB-LĐ)");
+            c0.setCellValue("BIỂU MẪU DÙNG CHUNG KPI G2.02 & G2.07 - CHỨNG CHỈ GIẢNG VIÊN");
             c0.setCellStyle(titleStyle);
             ws1.addMergedRegion(new org.apache.poi.ss.util.CellRangeAddress(0, 0, 0, 6));
 

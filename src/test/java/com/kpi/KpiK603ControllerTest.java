@@ -95,6 +95,15 @@ class KpiK603ControllerTest {
             assertEquals("Tong hop", wb.getSheetName(1));
             assertEquals("Huongdan", wb.getSheetName(2));
 
+            Sheet detailSheet = wb.getSheet("Danh sach Khoa - Bo mon");
+            Row dHeader = detailSheet.getRow(3);
+            assertNotNull(dHeader);
+            assertEquals("STT", dHeader.getCell(0).getStringCellValue());
+            assertEquals("Năm / Kỳ", dHeader.getCell(1).getStringCellValue());
+            assertEquals("Tên Khoa / Bộ môn", dHeader.getCell(2).getStringCellValue());
+            assertEquals("Trạng thái đánh giá nội bộ", dHeader.getCell(3).getStringCellValue());
+            assertTrue(dHeader.getCell(4) == null || dHeader.getCell(4).getStringCellValue().isEmpty());
+
             Sheet summarySheet = wb.getSheet("Tong hop");
             Row header = summarySheet.getRow(3);
             assertNotNull(header);
@@ -107,9 +116,11 @@ class KpiK603ControllerTest {
             assertNotNull(row5);
             assertEquals(CellType.FORMULA, row5.getCell(1).getCellType());
             assertTrue(row5.getCell(1).getCellFormula().contains("COUNTIFS"));
+            assertTrue(row5.getCell(1).getCellFormula().contains("$C$5:$C$64"));
             assertTrue(row5.getCell(1).getCellFormula().contains("A5"));
             assertEquals(CellType.FORMULA, row5.getCell(2).getCellType());
             assertTrue(row5.getCell(2).getCellFormula().contains("COUNTIFS"));
+            assertTrue(row5.getCell(2).getCellFormula().contains("$D$5:$D$64"));
             assertTrue(row5.getCell(2).getCellFormula().contains("A5"));
         }
     }
@@ -198,17 +209,13 @@ class KpiK603ControllerTest {
             Sheet detailSheet = wb.getSheet("Danh sach Khoa - Bo mon");
             Row r5 = detailSheet.getRow(4);
             r5.getCell(1).setCellValue("2026");
-            r5.getCell(2).setCellValue("CNTT");
-            r5.getCell(3).setCellValue("Khoa Công nghệ thông tin");
-            r5.getCell(4).setCellValue("Khoa");
-            r5.getCell(5).setCellValue("Đã đánh giá");
+            r5.getCell(2).setCellValue("Khoa Công nghệ thông tin");
+            r5.getCell(3).setCellValue("Đã đánh giá");
 
             Row r6 = detailSheet.getRow(5);
             r6.getCell(1).setCellValue("2026");
-            r6.getCell(2).setCellValue("DTVT");
-            r6.getCell(3).setCellValue("Khoa Điện tử Viễn thông");
-            r6.getCell(4).setCellValue("Khoa");
-            r6.getCell(5).setCellValue("Chưa đánh giá");
+            r6.getCell(2).setCellValue("Khoa Điện tử Viễn thông");
+            r6.getCell(3).setCellValue("Chưa đánh giá");
 
             wb.write(out);
         }
@@ -265,6 +272,15 @@ class KpiK603ControllerTest {
         assertEquals(2, savedSummary.get(0).get("total_units"));
         assertEquals(1, savedSummary.get(0).get("evaluated_units"));
         assertEquals(1, savedSummary.get(0).get("not_evaluated_units"));
-        verify(jdbcTemplate, times(1)).batchUpdate(startsWith("INSERT INTO dbo.kpi_k603_internal_audit_details"), any(BatchPreparedStatementSetter.class));
+        org.mockito.ArgumentCaptor<BatchPreparedStatementSetter> setterCaptor =
+                org.mockito.ArgumentCaptor.forClass(BatchPreparedStatementSetter.class);
+        verify(jdbcTemplate, times(1)).batchUpdate(startsWith("INSERT INTO dbo.kpi_k603_internal_audit_details"), setterCaptor.capture());
+
+        java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+        setterCaptor.getValue().setValues(ps, 0);
+        verify(ps).setNull(4, java.sql.Types.NVARCHAR);
+        verify(ps).setString(5, "Khoa Công nghệ thông tin");
+        verify(ps).setString(6, "Khoa");
+        verify(ps).setBoolean(7, true);
     }
 }

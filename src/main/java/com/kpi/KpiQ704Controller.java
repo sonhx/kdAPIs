@@ -96,13 +96,33 @@ public class KpiQ704Controller {
      * Triggers recalculation of KPI Q7.04 from S-Link surveys.
      * Supports both POST and GET for seamless UI integration.
      *
-     * @param forceAll If true, forces recalculation for all historical campaigns
+     * @param forceAll        If true, forces recalculation for all historical campaigns
+     * @param periodCode      Optional target cycle period code (e.g. TERM_2024-2025_HK2) for Hồi tố / single-cycle sync
+     * @param period          Optional alias for periodCode
+     * @param periodId        Optional target period_id in period_instances
+     * @param overwriteLocked If true, confirms overwriting a period that is manually locked (is_auto_locked = 1)
      */
     @RequestMapping(value = {"", "/recalculate", "/calculate"}, method = {RequestMethod.GET, RequestMethod.POST}, produces = "application/json;charset=UTF-8")
-    public ResponseEntity<String> recalculate(@RequestParam(value = "forceAll", defaultValue = "false") boolean forceAll) {
-        log.info("Received recalculation request for KPI Q7.04 (forceAll={})", forceAll);
+    public ResponseEntity<String> recalculate(
+            @RequestParam(value = "forceAll", defaultValue = "false") boolean forceAll,
+            @RequestParam(value = "periodCode", required = false) String periodCode,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "periodId", required = false) Integer periodId,
+            @RequestParam(value = "overwriteLocked", defaultValue = "false") boolean overwriteLocked) {
+        String rawPeriod = (periodCode != null && !periodCode.trim().isEmpty())
+                ? periodCode.trim()
+                : (period != null && !period.trim().isEmpty() ? period.trim() : null);
+        String normalizedPeriodCode = null;
+        if (rawPeriod != null) {
+            TermPeriodInfo parsed = parseTermPeriod(rawPeriod);
+            normalizedPeriodCode = parsed != null ? parsed.periodCode : rawPeriod;
+        }
+        log.info("Received recalculation request for KPI Q7.04 (forceAll={}, periodCode={}, periodId={}, overwriteLocked={})",
+                forceAll, normalizedPeriodCode, periodId, overwriteLocked);
         try {
-            JSONObject result = calculationService.calculateAndSaveQ704(null, forceAll);
+            JSONObject result = (normalizedPeriodCode != null || periodId != null || overwriteLocked)
+                    ? calculationService.calculateAndSaveQ704(null, forceAll, normalizedPeriodCode, periodId, overwriteLocked)
+                    : calculationService.calculateAndSaveQ704(null, forceAll);
             return jsonOk(result);
         } catch (Exception e) {
             log.error("Error triggering Q7.04 recalculation: ", e);

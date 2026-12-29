@@ -71,72 +71,160 @@ class KpiT103ControllerTest {
             assertNotNull(hcm);
             assertNotNull(guide);
 
-            // Verify header row (row 4 / index 3) has 8 columns, NO Ghi chú, NO parenthetical notes, NO percentage columns
+            // Verify header row (row 4 / index 3) has 6 columns: TT, Mã ngành, Tên ngành, Khối ngành, Số SV tốt nghiệp đúng hạn, Tổng sinh viên khóa học
             Row header = hn.getRow(3);
             assertNotNull(header);
-            assertEquals(8, header.getLastCellNum());
-            assertEquals("Số SV đầu khóa", header.getCell(4).getStringCellValue());
-            assertEquals("Số SV cuối khóa", header.getCell(5).getStringCellValue());
+            assertEquals(6, header.getLastCellNum());
+            assertEquals("TT", header.getCell(0).getStringCellValue());
+            assertEquals("Mã ngành /\nCTĐT", header.getCell(1).getStringCellValue());
+            assertEquals("Tên ngành / Chương trình đào tạo (Hệ Đại học)", header.getCell(2).getStringCellValue());
+            assertEquals("Khối ngành", header.getCell(3).getStringCellValue());
+            assertEquals("Số SV tốt nghiệp\nđúng hạn", header.getCell(4).getStringCellValue());
+            assertEquals("Tổng sinh viên khóa học", header.getCell(5).getStringCellValue());
             for (int c = 0; c < header.getLastCellNum(); c++) {
                 String h = header.getCell(c).getStringCellValue();
                 assertFalse(h.contains("%") || h.toLowerCase().contains("tỷ lệ"),
                     "Template should ask for numbers only, found header: " + h);
                 assertFalse(h.toLowerCase().contains("ghi chú"),
                     "Template should not have Ghi chú column, found: " + h);
+                assertFalse(h.toLowerCase().contains("đầu khóa") || h.toLowerCase().contains("cuối khóa") || h.toLowerCase().contains("đủ đk"),
+                    "Removed legacy column found: " + h);
             }
 
-            // Fill numeric counts ONLY (no formulas, no percentages) on HN sheet starting at Row 5 (index 4)
+            // Verify both HN and HCM keep only 1 sample row (TT = 1) + 39 blank numbered rows (TT = 2..40)
+            for (Sheet campusSheet : Arrays.asList(hn, hcm)) {
+                Row sampleRow = campusSheet.getRow(4);
+                assertNotNull(sampleRow);
+                assertEquals(1, (int) sampleRow.getCell(0).getNumericCellValue());
+                assertEquals("7480201", sampleRow.getCell(1).getStringCellValue());
+                assertEquals("Ngành Công nghệ thông tin", sampleRow.getCell(2).getStringCellValue());
+                assertEquals("Khối Kỹ thuật", sampleRow.getCell(3).getStringCellValue());
+                assertEquals(CellType.BLANK, sampleRow.getCell(4).getCellType());
+                assertEquals(CellType.BLANK, sampleRow.getCell(5).getCellType());
+
+                for (int tt = 2; tt <= 40; tt++) {
+                    Row blankRow = campusSheet.getRow(4 + tt - 1);
+                    assertNotNull(blankRow, "Expected blank row for TT=" + tt);
+                    assertEquals(tt, (int) blankRow.getCell(0).getNumericCellValue());
+                    for (int c = 1; c <= 5; c++) {
+                        assertEquals(CellType.BLANK, blankRow.getCell(c).getCellType(),
+                            "Expected blank cell at sheet " + campusSheet.getSheetName() + " TT=" + tt + " col=" + c);
+                    }
+                }
+            }
+
+            // Verify Huongdan long wrapped lines have sufficient row height and wrapText enabled
+            boolean checkedLongGuideRow = false;
+            for (int r = 0; r <= guide.getLastRowNum(); r++) {
+                Row gRow = guide.getRow(r);
+                if (gRow == null || gRow.getCell(0) == null) continue;
+                String txt = gRow.getCell(0).getStringCellValue();
+                if (txt != null && txt.length() > 100) {
+                    assertTrue(gRow.getHeightInPoints() > 30f,
+                        "Long Huongdan row " + (r + 1) + " height too small: " + gRow.getHeightInPoints());
+                    assertTrue(gRow.getCell(0).getCellStyle().getWrapText(),
+                        "Long Huongdan row " + (r + 1) + " should have wrapText enabled");
+                    checkedLongGuideRow = true;
+                }
+            }
+            assertTrue(checkedLongGuideRow, "Expected at least one long wrapped row in Huongdan");
+
+            // Fill numeric counts ONLY on Row 5 (sample row) and pasted rows in Rows 6..8
             // Row 5 (idx 4): 7480201 Ngành CNTT
-            hn.getRow(4).getCell(4).setCellValue(806);
+            hn.getRow(4).getCell(4).setCellValue(454);
             hn.getRow(4).getCell(5).setCellValue(730);
-            hn.getRow(4).getCell(6).setCellValue(454);
-            hn.getRow(4).getCell(7).setCellValue(454);
 
             // Row 6 (idx 5): 7480201 CNTT hệ CLC (same 7-digit code, different track name!)
-            hn.getRow(5).getCell(4).setCellValue(200);
+            hn.getRow(5).getCell(1).setCellValue("7480201");
+            hn.getRow(5).getCell(2).setCellValue("Chương trình Công nghệ thông tin hệ CLC");
+            hn.getRow(5).getCell(3).setCellValue("Khối Kỹ thuật");
+            hn.getRow(5).getCell(4).setCellValue(114);
             hn.getRow(5).getCell(5).setCellValue(184);
-            hn.getRow(5).getCell(6).setCellValue(114);
-            hn.getRow(5).getCell(7).setCellValue(114);
 
-            // Row 7 (idx 6): 7340101 QTKD left blank -> should be skipped
-            // Row 8 (idx 7): 7340115 Marketing
-            hn.getRow(7).getCell(4).setCellValue(300);
-            hn.getRow(7).getCell(5).setCellValue(280);
-            hn.getRow(7).getCell(6).setCellValue(240);
-            hn.getRow(7).getCell(7).setCellValue(238);
+            // Row 7 (idx 6): 7340115 Marketing
+            hn.getRow(6).getCell(1).setCellValue("7340115");
+            hn.getRow(6).getCell(2).setCellValue("Ngành Marketing");
+            hn.getRow(6).getCell(3).setCellValue("Khối Kinh tế & TT");
+            hn.getRow(6).getCell(4).setCellValue(238);
+            hn.getRow(6).getCell(5).setCellValue(280);
 
-            // Append a custom brand-new major row at bottom + a manual "Tổng cộng" row that must be ignored
-            Row customRow = hn.getRow(8);
-            customRow.getCell(1).setCellValue("7480199");
-            customRow.getCell(2).setCellValue("Ngành mới thử nghiệm");
-            customRow.getCell(3).setCellValue("Khối Kỹ thuật");
-            customRow.getCell(4).setCellValue(50);
-            customRow.getCell(5).setCellValue(46);
-            customRow.getCell(6).setCellValue(40);
-            customRow.getCell(7).setCellValue(40);
+            // Row 8 (idx 7): Custom brand-new major row
+            hn.getRow(7).getCell(1).setCellValue("7480199");
+            hn.getRow(7).getCell(2).setCellValue("Ngành mới thử nghiệm");
+            hn.getRow(7).getCell(3).setCellValue("Khối Kỹ thuật");
+            hn.getRow(7).getCell(4).setCellValue(40);
+            hn.getRow(7).getCell(5).setCellValue(46);
 
-            Row footerRow = hn.createRow(12);
+            // Add a manual "Tổng cộng" footer row below TT=40 that must be ignored
+            Row footerRow = hn.createRow(45);
             footerRow.createCell(2).setCellValue("Tổng cộng");
             footerRow.createCell(4).setCellValue(9999);
             footerRow.createCell(5).setCellValue(9999);
-            footerRow.createCell(6).setCellValue(9999);
-            footerRow.createCell(7).setCellValue(9999);
 
             FormulaEvaluator eval = wb.getCreationHelper().createFormulaEvaluator();
             KpiT103Controller.SheetData parsed = KpiT103Controller.parseSheet(hn, eval, "HN");
 
-            // 4 non-zero rows (QTKD blank skipped, Tổng cộng footer ignored)
+            // 4 non-zero rows (remaining TT blank rows skipped, Tổng cộng footer ignored)
             assertEquals(4, parsed.majors.size());
 
-            // Technical = 730 + 184 + 46 = 960 final, 454 + 114 + 40 = 608 graduated -> 63.33%
-            assertEquals(1056, parsed.technical.initialStudents);
+            // Technical = 730 + 184 + 46 = 960 total, 454 + 114 + 40 = 608 graduated -> 63.33%
             assertEquals(960, parsed.technical.finalStudents);
             assertEquals(608, parsed.technical.graduatedStudents);
             assertEquals(63.33, parsed.technical.rateByFinal, 0.001);
 
-            // Economics = 280 final, 238 graduated -> 85.00%
+            // Economics = 280 total, 238 graduated -> 85.00%
+            assertEquals(280, parsed.economics.finalStudents);
+            assertEquals(238, parsed.economics.graduatedStudents);
+            assertEquals(85.0, parsed.economics.rateByFinal, 0.001);
+        }
+    }
+
+    @Test
+    void legacyEightColumnVerticalSheetStillParsesCleanly() throws Exception {
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            Sheet hn = wb.createSheet("HN");
+            Row header = hn.createRow(3);
+            header.createCell(0).setCellValue("TT");
+            header.createCell(1).setCellValue("Mã ngành /\nCTĐT");
+            header.createCell(2).setCellValue("Tên ngành / Chương trình đào tạo (Hệ Đại học)");
+            header.createCell(3).setCellValue("Khối ngành");
+            header.createCell(4).setCellValue("Số SV đầu khóa");
+            header.createCell(5).setCellValue("Số SV cuối khóa");
+            header.createCell(6).setCellValue("Số SV đủ ĐK\nxét tốt nghiệp");
+            header.createCell(7).setCellValue("Số SV tốt nghiệp\nđúng hạn");
+
+            Row r5 = hn.createRow(4);
+            r5.createCell(0).setCellValue(1);
+            r5.createCell(1).setCellValue("7480201");
+            r5.createCell(2).setCellValue("Ngành Công nghệ thông tin");
+            r5.createCell(3).setCellValue("Khối Kỹ thuật");
+            r5.createCell(4).setCellValue(806);
+            r5.createCell(5).setCellValue(730);
+            r5.createCell(6).setCellValue(454);
+            r5.createCell(7).setCellValue(454);
+
+            Row r6 = hn.createRow(5);
+            r6.createCell(0).setCellValue(2);
+            r6.createCell(1).setCellValue("7340115");
+            r6.createCell(2).setCellValue("Ngành Marketing");
+            r6.createCell(3).setCellValue("Khối Kinh tế & TT");
+            r6.createCell(4).setCellValue(300);
+            r6.createCell(5).setCellValue(280);
+            r6.createCell(6).setCellValue(240);
+            r6.createCell(7).setCellValue(238);
+
+            FormulaEvaluator eval = wb.getCreationHelper().createFormulaEvaluator();
+            KpiT103Controller.SheetData parsed = KpiT103Controller.parseSheet(hn, eval, "HN");
+
+            assertEquals(2, parsed.majors.size());
+            assertEquals(806, parsed.technical.initialStudents);
+            assertEquals(730, parsed.technical.finalStudents);
+            assertEquals(454, parsed.technical.eligibleStudents);
+            assertEquals(454, parsed.technical.graduatedStudents);
+            assertEquals(62.19, parsed.technical.rateByFinal, 0.001);
             assertEquals(300, parsed.economics.initialStudents);
             assertEquals(280, parsed.economics.finalStudents);
+            assertEquals(240, parsed.economics.eligibleStudents);
             assertEquals(238, parsed.economics.graduatedStudents);
             assertEquals(85.0, parsed.economics.rateByFinal, 0.001);
         }

@@ -30,12 +30,13 @@ public class SurveyAutoIgnoreJob {
     }
 
     /**
-     * Daily auto-ignore scan running at 00:20 AM (20 minutes after midnight).
-     * Cron expression: "0 20 0 * * *"
+     * Daily auto-ignore scan running at 02:45 AM (after survey sync at 01:00 and
+     * detail sync at 02:00, before stats recompute at 03:00).
+     * Cron expression: "0 45 2 * * *"
      */
-    @Scheduled(cron = "0 20 0 * * *")
+    @Scheduled(cron = "0 45 2 * * *")
     public void runDailySurveyAutoIgnoreScan() {
-        log.info("Starting scheduled daily survey auto-ignore scan at 00:20 AM...");
+        log.info("Starting scheduled daily survey auto-ignore scan at 02:45 AM...");
         try {
             int totalAutoIgnored = executeAutoIgnoreScan();
             log.info("Completed daily survey auto-ignore scan. Total surveys auto-flagged as ignored: {}", totalAutoIgnored);
@@ -113,7 +114,13 @@ public class SurveyAutoIgnoreJob {
                                             ") r ON s.id = r.survey_id " +
                                             "WHERE ISNULL(s.is_ignored, 0) = 0 " +
                                             "  AND ISNULL(r.resp_count, 0) < ? " +
-                                            "  AND (s.is_active = 0 OR s.created_at <= DATEADD(day, -3, GETDATE()))";
+                                            "  AND (s.is_active = 0 OR s.created_at <= DATEADD(day, -3, GETDATE())) " +
+                                            "  AND NOT EXISTS (" +
+                                            "      SELECT 1 FROM dbo.survey_campaigns sc " +
+                                            "      WHERE sc.survey_id = s.id " +
+                                            "        AND sc.is_active = 1 " +
+                                            "        AND (sc.end_time IS NULL OR sc.end_time >= DATEADD(day, -3, GETDATE()))" +
+                                            "  )";
                     int lowCount = jdbcTemplate.update(lowResponseSql, minResponses);
                     if (lowCount > 0) {
                         log.info("Auto-ignored {} surveys with < {} responses using active Rule ({})", lowCount, minResponses, ruleCode);

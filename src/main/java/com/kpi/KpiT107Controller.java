@@ -50,7 +50,7 @@ public class KpiT107Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiT107Controller.class);
 
-    // Feature flag: set to true to re-enable the 38-column S-Link T1.07 long form by default
+    // Feature flag: set to true to re-enable the legacy 38-column S-Link T1.07 long form by default
     private static final boolean LONG_FORM = false;
 
     private static final String TEMPLATE_FILENAME = "mau_t107_hai_long_sv_ctdt.xlsx";
@@ -100,30 +100,28 @@ public class KpiT107Controller {
 
     /**
      * 1. GET /kpi/t107/template
-     * Downloads the minimal Excel template for T1.07 (or delegates to the 38-column long form when long_form=true).
+     * Downloads the unified 3-column Excel template for T1.07 (for both short and long profiles).
+     * Legacy 38-column S-Link form is preserved & hidden behind legacy_long_form=true (or LONG_FORM=true).
      */
     @GetMapping("/template")
     public ResponseEntity<byte[]> downloadTemplate(
-            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm) {
+            @RequestParam(value = "long_form", defaultValue = "false") boolean longForm,
+            @RequestParam(value = "legacy_long_form", defaultValue = "false") boolean legacyLongForm) {
         try {
-            if ((LONG_FORM || longForm) && surveyT107Service != null) {
+            if ((LONG_FORM || legacyLongForm) && surveyT107Service != null) {
                 byte[] longBytes = surveyT107Service.generateT107ExcelTemplate();
                 return buildXlsxDownloadResponse(longBytes);
             }
 
-            String[] possiblePaths = {
-                "e:/eclipse-workspace/qa-ims/apps/qa-dashboard/public/templates/" + TEMPLATE_FILENAME,
-                "e:/eclipse-workspace/qa-ims/apps/qa-ims/public/templates/" + TEMPLATE_FILENAME,
-                "public/templates/" + TEMPLATE_FILENAME
-            };
-            for (String p : possiblePaths) {
-                File f = new File(p);
-                if (f.exists() && f.canRead()) {
-                    byte[] data = Files.readAllBytes(Paths.get(p));
-                    return buildXlsxDownloadResponse(data);
-                }
+            String profile = longForm ? KpiTemplateProfileHelper.PROFILE_LONG : KpiTemplateProfileHelper.PROFILE_SHORT;
+            byte[] canonicalBytes = KpiTemplateProfileHelper.loadCanonicalTemplate(TEMPLATE_FILENAME, profile, TEMPLATE_FILENAME);
+            if (canonicalBytes != null) {
+                canonicalBytes = KpiTemplateProfileHelper.stampKeywordsIfMissing(canonicalBytes, profile, "T1.07", TEMPLATE_FILENAME);
+                return buildXlsxDownloadResponse(canonicalBytes);
             }
+
             byte[] fallback = buildFallbackWorkbook();
+            fallback = KpiTemplateProfileHelper.stampKeywordsIfMissing(fallback, profile, "T1.07", TEMPLATE_FILENAME);
             return buildXlsxDownloadResponse(fallback);
         } catch (Exception e) {
             log.error("Error downloading T1.07 template", e);
@@ -976,37 +974,36 @@ public class KpiT107Controller {
     private byte[] buildFallbackWorkbook() throws Exception {
         try (XSSFWorkbook wb = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             XSSFSheet sheet = wb.createSheet("T1.07 - Hai long SV");
-            sheet.setColumnWidth(0, 3000);
-            sheet.setColumnWidth(1, 5000);
-            sheet.setColumnWidth(2, 6000);
-            sheet.setColumnWidth(3, 9000);
+            sheet.setColumnWidth(0, 5000);
+            sheet.setColumnWidth(1, 6000);
+            sheet.setColumnWidth(2, 9000);
 
-            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
+            sheet.addMergedRegion(new CellRangeAddress(0, 0, 0, 2));
             sheet.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
 
-            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
+            sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, 2));
             sheet.createRow(1).createCell(0)
                  .setCellValue("Biểu mẫu nhập liệu KPI T1.07 — MỨC ĐỘ HÀI LÒNG SINH VIÊN VỀ CHƯƠNG TRÌNH ĐÀO TẠO");
 
             Row header = sheet.createRow(3);
-            header.createCell(0).setCellValue("STT");
-            header.createCell(1).setCellValue("Học kỳ");
-            header.createCell(2).setCellValue("Năm học");
-            header.createCell(3).setCellValue("Điểm trung bình (1–5)");
+            header.createCell(0).setCellValue("Học kỳ");
+            header.createCell(1).setCellValue("Năm học");
+            header.createCell(2).setCellValue("Điểm trung bình (1–5)");
 
             Row sample = sheet.createRow(4);
-            sample.createCell(0).setCellValue(1);
-            sample.createCell(1).setCellValue("HK1");
-            sample.createCell(2).setCellValue("2025-2026");
+            sample.createCell(0).setCellValue("HK1");
+            sample.createCell(1).setCellValue("2025-2026");
 
             XSSFSheet guide = wb.createSheet("Huongdan");
             guide.setColumnWidth(0, 24000);
             guide.createRow(0).createCell(0)
-                 .setCellValue("HƯỚNG DẪN NHẬP LIỆU KPI T1.07 — MỨC ĐỘ HÀI LÒNG SINH VIÊN VỀ CHƯƠNG TRÌNH ĐÀO TẠO");
+                 .setCellValue("HƯỚNG DẪN SỬ DỤNG BIỂU MẪU NHẬP LIỆU KPI T1.07 — MỨC ĐỘ HÀI LÒNG SINH VIÊN VỀ CHƯƠNG TRÌNH ĐÀO TẠO");
             guide.createRow(1).createCell(0)
-                 .setCellValue("1. Chọn Học kỳ (HK1, HK2 hoặc HK3) và Năm học (YYYY-YYYY) khớp với kỳ đang chọn trên thẻ KPI.");
+                 .setCellValue("1. Biểu mẫu rút gọn (3 cột) được áp dụng thống nhất cho cả QA-Dashboard và QA-IMS.");
             guide.createRow(2).createCell(0)
-                 .setCellValue("2. Nhập Điểm trung bình khảo sát toàn Học viện theo thang 1.00 – 5.00 (ví dụ: 4.10).");
+                 .setCellValue("2. Cột A (Học kỳ): HK1, HK2 hoặc HK3. Cột B (Năm học): yyyy-yyyy khớp với kỳ đang chọn trên thẻ KPI.");
+            guide.createRow(3).createCell(0)
+                 .setCellValue("3. Cột C (Điểm trung bình 1–5): nhập số thập phân từ 1.00 đến 5.00 (ví dụ: 4.10).");
 
             wb.setActiveSheet(0);
             wb.write(out);

@@ -252,23 +252,13 @@ public class KpiG209CalculationService {
                             continue;
                         }
 
-                        // Sync final/latest responses from S-Link for this cycle's survey (even if campaign is closed)
-                        if (surveySyncScheduler != null && syncedSurveyIds.add(surveyId)) {
-                            try {
-                                log.info("Syncing latest responses from S-Link for targeted cycle {} (survey {}, campaign {})...",
-                                        periodRes.periodCode, surveyId, campaignId);
-                                surveySyncScheduler.syncSurveyDetailsById(surveyId);
-                            } catch (Exception ex) {
-                                log.warn("Notice syncing responses from Slink API for survey {}: {}", surveyId, ex.getMessage());
-                            }
-                        }
-
                         QuestionMeta targetQuestion = findTargetQuestion(surveyId);
                         if (targetQuestion == null) {
                             log.warn("Target question '{}' not found in survey {}", questionKeyword, surveyId);
                             continue;
                         }
 
+                        // Compute directly from local synced DB so missing/empty historical cycles return WARNING immediately instead of hanging on S-Link API
                         LikertCalculationResult calcRes = calculateCampaignLikertScores(surveyId, campaignId, targetQuestion);
                         if (calcRes.totalRespondents > 0) {
                             PeriodCampaignData pData = periodCampaignMap.computeIfAbsent(

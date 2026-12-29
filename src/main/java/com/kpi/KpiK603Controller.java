@@ -221,17 +221,14 @@ public class KpiK603Controller {
 
             // Sheet 1: Danh sach Khoa - Bo mon
             XSSFSheet wsDetail = wb.createSheet("Danh sach Khoa - Bo mon");
-            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 9));
-            wsDetail.createRow(0).createCell(0).setCellValue("BIỂU MẪU KPI K6.03: DANH SÁCH KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ");
-            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 9));
-            wsDetail.createRow(1).createCell(0).setCellValue("Liệt kê toàn bộ Khoa / Bộ môn trong kỳ báo cáo và đánh dấu trạng thái Đã đánh giá / Chưa đánh giá.");
+            wsDetail.addMergedRegion(new CellRangeAddress(0, 0, 0, 3));
+            wsDetail.createRow(0).createCell(0).setCellValue("HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG");
+            wsDetail.addMergedRegion(new CellRangeAddress(1, 1, 0, 3));
+            wsDetail.createRow(1).createCell(0).setCellValue("Biểu mẫu nhập liệu KPI K6.03 — TỶ LỆ KHOA / BỘ MÔN ĐƯỢC ĐÁNH GIÁ NỘI BỘ");
 
             Row hRow = wsDetail.createRow(3);
             String[] headers = {
-                "STT", "Năm / Kỳ (*)", "Mã đơn vị", "Tên Khoa / Bộ môn (*)",
-                "Loại đơn vị", "Trạng thái đánh giá nội bộ (*)",
-                "Ngày đánh giá", "Số QĐ / Biên bản",
-                "Kết quả đánh giá", "Đơn vị / Trưởng đoàn đánh giá"
+                "STT", "Năm / Kỳ", "Tên Khoa / Bộ môn", "Trạng thái đánh giá nội bộ"
             };
             for (int i = 0; i < headers.length; i++) {
                 hRow.createCell(i).setCellValue(headers[i]);
@@ -254,7 +251,10 @@ public class KpiK603Controller {
             for (int i = 0; i < sHeaders.length; i++) {
                 sHeader.createCell(i).setCellValue(sHeaders[i]);
             }
-            wsSummary.createRow(4).createCell(0).setCellValue("2026");
+            Row sRow5 = wsSummary.createRow(4);
+            sRow5.createCell(0).setCellValue("2026");
+            sRow5.createCell(1).setCellFormula("COUNTIFS('Danh sach Khoa - Bo mon'!$B$5:$B$34,A5,'Danh sach Khoa - Bo mon'!$C$5:$C$34,\"<>\")");
+            sRow5.createCell(2).setCellFormula("COUNTIFS('Danh sach Khoa - Bo mon'!$B$5:$B$34,A5,'Danh sach Khoa - Bo mon'!$D$5:$D$34,\"Đã đánh giá\")");
 
             // Sheet 3: Huongdan
             XSSFSheet wsInfo = wb.createSheet("Huongdan");
@@ -1034,43 +1034,55 @@ public class KpiK603Controller {
             List<String> validationErrors) {
 
         int headerRowIdx = -1;
-        int colPeriod = 1, colCode = 2, colName = 3, colType = 4, colStatus = 5;
-        int colDate = 6, colDecision = 7, colResult = 8, colAuditor = 9, colNotes = -1;
+        int colPeriod = 1, colName = 2, colStatus = 3;
+        int colCode = -1, colType = -1, colDate = -1, colDecision = -1, colResult = -1, colAuditor = -1, colNotes = -1;
 
         int maxScan = Math.min(12, sheet.getLastRowNum());
         for (int r = 0; r <= maxScan; r++) {
             Row row = sheet.getRow(r);
             if (row == null) continue;
+            int rPeriod = 1, rCode = -1, rName = -1, rType = -1, rStatus = -1;
+            int rDate = -1, rDecision = -1, rResult = -1, rAuditor = -1, rNotes = -1;
             boolean hasUnitName = false;
             boolean hasStatus = false;
             for (int c = 0; c < row.getLastCellNum(); c++) {
                 String txt = normalizeText(getCellString(row.getCell(c), evaluator));
                 if (txt.contains("ten khoa") || txt.contains("khoa / bo mon") || txt.contains("ten don vi")) {
                     hasUnitName = true;
-                    colName = c;
+                    rName = c;
                 } else if (txt.contains("trang thai") || txt.contains("da danh gia")) {
                     hasStatus = true;
-                    colStatus = c;
+                    rStatus = c;
                 } else if (txt.contains("nam") || txt.contains("ky")) {
-                    colPeriod = c;
+                    rPeriod = c;
                 } else if (txt.contains("ma don vi") || txt.contains("ma khoa")) {
-                    colCode = c;
+                    rCode = c;
                 } else if (txt.contains("loai don vi")) {
-                    colType = c;
+                    rType = c;
                 } else if (txt.contains("ngay danh gia")) {
-                    colDate = c;
+                    rDate = c;
                 } else if (txt.contains("so qd") || txt.contains("bien ban") || txt.contains("quyet dinh")) {
-                    colDecision = c;
+                    rDecision = c;
                 } else if (txt.contains("ket qua")) {
-                    colResult = c;
+                    rResult = c;
                 } else if (txt.contains("truong doan") || txt.contains("don vi danh gia") || txt.contains("don vi / truong doan")) {
-                    colAuditor = c;
+                    rAuditor = c;
                 } else if (txt.contains("ghi chu")) {
-                    colNotes = c;
+                    rNotes = c;
                 }
             }
             if (hasUnitName && hasStatus) {
                 headerRowIdx = r;
+                colPeriod = rPeriod;
+                colCode = rCode;
+                colName = rName;
+                colType = rType;
+                colStatus = rStatus;
+                colDate = rDate;
+                colDecision = rDecision;
+                colResult = rResult;
+                colAuditor = rAuditor;
+                colNotes = rNotes;
                 break;
             }
         }
@@ -1085,7 +1097,7 @@ public class KpiK603Controller {
             if (row == null) continue;
 
             String unitName = getCellString(row.getCell(colName), evaluator);
-            String unitCode = getCellString(row.getCell(colCode), evaluator);
+            String unitCode = colCode >= 0 ? getCellString(row.getCell(colCode), evaluator) : "";
             String statusStr = getCellString(row.getCell(colStatus), evaluator);
 
             // Skip blank template rows
@@ -1102,8 +1114,8 @@ public class KpiK603Controller {
             PeriodInfo pi = normalizePeriod(periodRaw, defaultPeriod.periodCode);
             periodMeta.putIfAbsent(pi.periodCode, pi);
 
-            LocalDate evalDate = parseLocalDate(row.getCell(colDate), evaluator);
-            String evalResult = getCellString(row.getCell(colResult), evaluator);
+            LocalDate evalDate = colDate >= 0 ? parseLocalDate(row.getCell(colDate), evaluator) : null;
+            String evalResult = colResult >= 0 ? getCellString(row.getCell(colResult), evaluator) : "";
             boolean isEvaluated = Boolean.TRUE.equals(parseEvaluatedStatus(statusStr, evalDate, evalResult));
 
             AuditDetailRow dr = new AuditDetailRow();
@@ -1112,13 +1124,13 @@ public class KpiK603Controller {
             dr.reportPeriodLabel = pi.label;
             dr.unitCode = unitCode;
             dr.unitName = unitName;
-            dr.unitType = normalizeUnitType(getCellString(row.getCell(colType), evaluator));
+            dr.unitType = colType >= 0 ? normalizeUnitType(getCellString(row.getCell(colType), evaluator)) : "Khoa";
             dr.isEvaluated = isEvaluated;
             dr.evaluationStatus = isEvaluated ? "EVALUATED" : "NOT_EVALUATED";
             dr.evaluationDate = evalDate;
-            dr.auditDecisionNo = getCellString(row.getCell(colDecision), evaluator);
+            dr.auditDecisionNo = colDecision >= 0 ? getCellString(row.getCell(colDecision), evaluator) : "";
             dr.evaluationResult = evalResult;
-            dr.leadAuditor = getCellString(row.getCell(colAuditor), evaluator);
+            dr.leadAuditor = colAuditor >= 0 ? getCellString(row.getCell(colAuditor), evaluator) : "";
             dr.notes = colNotes >= 0 ? getCellString(row.getCell(colNotes), evaluator) : "";
             dr.batchId = batchId;
 

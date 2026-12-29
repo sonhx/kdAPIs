@@ -57,10 +57,17 @@ public class KpiH404CalculationService {
      * Calculate and save KPI H4.04 data points into kpi_data_points and kpi_h404_survey_details.
      */
     public JSONObject calculateAndSaveH404(Date referenceDate, boolean forceAll) {
+        return calculateAndSaveH404(referenceDate, forceAll, null, null, false);
+    }
+
+    public JSONObject calculateAndSaveH404(Date referenceDate, boolean forceAll,
+                                           String targetPeriodCode, Integer targetPeriodId,
+                                           boolean overwriteLocked) {
         KpiSpec spec = new KpiSpec(
             KPI_CODE, 35, 6, 3.5, DETAIL_TABLE, surveyPrefix, fallbackSurveyPrefix
         );
-        return support.calculateAndSave(spec, this::findTargetQuestions, referenceDate, forceAll);
+        return support.calculateAndSave(spec, this::findTargetQuestions, referenceDate, forceAll,
+                targetPeriodCode, targetPeriodId, overwriteLocked);
     }
 
     public List<QuestionMeta> findTargetQuestions(String surveyId) {
