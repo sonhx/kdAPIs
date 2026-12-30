@@ -1692,6 +1692,7 @@ public class kpiExtend {
 						else if ("H4.03".equalsIgnoreCase(kCode)) { updateMode = "AUTOMATED"; sourceSystem = "SLINK_SURVEY"; }
 						else if ("H4.04".equalsIgnoreCase(kCode)) { updateMode = "AUTOMATED"; sourceSystem = "SLINK_SURVEY"; }
 						else if ("H4.05".equalsIgnoreCase(kCode)) { updateMode = "AUTOMATED"; sourceSystem = "SLINK_SURVEY"; }
+						else if ("T1.07".equalsIgnoreCase(kCode)) { updateMode = "AUTOMATED"; sourceSystem = "SLINK_SURVEY"; }
 					}
 
 					KpiSyncScheduleInfo sched = getKpiSyncScheduleInfo(kCode);
@@ -2856,6 +2857,8 @@ public class kpiExtend {
 				return new KpiSyncScheduleInfo("DAILY", "Hằng ngày (01:30 AM)", "0 30 1 * * ?", "SLINK_SURVEY", "Khảo sát Sinh viên S-Link");
 			case "H4.05":
 				return new KpiSyncScheduleInfo("DAILY", "Hằng ngày (01:35 AM)", "0 35 1 * * ?", "SLINK_SURVEY", "Khảo sát Sinh viên S-Link");
+			case "T1.07":
+				return new KpiSyncScheduleInfo("DAILY", "Hằng ngày (01:40 AM)", "0 40 1 * * ?", "SLINK_SURVEY", "Khảo sát Sinh viên S-Link");
 			case "D8.04":
 				return new KpiSyncScheduleInfo("DAILY", "Hằng ngày (01:00 AM)", "0 0 1 * * ?", "QA_DASHBOARD", "Dashboard QA (Hệ thống dữ liệu QA)");
 			case "C5.01":
@@ -2922,7 +2925,8 @@ public class kpiExtend {
 			|| code.equals("K6.05") || code.equals("D8.07")
 			|| code.equals("D8.04")
 			|| code.equals("C5.01") || code.equals("C5.02") || code.equals("C5.03") || code.equals("G2.09") || code.equals("Q7.04")
-			|| code.equals("H4.02") || code.equals("H4.03") || code.equals("H4.04") || code.equals("H4.05");
+			|| code.equals("H4.02") || code.equals("H4.03") || code.equals("H4.04") || code.equals("H4.05")
+			|| code.equals("T1.07");
 	}
 
 	public int getOrCreatePeriodInstance(int cycleId, String cycleType, Date date) {

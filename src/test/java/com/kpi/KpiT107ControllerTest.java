@@ -39,6 +39,9 @@ class KpiT107ControllerTest {
     @Mock
     private SurveyT107Service surveyT107Service;
 
+    @Mock
+    private KpiT107CalculationService calculationService;
+
     @InjectMocks
     private KpiT107Controller controller;
 
@@ -296,5 +299,38 @@ class KpiT107ControllerTest {
                 eq(99)
         );
         verify(kpiExtendService).invalidateKpisWithAssignmentsCache();
+    }
+
+    @Test
+    void recalculateAndBreakdownDelegateToCalculationService() throws Exception {
+        org.json.JSONObject syncRes = new org.json.JSONObject()
+                .put("status", "SUCCESS")
+                .put("kpi_code", "T1.07")
+                .put("period_code", "TERM_2026-2027_HK1")
+                .put("actual_value", 4.12);
+        when(calculationService.calculateAndSaveT107(null, true)).thenReturn(syncRes);
+
+        mockMvc.perform(post("/kpi/calculate/t107"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.kpi_code").value("T1.07"))
+                .andExpect(jsonPath("$.actual_value").value(4.12));
+
+        when(calculationService.calculateAndSaveT107(null, true, "TERM_2026-2027_HK1", null, true)).thenReturn(syncRes);
+        mockMvc.perform(post("/kpi/t107/recalculate")
+                        .param("periodCode", "HK1 2026-2027")
+                        .param("overwriteLocked", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"));
+
+        org.json.JSONObject breakdownRes = new org.json.JSONObject()
+                .put("status", "SUCCESS")
+                .put("kpi_code", "T1.07")
+                .put("data", new org.json.JSONArray());
+        when(calculationService.getBreakdown("TERM_2026-2027_HK1")).thenReturn(breakdownRes);
+        mockMvc.perform(get("/kpi/t107/breakdown").param("periodCode", "TERM_2026-2027_HK1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.kpi_code").value("T1.07"));
     }
 }

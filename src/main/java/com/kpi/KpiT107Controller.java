@@ -44,7 +44,7 @@ import java.util.regex.Pattern;
  * - Preserved 38-column S-Link survey template via SurveyT107Service
  */
 @RestController
-@RequestMapping({"/api/kpi/t107", "/kpi/t107"})
+@RequestMapping({"/api/kpi/t107", "/kpi/t107", "/api/kpi/calculate/t107", "/kpi/calculate/t107"})
 @CrossOrigin(origins = "*")
 public class KpiT107Controller {
 
@@ -72,6 +72,9 @@ public class KpiT107Controller {
     @Autowired(required = false)
     private KpiBatchLedgerService batchLedgerService;
 
+    @Autowired(required = false)
+    private KpiT107CalculationService calculationService;
+
     private static class TermPeriodInfo {
         final String term;
         final String schoolYear;
@@ -96,6 +99,71 @@ public class KpiT107Controller {
         String sourceMode;
         String fileName;
         String batchId;
+    }
+
+    /**
+     * 0a. GET/POST /kpi/t107/recalculate | /kpi/calculate/t107
+     * Triggers automated recalculation of KPI T1.07 from S-Link surveys.
+     */
+    @RequestMapping(value = {"", "/recalculate", "/calculate"}, method = {RequestMethod.GET, RequestMethod.POST}, produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> recalculate(
+            @RequestParam(value = "forceAll", defaultValue = "true") boolean forceAll,
+            @RequestParam(value = "periodCode", required = false) String periodCode,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "periodId", required = false) Integer periodId,
+            @RequestParam(value = "overwriteLocked", defaultValue = "false") boolean overwriteLocked) {
+        if (calculationService == null) {
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", "Dịch vụ tính toán tự động T1.07 chưa sẵn sàng.");
+            return jsonServerError(err);
+        }
+        String rawPeriod = (periodCode != null && !periodCode.trim().isEmpty())
+                ? periodCode.trim()
+                : (period != null && !period.trim().isEmpty() ? period.trim() : null);
+        String normalizedPeriodCode = null;
+        if (rawPeriod != null) {
+            TermPeriodInfo parsed = parseTermPeriod(rawPeriod);
+            normalizedPeriodCode = parsed != null ? parsed.periodCode : rawPeriod;
+        }
+        log.info("Received recalculation request for KPI T1.07 (forceAll={}, periodCode={}, periodId={}, overwriteLocked={})",
+                forceAll, normalizedPeriodCode, periodId, overwriteLocked);
+        try {
+            JSONObject result = (normalizedPeriodCode != null || periodId != null || overwriteLocked)
+                    ? calculationService.calculateAndSaveT107(null, forceAll, normalizedPeriodCode, periodId, overwriteLocked)
+                    : calculationService.calculateAndSaveT107(null, forceAll);
+            return jsonOk(result);
+        } catch (Exception e) {
+            log.error("Error triggering T1.07 recalculation: ", e);
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", e.getMessage());
+            return jsonServerError(err);
+        }
+    }
+
+    /**
+     * 0b. GET /kpi/t107/breakdown
+     * Retrieves breakdown of all Likert matrix criteria ratings for KPI T1.07.
+     */
+    @GetMapping(value = "/breakdown", produces = "application/json;charset=UTF-8")
+    public ResponseEntity<String> getBreakdown(@RequestParam(value = "periodCode", required = false) String periodCode) {
+        if (calculationService == null) {
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", "Dịch vụ tính toán tự động T1.07 chưa sẵn sàng.");
+            return jsonServerError(err);
+        }
+        try {
+            JSONObject result = calculationService.getBreakdown(periodCode);
+            return jsonOk(result);
+        } catch (Exception e) {
+            log.error("Error getting T1.07 breakdown: ", e);
+            JSONObject err = new JSONObject();
+            err.put("status", "ERROR");
+            err.put("message", e.getMessage());
+            return jsonServerError(err);
+        }
     }
 
     /**
