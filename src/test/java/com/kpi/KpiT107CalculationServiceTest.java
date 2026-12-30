@@ -13,10 +13,13 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCreator;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.core.SqlParameterValue;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,6 +47,33 @@ class KpiT107CalculationServiceTest {
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(service, "surveyPrefix", "Phiếu khảo sát sinh viên về chương trình đào tạo");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubStreamingAnswers(List<Map<String, String>> rows) {
+        when(jdbcTemplate.query(any(PreparedStatementCreator.class), any(ResultSetExtractor.class)))
+            .thenAnswer(inv -> {
+                ResultSetExtractor<Void> extractor = inv.getArgument(1);
+                ResultSet rs = mock(ResultSet.class);
+                int[] idx = new int[]{-1};
+                when(rs.next()).thenAnswer(n -> ++idx[0] < rows.size());
+                when(rs.getString("response_id")).thenAnswer(g -> rows.get(idx[0]).get("response_id"));
+                when(rs.getString("question_id")).thenAnswer(g -> rows.get(idx[0]).get("question_id"));
+                when(rs.getString("choices")).thenAnswer(g -> rows.get(idx[0]).get("choices"));
+                return extractor.extractData(rs);
+            });
+    }
+
+    private void stubBulkQuestions(String surveyId,
+                                   List<Map<String, Object>> qRows,
+                                   List<Map<String, Object>> rRows,
+                                   List<Map<String, Object>> cRows) {
+        when(jdbcTemplate.queryForList(contains("SELECT q.id, q.block_id, q.question_type, q.content"), eq(surveyId)))
+            .thenReturn(qRows);
+        when(jdbcTemplate.queryForList(contains("INNER JOIN dbo.question_matrix_rows r"), eq(surveyId)))
+            .thenReturn(rRows);
+        when(jdbcTemplate.queryForList(contains("INNER JOIN dbo.question_matrix_cols c"), eq(surveyId)))
+            .thenReturn(cRows);
     }
 
     @Test
@@ -89,28 +119,37 @@ class KpiT107CalculationServiceTest {
     }
 
     @Test
-    void findTargetQuestionsLoadsAllMatrixQuestions() {
-        List<Map<String, Object>> rawRows = List.of(
-            Map.of("id", "Q1", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Chuẩn đầu ra chương trình đào tạo"),
-            Map.of("id", "Q2", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Tầm nhìn – Sứ mạng – Giá trị cốt lõi")
+    void findTargetQuestionsBulkLoadsAllMatrixQuestionsWithoutNPlusOne() {
+        stubBulkQuestions(
+            "S1",
+            List.of(
+                Map.of("id", "Q1", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Chuẩn đầu ra chương trình đào tạo"),
+                Map.of("id", "Q2", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Tầm nhìn – Sứ mạng – Giá trị cốt lõi")
+            ),
+            List.of(
+                Map.of("question_id", "Q1", "id", "R1", "content", "CĐR rõ ràng"),
+                Map.of("question_id", "Q2", "id", "R2", "content", "Sứ mạng phù hợp")
+            ),
+            List.of(
+                Map.of("question_id", "Q1", "id", "C1", "content", "5 = Rất đồng ý"),
+                Map.of("question_id", "Q2", "id", "C2", "content", "4 = Hài lòng")
+            )
         );
-        when(jdbcTemplate.queryForList(contains("GridSingleChoice"), eq("S1"))).thenReturn(rawRows);
-        List<QuestionMeta> expected = List.of(
-            new QuestionMeta("Q1", "GridSingleChoice", "Chuẩn đầu ra chương trình đào tạo", Collections.emptyMap(), Collections.emptyMap()),
-            new QuestionMeta("Q2", "GridSingleChoice", "Tầm nhìn – Sứ mạng – Giá trị cốt lõi", Collections.emptyMap(), Collections.emptyMap())
-        );
-        when(support.loadQuestionMetaList(rawRows)).thenReturn(expected);
 
         List<QuestionMeta> result = service.findTargetQuestions("S1");
         assertEquals(2, result.size());
-        verify(jdbcTemplate).queryForList(
-            argThat((String sql) -> sql.contains("'GridSingleChoice', 'GridMultipleChoice'")),
-            eq("S1")
-        );
+        assertEquals("R1", result.get(0).matrixRows.keySet().iterator().next());
+        assertEquals("5 = Rất đồng ý", result.get(0).matrixCols.get("C1"));
+        assertEquals("R2", result.get(1).matrixRows.keySet().iterator().next());
+        assertEquals("4 = Hài lòng", result.get(1).matrixCols.get("C2"));
+
+        verify(jdbcTemplate, times(3)).queryForList(contains("CAST(? AS VARCHAR(100))"), eq("S1"));
+        verify(jdbcTemplate, times(3)).queryForList(contains("OPTION (FORCE ORDER, MAXDOP 1)"), eq("S1"));
+        verify(support, never()).loadQuestionMetaList(anyList());
     }
 
     @Test
-    void calculateCampaignAllLikertScoresDeduplicatesRespondentsAndReconcilesRowIds() {
+    void calculateCampaignAllLikertScoresDeduplicatesRespondentsFiltersNonMatrixAndReconcilesRowIds() {
         QuestionMeta q1 = new QuestionMeta(
             "Q1", "GridSingleChoice", "Đánh giá tổng thể CTĐT",
             Map.of("MD5_ROW_1", "Tôi hài lòng với chất lượng tổng thể của CTĐT"),
@@ -132,17 +171,18 @@ class KpiT107CalculationServiceTest {
             Map.of("idHang", "MONGO_RAW_1", "textHang", "  Tôi hài lòng với chất lượng tổng thể của CTĐT  ", "textCot", "3 = Bình thường")
         )).toString();
 
-        when(jdbcTemplate.queryForList(contains("r.id AS response_id"), eq("S1"), eq("C1"), eq("Q1"), eq("Q2")))
-            .thenReturn(List.of(
-                Map.of("response_id", "RESP_1", "question_id", "Q1", "choices", q1Resp1),
-                Map.of("response_id", "RESP_1", "question_id", "Q2", "choices", q2Resp1),
-                Map.of("response_id", "RESP_2", "question_id", "Q1", "choices", q1Resp2)
-            ));
+        stubStreamingAnswers(List.of(
+            Map.of("response_id", "RESP_1", "question_id", "Q1", "choices", q1Resp1),
+            Map.of("response_id", "RESP_1", "question_id", "Q2", "choices", q2Resp1),
+            Map.of("response_id", "RESP_2", "question_id", "Q1", "choices", q1Resp2),
+            // Non-target question should be ignored in Java filter
+            Map.of("response_id", "RESP_3", "question_id", "Q_SINGLE_CHOICE", "choices", "[\"Chính quy\"]")
+        ));
 
         KpiT107CalculationService.CampaignCalculationResult calc =
             service.calculateCampaignAllLikertScores("S1", "C1", List.of(q1, q2));
 
-        // 2 distinct respondents (RESP_1 answered both Q1 and Q2 -> counted ONCE)
+        // 2 distinct respondents (RESP_1 answered both Q1 and Q2 -> counted ONCE; RESP_3 ignored)
         assertEquals(2, calc.totalRespondents);
         assertEquals(3, calc.totalItemRatings);
         // (5 + 4 + 3) / 3 = 4.00
@@ -165,14 +205,12 @@ class KpiT107CalculationServiceTest {
         when(jdbcTemplate.queryForList(contains("WHERE title LIKE ?"), any(SqlParameterValue.class)))
             .thenReturn(List.of(Map.of("id", "S1", "title", "Phiếu khảo sát sinh viên về chương trình đào tạo vào cuối năm học 2026", "is_active", false, "input_method", "")));
 
-        List<Map<String, Object>> qRows = List.of(
-            Map.of("id", "Q1", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Đánh giá tổng thể")
+        stubBulkQuestions(
+            "S1",
+            List.of(Map.of("id", "Q1", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Đánh giá tổng thể")),
+            List.of(Map.of("question_id", "Q1", "id", "R1", "content", "Tôi hài lòng với chất lượng tổng thể của CTĐT")),
+            Collections.emptyList()
         );
-        when(jdbcTemplate.queryForList(contains("GridSingleChoice"), eq("S1"))).thenReturn(qRows);
-        when(support.loadQuestionMetaList(qRows)).thenReturn(List.of(
-            new QuestionMeta("Q1", "GridSingleChoice", "Đánh giá tổng thể",
-                Map.of("R1", "Tôi hài lòng với chất lượng tổng thể của CTĐT"), Collections.emptyMap())
-        ));
 
         Map<String, Object> camp = new HashMap<>();
         camp.put("id", "C1");
@@ -191,8 +229,9 @@ class KpiT107CalculationServiceTest {
         String choices = new JSONArray(List.of(
             Map.of("idHang", "RAW1", "textHang", "Tôi hài lòng với chất lượng tổng thể của CTĐT", "textCot", "4 = Đồng ý")
         )).toString();
-        when(jdbcTemplate.queryForList(contains("r.id AS response_id"), eq("S1"), eq("C1"), eq("Q1")))
-            .thenReturn(List.of(Map.of("response_id", "RESP_1", "question_id", "Q1", "choices", choices)));
+        stubStreamingAnswers(List.of(
+            Map.of("response_id", "RESP_1", "question_id", "Q1", "choices", choices)
+        ));
 
         when(jdbcTemplate.queryForList(contains("FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL"), eq(10), eq(713)))
             .thenReturn(Collections.emptyList());
@@ -240,14 +279,12 @@ class KpiT107CalculationServiceTest {
         when(jdbcTemplate.queryForList(contains("WHERE title LIKE ?"), any(SqlParameterValue.class)))
             .thenReturn(List.of(Map.of("id", "S1", "title", "Phiếu khảo sát sinh viên về chương trình đào tạo 2026", "is_active", false, "input_method", "")));
 
-        List<Map<String, Object>> qRows = List.of(
-            Map.of("id", "Q1", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Đánh giá tổng thể")
+        stubBulkQuestions(
+            "S1",
+            List.of(Map.of("id", "Q1", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Đánh giá tổng thể")),
+            List.of(Map.of("question_id", "Q1", "id", "R1", "content", "Tổng thể")),
+            Collections.emptyList()
         );
-        when(jdbcTemplate.queryForList(contains("GridSingleChoice"), eq("S1"))).thenReturn(qRows);
-        when(support.loadQuestionMetaList(qRows)).thenReturn(List.of(
-            new QuestionMeta("Q1", "GridSingleChoice", "Đánh giá tổng thể",
-                Map.of("R1", "Tổng thể"), Collections.emptyMap())
-        ));
 
         Map<String, Object> camp = new HashMap<>();
         camp.put("id", "C1");
@@ -266,8 +303,9 @@ class KpiT107CalculationServiceTest {
         String choices = new JSONArray(List.of(
             Map.of("idHang", "RAW1", "textHang", "Tổng thể", "textCot", "4 = Hài lòng")
         )).toString();
-        when(jdbcTemplate.queryForList(contains("r.id AS response_id"), eq("S1"), eq("C1"), eq("Q1")))
-            .thenReturn(List.of(Map.of("response_id", "RESP_1", "question_id", "Q1", "choices", choices)));
+        stubStreamingAnswers(List.of(
+            Map.of("response_id", "RESP_1", "question_id", "Q1", "choices", choices)
+        ));
 
         Map<String, Object> lockedDp = new LinkedHashMap<>();
         lockedDp.put("data_id", 555);

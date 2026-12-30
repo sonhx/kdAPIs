@@ -45,7 +45,7 @@ import java.util.regex.Pattern;
  */
 @RestController
 @RequestMapping({"/api/kpi/t107", "/kpi/t107", "/api/kpi/calculate/t107", "/kpi/calculate/t107"})
-@CrossOrigin(origins = "*")
+@CrossOrigin(originPatterns = "*", maxAge = 3600, allowCredentials = "true")
 public class KpiT107Controller {
 
     private static final Logger log = LoggerFactory.getLogger(KpiT107Controller.class);

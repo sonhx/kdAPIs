@@ -11,6 +11,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCreator;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -167,7 +169,7 @@ public class KpiT107CalculationService {
 
                 List<Map<String, Object>> campaigns = jdbcTemplate.queryForList(
                     "SELECT id, survey_id, title, semester_code, semester_name, start_time, end_time, is_active " +
-                    "FROM dbo.survey_campaigns WITH (NOLOCK) WHERE survey_id = ? ORDER BY end_time DESC, start_time DESC, updated_at DESC",
+                    "FROM dbo.survey_campaigns WITH (NOLOCK) WHERE survey_id = CAST(? AS VARCHAR(100)) ORDER BY end_time DESC, start_time DESC, updated_at DESC",
                     surveyId
                 );
 
@@ -211,7 +213,7 @@ public class KpiT107CalculationService {
                     if (!forceAll && !isOpen) {
                         List<Map<String, Object>> existingDetails = jdbcTemplate.queryForList(
                             "SELECT period_id, period_code, total_respondents, average_score, campaign_status " +
-                            "FROM " + DETAIL_TABLE + " WITH (NOLOCK) WHERE campaign_id = ?",
+                            "FROM " + DETAIL_TABLE + " WITH (NOLOCK) WHERE campaign_id = CAST(? AS VARCHAR(100))",
                             campaignId
                         );
                         if (!existingDetails.isEmpty()) {
@@ -493,21 +495,81 @@ public class KpiT107CalculationService {
     }
 
     /**
-     * Option C: Loads ALL Likert matrix questions (GridSingleChoice / GridMultipleChoice) in the survey.
+     * Option C: Bulk-loads ALL Likert matrix questions (GridSingleChoice / GridMultipleChoice)
+     * plus their matrix rows and columns in 3 VARCHAR-casted FORCE ORDER queries (no N+1).
      */
     public List<QuestionMeta> findTargetQuestions(String surveyId) {
-        String sql = "SELECT q.id, q.block_id, q.question_type, q.content, b.title AS block_title " +
-                     "FROM dbo.survey_questions q WITH (NOLOCK) " +
-                     "JOIN dbo.survey_blocks b WITH (NOLOCK) ON q.block_id = b.id " +
-                     "WHERE b.survey_id = ? " +
-                     "  AND q.question_type IN ('GridSingleChoice', 'GridMultipleChoice') " +
-                     "ORDER BY b.id, q.id OPTION (MAXDOP 1)";
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, surveyId);
-        return support.loadQuestionMetaList(rows);
+        String qSql = "SELECT q.id, q.block_id, q.question_type, q.content " +
+                      "FROM dbo.survey_blocks b WITH (NOLOCK) " +
+                      "INNER JOIN dbo.survey_questions q WITH (NOLOCK) ON q.block_id = b.id " +
+                      "WHERE b.survey_id = CAST(? AS VARCHAR(100)) " +
+                      "  AND q.question_type IN ('GridSingleChoice', 'GridMultipleChoice') " +
+                      "ORDER BY b.id, q.id OPTION (FORCE ORDER, MAXDOP 1)";
+        List<Map<String, Object>> qRows = jdbcTemplate.queryForList(qSql, surveyId);
+        if (qRows == null || qRows.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        String rSql = "SELECT r.question_id, r.id, r.content " +
+                      "FROM dbo.survey_blocks b WITH (NOLOCK) " +
+                      "INNER JOIN dbo.survey_questions q WITH (NOLOCK) ON q.block_id = b.id " +
+                      "INNER JOIN dbo.question_matrix_rows r WITH (NOLOCK) ON r.question_id = q.id " +
+                      "WHERE b.survey_id = CAST(? AS VARCHAR(100)) " +
+                      "  AND q.question_type IN ('GridSingleChoice', 'GridMultipleChoice') " +
+                      "ORDER BY r.question_id, r.id OPTION (FORCE ORDER, MAXDOP 1)";
+        List<Map<String, Object>> rRows = jdbcTemplate.queryForList(rSql, surveyId);
+        Map<String, Map<String, String>> rowsByQuestion = new HashMap<>();
+        if (rRows != null) {
+            for (Map<String, Object> mr : rRows) {
+                String qId = (String) mr.get("question_id");
+                String rId = (String) mr.get("id");
+                String rContent = (String) mr.get("content");
+                if (qId != null && rId != null) {
+                    rowsByQuestion.computeIfAbsent(qId, k -> new LinkedHashMap<>()).put(rId, rContent);
+                }
+            }
+        }
+
+        String cSql = "SELECT c.question_id, c.id, c.content " +
+                      "FROM dbo.survey_blocks b WITH (NOLOCK) " +
+                      "INNER JOIN dbo.survey_questions q WITH (NOLOCK) ON q.block_id = b.id " +
+                      "INNER JOIN dbo.question_matrix_cols c WITH (NOLOCK) ON c.question_id = q.id " +
+                      "WHERE b.survey_id = CAST(? AS VARCHAR(100)) " +
+                      "  AND q.question_type IN ('GridSingleChoice', 'GridMultipleChoice') " +
+                      "ORDER BY c.question_id, c.id OPTION (FORCE ORDER, MAXDOP 1)";
+        List<Map<String, Object>> cRows = jdbcTemplate.queryForList(cSql, surveyId);
+        Map<String, Map<String, String>> colsByQuestion = new HashMap<>();
+        if (cRows != null) {
+            for (Map<String, Object> mc : cRows) {
+                String qId = (String) mc.get("question_id");
+                String cId = (String) mc.get("id");
+                String cContent = (String) mc.get("content");
+                if (qId != null && cId != null) {
+                    colsByQuestion.computeIfAbsent(qId, k -> new LinkedHashMap<>()).put(cId, cContent);
+                }
+            }
+        }
+
+        List<QuestionMeta> results = new ArrayList<>(qRows.size());
+        for (Map<String, Object> row : qRows) {
+            String qId = (String) row.get("id");
+            String qType = (String) row.get("question_type");
+            String content = (String) row.get("content");
+            results.add(new QuestionMeta(
+                qId,
+                qType,
+                content,
+                rowsByQuestion.getOrDefault(qId, new LinkedHashMap<>()),
+                colsByQuestion.getOrDefault(qId, new LinkedHashMap<>())
+            ));
+        }
+        return results;
     }
 
     /**
      * Calculates combined Likert 1–5 ratings across all target matrix questions in a campaign.
+     * - Streams answers via forced IX_survey_responses_campaign_id -> IX_answers_response_id seek.
+     * - Filters target question IDs in Java (avoids implicit NVARCHAR conversion / bad IN plans).
      * - Deduplicates respondents by response_id across all questions.
      * - Reconciles raw Mongo idHang against MD5-hashed question_matrix_rows.id using normalized textHang.
      */
@@ -517,17 +579,12 @@ public class KpiT107CalculationService {
             return new CampaignCalculationResult(0, 0, 0.0, 0.0, Collections.emptyList());
         }
 
+        long startMs = System.currentTimeMillis();
         Map<String, QuestionMeta> questionMetaById = new LinkedHashMap<>();
         Map<String, Map<String, String>> rowTextLookupByQuestion = new LinkedHashMap<>();
         Map<String, Map<String, CriterionBreakdownEntry>> criteriaByQuestion = new LinkedHashMap<>();
 
-        List<Object> params = new ArrayList<>(2 + targetQuestions.size());
-        params.add(surveyId);
-        params.add(campaignId);
-        StringBuilder placeholders = new StringBuilder();
-
-        for (int i = 0; i < targetQuestions.size(); i++) {
-            QuestionMeta qm = targetQuestions.get(i);
+        for (QuestionMeta qm : targetQuestions) {
             questionMetaById.put(qm.questionId, qm);
 
             Map<String, String> textToRowId = new HashMap<>();
@@ -545,97 +602,104 @@ public class KpiT107CalculationService {
             }
             rowTextLookupByQuestion.put(qm.questionId, textToRowId);
             criteriaByQuestion.put(qm.questionId, critMap);
-
-            if (i > 0) placeholders.append(", ");
-            placeholders.append("?");
-            params.add(qm.questionId);
         }
 
         String sql = "SELECT r.id AS response_id, a.question_id, a.choices " +
                      "FROM dbo.survey_responses r WITH (NOLOCK) " +
                      "INNER JOIN dbo.survey_response_answers a WITH (NOLOCK) ON a.response_id = r.id " +
-                     "WHERE r.survey_id = CAST(? AS VARCHAR(100)) " +
-                     "  AND r.campaign_id = CAST(? AS VARCHAR(100)) " +
-                     "  AND a.question_id IN (" + placeholders + ") " +
+                     "WHERE r.campaign_id = CAST(? AS VARCHAR(100)) " +
                      "  AND a.choices IS NOT NULL " +
-                     "OPTION (MAXDOP 1)";
-
-        List<Map<String, Object>> answerRows = jdbcTemplate.queryForList(sql, params.toArray());
+                     "  AND LEFT(a.choices, 2) = '[{' " +
+                     "OPTION (FORCE ORDER, MAXDOP 1)";
 
         Set<String> distinctRespondentIds = new HashSet<>();
-        double overallSum = 0.0;
-        int totalItemRatings = 0;
+        double[] overallSum = new double[]{0.0};
+        int[] totalItemRatings = new int[]{0};
 
-        for (Map<String, Object> row : answerRows) {
-            String responseId = row.get("response_id") != null ? row.get("response_id").toString() : null;
-            String questionId = row.get("question_id") != null ? row.get("question_id").toString() : null;
-            String choicesJson = row.get("choices") != null ? row.get("choices").toString() : null;
+        PreparedStatementCreator psc = con -> {
+            java.sql.PreparedStatement ps = con.prepareStatement(sql);
+            ps.setQueryTimeout(60);
+            ps.setFetchSize(500);
+            ps.setString(1, campaignId);
+            return ps;
+        };
 
-            if (questionId == null || choicesJson == null || choicesJson.trim().isEmpty()) {
-                continue;
-            }
-            QuestionMeta qMeta = questionMetaById.get(questionId);
-            if (qMeta == null) continue;
+        ResultSetExtractor<Void> rse = rs -> {
+            while (rs.next()) {
+                String questionId = rs.getString("question_id");
+                if (questionId == null) continue;
+                QuestionMeta qMeta = questionMetaById.get(questionId);
+                if (qMeta == null) continue;
 
-            Map<String, String> textToRowId = rowTextLookupByQuestion.get(questionId);
-            Map<String, CriterionBreakdownEntry> critMap = criteriaByQuestion.get(questionId);
+                String choicesJson = rs.getString("choices");
+                if (choicesJson == null || choicesJson.trim().isEmpty()) {
+                    continue;
+                }
+                String responseId = rs.getString("response_id");
 
-            try {
-                JSONArray arr = new JSONArray(choicesJson);
-                if (arr.length() == 0) continue;
+                Map<String, String> textToRowId = rowTextLookupByQuestion.get(questionId);
+                Map<String, CriterionBreakdownEntry> critMap = criteriaByQuestion.get(questionId);
 
-                boolean hasValidItem = false;
-                for (int j = 0; j < arr.length(); j++) {
-                    JSONObject item = arr.optJSONObject(j);
-                    if (item == null) continue;
+                try {
+                    JSONArray arr = new JSONArray(choicesJson);
+                    if (arr.length() == 0) continue;
 
-                    String textCot = item.optString("textCot", null);
-                    String idCot = item.optString("idCot", null);
-                    String idHang = item.optString("idHang", null);
-                    String textHang = item.optString("textHang", null);
+                    boolean hasValidItem = false;
+                    for (int j = 0; j < arr.length(); j++) {
+                        JSONObject item = arr.optJSONObject(j);
+                        if (item == null) continue;
 
-                    Double score = StudentSurveyKpiSupport.parseLikertScore(textCot, idCot, qMeta.matrixCols);
-                    if (score == null || score < 1.0 || score > 5.0) {
-                        continue;
-                    }
+                        String textCot = item.optString("textCot", null);
+                        String idCot = item.optString("idCot", null);
+                        String idHang = item.optString("idHang", null);
+                        String textHang = item.optString("textHang", null);
 
-                    // Reconcile raw Mongo idHang with MD5-hashed question_matrix_rows.id via normalized textHang
-                    String critKey = null;
-                    if (idHang != null && !idHang.isEmpty() && qMeta.matrixRows != null && qMeta.matrixRows.containsKey(idHang)) {
-                        critKey = idHang;
-                    } else if (textHang != null && !textHang.trim().isEmpty()) {
-                        String normText = normalizeRowKey(textHang);
-                        if (textToRowId != null && textToRowId.containsKey(normText)) {
-                            critKey = textToRowId.get(normText);
-                        } else {
-                            critKey = textHang.trim();
+                        Double score = StudentSurveyKpiSupport.parseLikertScore(textCot, idCot, qMeta.matrixCols);
+                        if (score == null || score < 1.0 || score > 5.0) {
+                            continue;
                         }
-                    } else if (idHang != null && !idHang.isEmpty()) {
-                        critKey = idHang;
-                    } else {
-                        critKey = "item_" + j;
+
+                        // Reconcile raw Mongo idHang with MD5-hashed question_matrix_rows.id via normalized textHang
+                        String critKey;
+                        if (idHang != null && !idHang.isEmpty() && qMeta.matrixRows != null && qMeta.matrixRows.containsKey(idHang)) {
+                            critKey = idHang;
+                        } else if (textHang != null && !textHang.trim().isEmpty()) {
+                            String normText = normalizeRowKey(textHang);
+                            if (textToRowId != null && textToRowId.containsKey(normText)) {
+                                critKey = textToRowId.get(normText);
+                            } else {
+                                critKey = textHang.trim();
+                            }
+                        } else if (idHang != null && !idHang.isEmpty()) {
+                            critKey = idHang;
+                        } else {
+                            critKey = "item_" + j;
+                        }
+
+                        final String finalCritKey = critKey;
+                        final String finalCritName = (textHang != null && !textHang.trim().isEmpty())
+                                ? textHang.trim()
+                                : finalCritKey;
+                        CriterionBreakdownEntry entry = critMap.computeIfAbsent(
+                            finalCritKey,
+                            k -> new CriterionBreakdownEntry(qMeta.questionId, qMeta.content, finalCritKey, finalCritName)
+                        );
+                        entry.stats.addScore(score);
+
+                        overallSum[0] += score;
+                        totalItemRatings[0]++;
+                        hasValidItem = true;
                     }
 
-                    final String finalCritKey = critKey;
-                    final String finalCritName = (textHang != null && !textHang.trim().isEmpty())
-                            ? textHang.trim()
-                            : finalCritKey;
-                    CriterionBreakdownEntry entry = critMap.computeIfAbsent(
-                        finalCritKey,
-                        k -> new CriterionBreakdownEntry(qMeta.questionId, qMeta.content, finalCritKey, finalCritName)
-                    );
-                    entry.stats.addScore(score);
+                    if (hasValidItem && responseId != null && !responseId.isEmpty()) {
+                        distinctRespondentIds.add(responseId);
+                    }
+                } catch (Exception ignored) {}
+            }
+            return null;
+        };
 
-                    overallSum += score;
-                    totalItemRatings++;
-                    hasValidItem = true;
-                }
-
-                if (hasValidItem && responseId != null && !responseId.isEmpty()) {
-                    distinctRespondentIds.add(responseId);
-                }
-            } catch (Exception ignored) {}
-        }
+        jdbcTemplate.query(psc, rse);
 
         List<CriterionBreakdownEntry> breakdownEntries = new ArrayList<>();
         for (Map<String, CriterionBreakdownEntry> critMap : criteriaByQuestion.values()) {
@@ -646,12 +710,16 @@ public class KpiT107CalculationService {
             }
         }
 
-        double overallAvg = totalItemRatings > 0
-                ? BigDecimal.valueOf(overallSum / totalItemRatings).setScale(2, RoundingMode.HALF_UP).doubleValue()
+        double overallAvg = totalItemRatings[0] > 0
+                ? BigDecimal.valueOf(overallSum[0] / totalItemRatings[0]).setScale(2, RoundingMode.HALF_UP).doubleValue()
                 : 0.0;
 
+        long elapsedMs = System.currentTimeMillis() - startMs;
+        log.info("T1.07 campaign {} calculated in {} ms ({} respondents, {} item ratings, avg={})",
+                campaignId, elapsedMs, distinctRespondentIds.size(), totalItemRatings[0], overallAvg);
+
         return new CampaignCalculationResult(
-            distinctRespondentIds.size(), totalItemRatings, overallAvg, overallSum, breakdownEntries
+            distinctRespondentIds.size(), totalItemRatings[0], overallAvg, overallSum[0], breakdownEntries
         );
     }
 
@@ -679,7 +747,7 @@ public class KpiT107CalculationService {
             String combinedQuestionTitle = "Tất cả nhóm tiêu chí khảo sát CTĐT (" + cr.questionCount + " nhóm)";
 
             Integer count = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM " + DETAIL_TABLE + " WITH (NOLOCK) WHERE period_id = ? AND campaign_id = ?",
+                "SELECT COUNT(*) FROM " + DETAIL_TABLE + " WITH (NOLOCK) WHERE period_id = ? AND campaign_id = CAST(? AS VARCHAR(100))",
                 Integer.class, periodId, cr.campaignId
             );
 
@@ -688,7 +756,7 @@ public class KpiT107CalculationService {
                         "period_code = ?, survey_id = ?, survey_title = ?, campaign_title = ?, " +
                         "question_id = ?, question_title = ?, total_respondents = ?, average_score = ?, " +
                         "items_breakdown_json = ?, campaign_status = ?, calculated_at = SYSDATETIME() " +
-                        "WHERE period_id = ? AND campaign_id = ?";
+                        "WHERE period_id = ? AND campaign_id = CAST(? AS VARCHAR(100))";
                 jdbcTemplate.update(
                     updateSql, periodCode, cr.surveyId,
                     StudentSurveyKpiSupport.toNVarChar(cr.surveyTitle),
