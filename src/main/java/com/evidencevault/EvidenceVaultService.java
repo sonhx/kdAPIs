@@ -97,6 +97,21 @@ public class EvidenceVaultService {
             Boolean hasEnglish,
             int page,
             int pageSize) {
+        return listAssets(caller, keyword, categoryCode, visibilityFilter, status, tagIds, tagMode, hasEnglish, "newest", page, pageSize);
+    }
+
+    public JSONObject listAssets(
+            VaultCallerContext caller,
+            String keyword,
+            String categoryCode,
+            String visibilityFilter,
+            String status,
+            List<Integer> tagIds,
+            String tagMode,
+            Boolean hasEnglish,
+            String sortBy,
+            int page,
+            int pageSize) {
 
         int safePage = Math.max(page, 1);
         int safePageSize = Math.min(Math.max(pageSize, 1), 100);
@@ -169,6 +184,15 @@ public class EvidenceVaultService {
         Integer total = jdbcTemplate.queryForObject(countSql, Integer.class, params.toArray());
         int totalCount = total != null ? total : 0;
 
+        String orderClause;
+        if ("usage_desc".equalsIgnoreCase(sortBy)) {
+            orderClause = " ORDER BY usage_count DESC, a.created_at DESC ";
+        } else if ("title_asc".equalsIgnoreCase(sortBy)) {
+            orderClause = " ORDER BY a.title_vi ASC, a.created_at DESC ";
+        } else {
+            orderClause = " ORDER BY a.created_at DESC ";
+        }
+
         String dataSql =
             "SELECT CAST(a.asset_uuid AS VARCHAR(36)) AS asset_uuid, a.asset_code, a.title_vi, a.title_en, " +
             "       a.description, a.doc_number, CONVERT(VARCHAR(10), a.issue_date, 120) AS issue_date, " +
@@ -187,7 +211,7 @@ public class EvidenceVaultService {
             "FROM dbo.evidence_vault_assets a WITH (NOLOCK) " +
             "LEFT JOIN dbo.evidence_vault_files cf WITH (NOLOCK) ON cf.file_id = a.current_file_id " +
             where +
-            " ORDER BY a.created_at DESC " +
+            orderClause +
             " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY";
 
         List<Object> dataParams = new ArrayList<>(params);
@@ -1081,20 +1105,54 @@ public class EvidenceVaultService {
     }
 
     // -------------------------------------------------------------------------
-    // 11. PROMOTE EXISTING LEGACY MOET PROOF INTO COMMON VAULT
+    // 11. PROMOTE EXISTING LEGACY MOET PROOF INTO COMMON VAULT (SHA-256 Deduplicated)
     // -------------------------------------------------------------------------
     public JSONObject promoteLegacyProof(VaultCallerContext caller, int mcId, String visibilityScope, List<Integer> tagIds) throws Exception {
+        JSONObject res = promoteLegacyProofWithResult(caller, mcId, visibilityScope, tagIds, "COPY", false);
+        JSONObject detail = res.optJSONObject("detail");
+        if (detail != null) {
+            detail.put("deduplicated", res.optBoolean("deduplicated", false));
+            return detail;
+        }
+        return res;
+    }
+
+    public JSONObject promoteLegacyProofWithResult(
+            VaultCallerContext caller,
+            int mcId,
+            String visibilityScope,
+            List<Integer> tagIds,
+            String storageMode,
+            boolean requireFileOnDisk) throws Exception {
         // Check if already promoted / linked
         List<Map<String, Object>> existingLink = jdbcTemplate.queryForList(
-            "SELECT TOP 1 CAST(asset_uuid AS VARCHAR(36)) AS asset_uuid FROM dbo.evidence_cycle_links WHERE legacy_mc_id = ? AND is_deleted = 0",
+            "SELECT TOP 1 CAST(cl.asset_uuid AS VARCHAR(36)) AS asset_uuid, a.asset_code, a.visibility_scope, a.owner_org_id, a.created_by " +
+            "FROM dbo.evidence_cycle_links cl WITH (NOLOCK) " +
+            "INNER JOIN dbo.evidence_vault_assets a WITH (NOLOCK) ON a.asset_uuid = cl.asset_uuid " +
+            "WHERE cl.legacy_mc_id = ? AND cl.is_deleted = 0 AND a.is_deleted = 0",
             mcId
         );
         if (!existingLink.isEmpty()) {
-            return getAssetDetail(caller, str(existingLink.get(0).get("asset_uuid")));
+            Map<String, Object> el = existingLink.get(0);
+            String existingUuid = str(el.get("asset_uuid"));
+            JSONObject out = new JSONObject();
+            out.put("asset_uuid", existingUuid);
+            out.put("asset_code", str(el.get("asset_code")));
+            out.put("deduplicated", true);
+            out.put("already_linked", true);
+            if (EvidenceVaultAuthHelper.canViewAsset(caller, str(el.get("visibility_scope")), str(el.get("owner_org_id")), str(el.get("created_by")))) {
+                out.put("detail", getAssetDetail(caller, existingUuid));
+                out.put("confidential_match", false);
+            } else {
+                out.put("confidential_match", true);
+                out.put("visibility_scope", str(el.get("visibility_scope")));
+            }
+            return out;
         }
 
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(
-            "SELECT ID, ma_mc, ten_mc, ten_file, path, so_ngay_thang, noi_ban_hanh, content, kd_id, doituong_kd, f_id, is_locked " +
+            "SELECT ID, ma_mc, ma_mc_chung, ten_mc, ten_file, path, so_ngay_thang, noi_ban_hanh, content, " +
+            "       kd_id, doituong_kd, f_id, is_locked, org_id, UploadedTime, CreatedTime " +
             "FROM dbo.TBL_MINHCHUNG WHERE ID = ? AND (IsDeleted IS NULL OR IsDeleted = 0)",
             mcId
         );
@@ -1103,34 +1161,124 @@ public class EvidenceVaultService {
         }
         Map<String, Object> mc = rows.get(0);
 
-        String normScope = EvidenceVaultAuthHelper.normalizeScope(visibilityScope);
-        if (EvidenceVaultAuthHelper.SCOPE_TTKT.equals(normScope) && !caller.isTtktOrAdmin()) {
+        String legacyPath = str(mc.get("path"));
+        File srcFile = resolveLegacyPhysicalFile(legacyPath);
+        if (requireFileOnDisk && (srcFile == null || !srcFile.exists() || !srcFile.isFile())) {
+            throw new VaultAccessException(400, "Tệp vật lý không tồn tại trên máy chủ cho minh chứng ID=" + mcId + " (" + legacyPath + ")");
+        }
+
+        String sha256 = (srcFile != null && srcFile.exists() && srcFile.isFile()) ? computeFileSha256(srcFile) : "";
+        int kdId = toInt(mc.get("kd_id"));
+        String doituongKd = str(mc.get("doituong_kd"));
+        int frameId = toInt(mc.get("f_id"));
+        String displayCode = LegacyMetadataParser.resolveLegacyDisplayCode(
+            str(mc.get("ma_mc")), str(mc.get("ma_mc_chung")), legacyPath, "LEGACY-" + mcId
+        );
+        String ocrContent = nullableStrRaw(mc.get("content"));
+
+        // SHA-256 deduplication against existing Vault files
+        if (!sha256.isBlank()) {
+            List<Map<String, Object>> dupRows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 CAST(a.asset_uuid AS VARCHAR(36)) AS asset_uuid, a.asset_code, a.current_file_id, " +
+                "       a.ocr_content, a.visibility_scope, a.owner_org_id, a.created_by " +
+                "FROM dbo.evidence_vault_files f WITH (NOLOCK) " +
+                "INNER JOIN dbo.evidence_vault_assets a WITH (NOLOCK) ON a.asset_uuid = f.asset_uuid " +
+                "WHERE f.sha256_hash = ? AND f.is_deleted = 0 AND a.is_deleted = 0 " +
+                "ORDER BY a.created_at ASC",
+                sha256
+            );
+            if (!dupRows.isEmpty()) {
+                Map<String, Object> dup = dupRows.get(0);
+                String dupUuid = str(dup.get("asset_uuid"));
+                String dupCode = str(dup.get("asset_code"));
+                Long dupCurrentFileId = toNullableLong(dup.get("current_file_id"));
+
+                // Backfill OCR content if existing asset lacks it
+                String existingOcr = str(dup.get("ocr_content"));
+                if (existingOcr.isBlank() && ocrContent != null && !ocrContent.isBlank()) {
+                    jdbcTemplate.update(
+                        "UPDATE dbo.evidence_vault_assets SET ocr_content = ?, updated_at = SYSDATETIME() WHERE asset_uuid = ?",
+                        ocrContent, dupUuid
+                    );
+                }
+
+                Long pinId = (toInt(mc.get("is_locked")) == 1) ? dupCurrentFileId : null;
+                jdbcTemplate.update(
+                    "INSERT INTO dbo.evidence_cycle_links " +
+                    "(asset_uuid, kd_id, doituong_kd, frame_id, display_code, pinned_file_id, legacy_mc_id, notes, linked_by, linked_by_name) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    dupUuid, kdId, doituongKd, frameId, displayCode, pinId, mcId,
+                    "Tự động chống trùng SHA-256 từ minh chứng gốc MOET", caller.getUserId(), caller.getDisplayName()
+                );
+
+                appendTags(dupUuid, tagIds);
+                writeAudit(dupUuid, "PROMOTE_LEGACY_DEDUP", caller,
+                    "Liên kết minh chứng MOET ID=" + mcId + " (" + displayCode + ") vào tài sản hiện có " + dupCode + " (trùng SHA-256)");
+
+                JSONObject out = new JSONObject();
+                out.put("asset_uuid", dupUuid);
+                out.put("asset_code", dupCode);
+                out.put("deduplicated", true);
+                out.put("already_linked", false);
+                boolean canView = EvidenceVaultAuthHelper.canViewAsset(
+                    caller, str(dup.get("visibility_scope")), str(dup.get("owner_org_id")), str(dup.get("created_by"))
+                );
+                if (canView) {
+                    out.put("detail", getAssetDetail(caller, dupUuid));
+                    out.put("confidential_match", false);
+                } else {
+                    out.put("confidential_match", true);
+                    out.put("visibility_scope", str(dup.get("visibility_scope")));
+                }
+                return out;
+            }
+        }
+
+        String rawScope = (visibilityScope != null && !visibilityScope.isBlank())
+                ? EvidenceVaultAuthHelper.normalizeScope(visibilityScope)
+                : LegacyMetadataParser.inferVisibilityScope(str(mc.get("noi_ban_hanh")), doituongKd, str(mc.get("ten_mc")), LegacyMetadataParser.POLICY_SMART_DEFAULT);
+        if (EvidenceVaultAuthHelper.SCOPE_TTKT.equals(rawScope) && !caller.isTtktOrAdmin()) {
             throw new VaultAccessException(403, "Chỉ cán bộ TTKT/Admin mới có quyền đặt mức bảo mật Nội bộ TTKT");
         }
 
         String assetUuid = UUID.randomUUID().toString();
         String assetCode = generateNextAssetCode();
-        String titleVi = !str(mc.get("ten_mc")).isBlank() ? str(mc.get("ten_mc")) : str(mc.get("ma_mc"));
+        String rawTitle = !str(mc.get("ten_mc")).isBlank() ? str(mc.get("ten_mc")) : displayCode;
+        String titleVi = LegacyMetadataParser.normalizeNfc(rawTitle);
+        String issuerRaw = LegacyMetadataParser.normalizeNfc(str(mc.get("noi_ban_hanh")));
+        LegacyMetadataParser.ParsedDocMeta parsed = LegacyMetadataParser.parseSoNgayThang(str(mc.get("so_ngay_thang")));
+        String docNumber = parsed.docNumber;
+        String issueDate = parsed.issueDateIso;
+        String descNote = (parsed.note != null && !parsed.note.isBlank()) ? "Thời gian/Ghi chú gốc: " + parsed.note : null;
+        String categoryCode = LegacyMetadataParser.inferCategoryCode(titleVi, docNumber, legacyPath);
+
+        LegacyMetadataParser.OrgMatch orgMatch = LegacyMetadataParser.matchOwnerOrg(issuerRaw, loadActiveOrgRecords());
+        String ownerOrgId = orgMatch.matched ? orgMatch.orgId : caller.getOrgId();
+        String ownerOrgName = orgMatch.matched ? orgMatch.orgName : (!issuerRaw.isBlank() ? issuerRaw : caller.getOrgName());
 
         jdbcTemplate.update(
             "INSERT INTO dbo.evidence_vault_assets " +
-            "(asset_uuid, asset_code, title_vi, doc_number, issuing_body, category_code, visibility_scope, " +
+            "(asset_uuid, asset_code, title_vi, description, doc_number, issue_date, issuing_body, category_code, visibility_scope, " +
             " owner_org_id, owner_org_name, source_legacy_mc_id, ocr_content, status, created_by, created_by_name, updated_by) " +
-            "VALUES (?, ?, ?, ?, ?, 'KHAC', ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, TRY_CONVERT(DATE, ?), ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)",
             assetUuid, assetCode, truncate(titleVi, 500),
-            emptyToNull(truncate(str(mc.get("so_ngay_thang")), 150)),
-            emptyToNull(truncate(str(mc.get("noi_ban_hanh")), 255)),
-            normScope, emptyToNull(caller.getOrgId()), emptyToNull(caller.getOrgName()),
-            mcId, nullableStrRaw(mc.get("content")),
+            emptyToNull(descNote),
+            emptyToNull(truncate(docNumber, 150)),
+            emptyToNull(issueDate),
+            emptyToNull(truncate(issuerRaw, 255)),
+            categoryCode, rawScope,
+            emptyToNull(ownerOrgId), emptyToNull(truncate(ownerOrgName, 255)),
+            mcId, ocrContent,
             caller.getUserId(), caller.getDisplayName(), caller.getUserId()
         );
 
         Long currentFileId = null;
-        String legacyPath = str(mc.get("path"));
-        File srcFile = resolveLegacyPhysicalFile(legacyPath);
         if (srcFile != null && srcFile.exists() && srcFile.isFile()) {
             String origName = !str(mc.get("ten_file")).isBlank() ? str(mc.get("ten_file")) : srcFile.getName();
-            JSONObject stored = copyFileIntoVault(assetUuid, srcFile, origName, 1, "ORIGINAL_VI", "NONE", "Chuyển từ minh chứng MOET " + str(mc.get("ma_mc")), caller);
+            JSONObject stored = copyOrLinkFileIntoVault(
+                assetUuid, srcFile, origName, 1, "ORIGINAL_VI", "NONE",
+                "Chuyển từ minh chứng MOET " + displayCode, storageMode, sha256, caller
+            );
             currentFileId = stored.getLong("file_id");
             jdbcTemplate.update("UPDATE dbo.evidence_vault_assets SET current_file_id = ? WHERE asset_uuid = ?", currentFileId, assetUuid);
         }
@@ -1138,12 +1286,7 @@ public class EvidenceVaultService {
         replaceTags(assetUuid, tagIds);
 
         // Link back to original MOET record (do NOT alter TBL_MINHCHUNG file path!)
-        int kdId = toInt(mc.get("kd_id"));
-        String doituongKd = str(mc.get("doituong_kd"));
-        int frameId = toInt(mc.get("f_id"));
-        String displayCode = !str(mc.get("ma_mc")).isBlank() ? str(mc.get("ma_mc")) : assetCode;
         Long pinId = (toInt(mc.get("is_locked")) == 1) ? currentFileId : null;
-
         jdbcTemplate.update(
             "INSERT INTO dbo.evidence_cycle_links " +
             "(asset_uuid, kd_id, doituong_kd, frame_id, display_code, pinned_file_id, legacy_mc_id, notes, linked_by, linked_by_name) " +
@@ -1153,7 +1296,446 @@ public class EvidenceVaultService {
         );
 
         writeAudit(assetUuid, "PROMOTE_LEGACY", caller, "Đẩy minh chứng MOET ID=" + mcId + " (" + displayCode + ") vào Kho dùng chung");
-        return getAssetDetail(caller, assetUuid);
+
+        JSONObject out = new JSONObject();
+        out.put("asset_uuid", assetUuid);
+        out.put("asset_code", assetCode);
+        out.put("deduplicated", false);
+        out.put("already_linked", false);
+        out.put("confidential_match", false);
+        out.put("detail", getAssetDetail(caller, assetUuid));
+        return out;
+    }
+
+    // -------------------------------------------------------------------------
+    // 11B. LEGACY CYCLES, SEARCH & 1-CLICK PROMOTE-AND-LINK
+    // -------------------------------------------------------------------------
+    public JSONArray listLegacyCycles() {
+        List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(
+            "SELECT m.kd_id, m.doituong_kd, k.FromYear, k.ToYear, s.abbr AS standard_abbr, s.ten AS standard_name, " +
+            "       COUNT(*) AS total_rows, " +
+            "       SUM(CASE WHEN m.path IS NOT NULL AND LTRIM(RTRIM(m.path)) <> '' THEN 1 ELSE 0 END) AS with_path_count, " +
+            "       SUM(CASE WHEN m.content IS NOT NULL AND DATALENGTH(m.content) > 0 THEN 1 ELSE 0 END) AS with_ocr_count " +
+            "FROM dbo.TBL_MINHCHUNG m WITH (NOLOCK) " +
+            "LEFT JOIN dbo.TBL_Kiemdinh k WITH (NOLOCK) ON k.ID = m.kd_id " +
+            "LEFT JOIN dbo.TBL_Standard s WITH (NOLOCK) ON s.ID = k.standard_id " +
+            "WHERE (m.IsDeleted IS NULL OR m.IsDeleted = 0) " +
+            "GROUP BY m.kd_id, m.doituong_kd, k.FromYear, k.ToYear, s.abbr, s.ten " +
+            "ORDER BY with_path_count DESC, k.ToYear DESC, m.kd_id DESC"
+        );
+
+        Map<String, Integer> linkedCounts = new HashMap<>();
+        try {
+            List<Map<String, Object>> linkAgg = jdbcTemplate.queryForList(
+                "SELECT kd_id, doituong_kd, COUNT(DISTINCT legacy_mc_id) AS cnt " +
+                "FROM dbo.evidence_cycle_links WITH (NOLOCK) " +
+                "WHERE is_deleted = 0 AND legacy_mc_id IS NOT NULL " +
+                "GROUP BY kd_id, doituong_kd"
+            );
+            for (Map<String, Object> lr : linkAgg) {
+                linkedCounts.put(toInt(lr.get("kd_id")) + "|" + str(lr.get("doituong_kd")), toInt(lr.get("cnt")));
+            }
+        } catch (Exception ignored) {}
+
+        JSONArray arr = new JSONArray();
+        for (Map<String, Object> r : rows) {
+            int kdId = toInt(r.get("kd_id"));
+            String dt = str(r.get("doituong_kd"));
+            JSONObject obj = new JSONObject();
+            obj.put("kd_id", kdId);
+            obj.put("doituong_kd", dt);
+            obj.put("from_year", r.get("FromYear") != null ? toInt(r.get("FromYear")) : JSONObject.NULL);
+            obj.put("to_year", r.get("ToYear") != null ? toInt(r.get("ToYear")) : JSONObject.NULL);
+            obj.put("standard_abbr", str(r.get("standard_abbr")));
+            obj.put("standard_name", str(r.get("standard_name")));
+            obj.put("total_rows", toInt(r.get("total_rows")));
+            obj.put("with_path_count", toInt(r.get("with_path_count")));
+            obj.put("with_ocr_count", toInt(r.get("with_ocr_count")));
+            obj.put("linked_to_vault_count", linkedCounts.getOrDefault(kdId + "|" + dt, 0));
+            arr.put(obj);
+        }
+        return arr;
+    }
+
+    public JSONObject searchLegacyProofs(
+            VaultCallerContext caller,
+            String keyword,
+            Integer kdId,
+            boolean onlyUnlinked,
+            int page,
+            int pageSize) {
+        int safePage = Math.max(page, 1);
+        int safePageSize = Math.min(Math.max(pageSize, 1), 50);
+        int offset = (safePage - 1) * safePageSize;
+
+        StringBuilder where = new StringBuilder(
+            " WHERE (m.IsDeleted IS NULL OR m.IsDeleted = 0) AND m.path IS NOT NULL AND LTRIM(RTRIM(m.path)) <> '' "
+        );
+        List<Object> params = new ArrayList<>();
+        if (kdId != null && kdId > 0) {
+            where.append(" AND m.kd_id = ? ");
+            params.add(kdId);
+        }
+        if (keyword != null && !keyword.isBlank()) {
+            String pat = "%" + keyword.trim() + "%";
+            where.append(" AND (m.ma_mc LIKE ? OR m.ma_mc_chung LIKE ? OR m.ten_mc LIKE ? ")
+                 .append("      OR m.so_ngay_thang LIKE ? OR m.noi_ban_hanh LIKE ? OR m.ten_file LIKE ? OR m.content LIKE ?) ");
+            for (int i = 0; i < 7; i++) params.add(pat);
+        }
+
+        // Load linked legacy_mc_id map in-memory (avoids SQL Server 2100-parameter limit on NOT IN)
+        Map<Integer, JSONObject> linkedMap = loadLinkedLegacyMcIdMap();
+
+        String selectSql =
+            "SELECT m.ID, m.kd_id, m.doituong_kd, m.f_id, m.ma_mc, m.ma_mc_chung, m.ten_mc, m.ten_file, m.path, " +
+            "       m.so_ngay_thang, m.noi_ban_hanh, m.is_locked, " +
+            "       CASE WHEN m.content IS NOT NULL AND DATALENGTH(m.content) > 0 THEN 1 ELSE 0 END AS has_ocr, " +
+            "       CONVERT(VARCHAR(19), m.UploadedTime, 120) AS uploaded_time, " +
+            "       k.FromYear, k.ToYear, s.abbr AS standard_abbr, f.NAME AS frame_name " +
+            "FROM dbo.TBL_MINHCHUNG m WITH (NOLOCK) " +
+            "LEFT JOIN dbo.TBL_Kiemdinh k WITH (NOLOCK) ON k.ID = m.kd_id " +
+            "LEFT JOIN dbo.TBL_Standard s WITH (NOLOCK) ON s.ID = k.standard_id " +
+            "LEFT JOIN dbo.TBL_FRAME f WITH (NOLOCK) ON f.ID = m.f_id " +
+            where;
+
+        List<Map<String, Object>> pageRows = new ArrayList<>();
+        int totalCount;
+        boolean hasMore = false;
+
+        if (!onlyUnlinked) {
+            Integer cnt = evidenceJdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM dbo.TBL_MINHCHUNG m WITH (NOLOCK) " + where,
+                Integer.class, params.toArray()
+            );
+            totalCount = cnt != null ? cnt : 0;
+            List<Object> dataParams = new ArrayList<>(params);
+            dataParams.add(offset);
+            dataParams.add(safePageSize);
+            pageRows = evidenceJdbcTemplate.queryForList(
+                selectSql + " ORDER BY m.UploadedTime DESC, m.ID DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+                dataParams.toArray()
+            );
+            hasMore = offset + pageRows.size() < totalCount;
+        } else {
+            Integer rawTotalObj = evidenceJdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM dbo.TBL_MINHCHUNG m WITH (NOLOCK) " + where,
+                Integer.class, params.toArray()
+            );
+            int rawTotal = rawTotalObj != null ? rawTotalObj : 0;
+            totalCount = Math.max(0, rawTotal - (kdId == null || kdId <= 0 ? linkedMap.size() : 0));
+
+            int batchSize = 200;
+            int dbOffset = 0;
+            int skippedUnlinked = 0;
+            while (pageRows.size() < safePageSize + 1) {
+                List<Object> batchParams = new ArrayList<>(params);
+                batchParams.add(dbOffset);
+                batchParams.add(batchSize);
+                List<Map<String, Object>> batch = evidenceJdbcTemplate.queryForList(
+                    selectSql + " ORDER BY m.UploadedTime DESC, m.ID DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+                    batchParams.toArray()
+                );
+                if (batch.isEmpty()) break;
+                for (Map<String, Object> r : batch) {
+                    int mcId = toInt(r.get("ID"));
+                    if (linkedMap.containsKey(mcId)) continue;
+                    if (skippedUnlinked < offset) {
+                        skippedUnlinked++;
+                        continue;
+                    }
+                    pageRows.add(r);
+                    if (pageRows.size() >= safePageSize + 1) break;
+                }
+                if (batch.size() < batchSize) break;
+                dbOffset += batchSize;
+                if (dbOffset > 20000) break; // safety guard
+            }
+            if (pageRows.size() > safePageSize) {
+                hasMore = true;
+                pageRows = pageRows.subList(0, safePageSize);
+            }
+            if (kdId != null && kdId > 0) {
+                // Estimate more cleanly for filtered cycle when on first page and exhausted
+                if (!hasMore && safePage == 1) {
+                    totalCount = pageRows.size();
+                } else {
+                    totalCount = Math.max(totalCount, offset + pageRows.size() + (hasMore ? 1 : 0));
+                }
+            }
+        }
+
+        JSONArray items = new JSONArray();
+        for (Map<String, Object> r : pageRows) {
+            int mcId = toInt(r.get("ID"));
+            String legacyPath = str(r.get("path"));
+            String resolvedCode = LegacyMetadataParser.resolveLegacyDisplayCode(
+                str(r.get("ma_mc")), str(r.get("ma_mc_chung")), legacyPath, "LEGACY-" + mcId
+            );
+            String title = LegacyMetadataParser.normalizeNfc(str(r.get("ten_mc")));
+            String issuer = LegacyMetadataParser.normalizeNfc(str(r.get("noi_ban_hanh")));
+            LegacyMetadataParser.ParsedDocMeta parsed = LegacyMetadataParser.parseSoNgayThang(str(r.get("so_ngay_thang")));
+            String inferredCat = LegacyMetadataParser.inferCategoryCode(title, parsed.docNumber, legacyPath);
+            String inferredScope = LegacyMetadataParser.inferVisibilityScope(issuer, str(r.get("doituong_kd")), title, LegacyMetadataParser.POLICY_SMART_DEFAULT);
+            if (EvidenceVaultAuthHelper.SCOPE_TTKT.equals(inferredScope) && !caller.isTtktOrAdmin()) {
+                inferredScope = EvidenceVaultAuthHelper.SCOPE_DEPT;
+            }
+
+            File diskFile = resolveLegacyPhysicalFile(legacyPath);
+            boolean existsOnDisk = diskFile != null && diskFile.exists() && diskFile.isFile();
+            long fileSize = existsOnDisk ? diskFile.length() : 0L;
+
+            JSONObject linkInfo = linkedMap.get(mcId);
+            JSONObject obj = new JSONObject();
+            obj.put("id", mcId);
+            obj.put("kd_id", toInt(r.get("kd_id")));
+            obj.put("doituong_kd", str(r.get("doituong_kd")));
+            obj.put("frame_id", toInt(r.get("f_id")));
+            obj.put("frame_name", LegacyMetadataParser.normalizeNfc(str(r.get("frame_name"))));
+            obj.put("standard_abbr", str(r.get("standard_abbr")));
+            obj.put("from_year", r.get("FromYear") != null ? toInt(r.get("FromYear")) : JSONObject.NULL);
+            obj.put("to_year", r.get("ToYear") != null ? toInt(r.get("ToYear")) : JSONObject.NULL);
+            obj.put("ma_mc", str(r.get("ma_mc")));
+            obj.put("ma_mc_chung", str(r.get("ma_mc_chung")));
+            obj.put("resolved_code", resolvedCode);
+            obj.put("ten_mc", title);
+            obj.put("ten_file", str(r.get("ten_file")));
+            obj.put("path", legacyPath);
+            obj.put("so_ngay_thang", str(r.get("so_ngay_thang")));
+            obj.put("noi_ban_hanh", issuer);
+            obj.put("has_ocr", toInt(r.get("has_ocr")) == 1);
+            obj.put("uploaded_time", str(r.get("uploaded_time")));
+            obj.put("file_exists_on_disk", existsOnDisk);
+            obj.put("file_size", fileSize);
+            obj.put("parsed_doc_number", parsed.docNumber != null ? parsed.docNumber : "");
+            obj.put("parsed_issue_date", parsed.issueDateIso != null ? parsed.issueDateIso : "");
+            obj.put("inferred_category", inferredCat);
+            obj.put("inferred_scope", inferredScope);
+            obj.put("already_linked", linkInfo != null);
+            if (linkInfo != null) {
+                obj.put("linked_asset_uuid", linkInfo.optString("asset_uuid", ""));
+                obj.put("linked_asset_code", linkInfo.optString("asset_code", ""));
+            }
+            items.put(obj);
+        }
+
+        JSONObject out = new JSONObject();
+        out.put("items", items);
+        out.put("total", totalCount);
+        out.put("page", safePage);
+        out.put("page_size", safePageSize);
+        out.put("has_more", hasMore);
+        return out;
+    }
+
+    public JSONObject verifyDisplayCodeForLegacy(
+            VaultCallerContext caller,
+            int mcId,
+            int kdId,
+            String doituongKd,
+            int frameId,
+            String rawDisplayCode) {
+        JSONObject result = new JSONObject();
+        String formatError = DynamicCodeGenerator.validateDisplayCode(rawDisplayCode);
+        if (formatError != null) {
+            result.put("valid", false);
+            result.put("status", "INVALID_FORMAT");
+            result.put("http_status", 400);
+            result.put("message", formatError);
+            return result;
+        }
+
+        // If already linked to a Vault asset, delegate to verifyDisplayCode
+        List<Map<String, Object>> existingLink = jdbcTemplate.queryForList(
+            "SELECT TOP 1 CAST(cl.asset_uuid AS VARCHAR(36)) AS asset_uuid, a.visibility_scope, a.owner_org_id, a.created_by " +
+            "FROM dbo.evidence_cycle_links cl WITH (NOLOCK) " +
+            "INNER JOIN dbo.evidence_vault_assets a WITH (NOLOCK) ON a.asset_uuid = cl.asset_uuid " +
+            "WHERE cl.legacy_mc_id = ? AND cl.is_deleted = 0 AND a.is_deleted = 0",
+            mcId
+        );
+        if (!existingLink.isEmpty()) {
+            Map<String, Object> el = existingLink.get(0);
+            if (EvidenceVaultAuthHelper.canViewAsset(caller, str(el.get("visibility_scope")), str(el.get("owner_org_id")), str(el.get("created_by")))) {
+                return verifyDisplayCode(caller, str(el.get("asset_uuid")), kdId, doituongKd, frameId, rawDisplayCode, null);
+            }
+        }
+
+        List<Map<String, Object>> mcRows = evidenceJdbcTemplate.queryForList(
+            "SELECT ID, path FROM dbo.TBL_MINHCHUNG WITH (NOLOCK) WHERE ID = ? AND (IsDeleted IS NULL OR IsDeleted = 0)",
+            mcId
+        );
+        if (mcRows.isEmpty()) {
+            throw new VaultAccessException(404, "Không tìm thấy minh chứng cũ ID=" + mcId);
+        }
+        File srcFile = resolveLegacyPhysicalFile(str(mcRows.get(0).get("path")));
+        String targetHash = (srcFile != null && srcFile.exists() && srcFile.isFile()) ? computeFileSha256(srcFile) : "";
+
+        Set<Integer> linkedLegacyIds = new HashSet<>();
+        boolean matchedSameDocElsewhere = false;
+
+        List<Map<String, Object>> linkRows = jdbcTemplate.queryForList(
+            "SELECT cl.link_id, CAST(cl.asset_uuid AS VARCHAR(36)) AS asset_uuid, cl.frame_id, cl.legacy_mc_id, " +
+            "       cl.display_code, a.asset_code, a.title_vi, a.visibility_scope, a.owner_org_id, a.created_by, " +
+            "       f.sha256_hash, f.storage_path " +
+            "FROM dbo.evidence_cycle_links cl WITH (NOLOCK) " +
+            "INNER JOIN dbo.evidence_vault_assets a WITH (NOLOCK) ON a.asset_uuid = cl.asset_uuid " +
+            "LEFT JOIN dbo.evidence_vault_files f WITH (NOLOCK) ON f.file_id = COALESCE(cl.pinned_file_id, a.current_file_id) " +
+            "WHERE cl.kd_id = ? AND cl.doituong_kd = ? AND UPPER(cl.display_code) = UPPER(?) " +
+            "  AND cl.is_deleted = 0 AND a.is_deleted = 0",
+            kdId, doituongKd, rawDisplayCode
+        );
+        for (Map<String, Object> r : linkRows) {
+            Integer legacyId = toNullableInt(r.get("legacy_mc_id"));
+            if (legacyId != null) linkedLegacyIds.add(legacyId);
+            if (toInt(r.get("frame_id")) == frameId) {
+                result.put("valid", false);
+                result.put("status", "DUPLICATE_IN_FRAME");
+                result.put("http_status", 409);
+                result.put("message", "Mã minh chứng '" + rawDisplayCode + "' đã được gán ở tiêu chí này.");
+                return result;
+            }
+            String existingHash = str(r.get("sha256_hash"));
+            if (existingHash.isBlank()) {
+                File f = resolveVaultDiskFile(str(r.get("storage_path")));
+                if (f != null && f.exists() && f.isFile()) existingHash = computeFileSha256(f);
+            }
+            boolean sameHash = !targetHash.isBlank() && !existingHash.isBlank() && targetHash.equalsIgnoreCase(existingHash);
+            if (!sameHash) {
+                boolean canSee = EvidenceVaultAuthHelper.canViewAsset(
+                    caller, str(r.get("visibility_scope")), str(r.get("owner_org_id")), str(r.get("created_by"))
+                );
+                String msg = canSee
+                    ? "Mã minh chứng '" + rawDisplayCode + "' đã trỏ tới tài liệu khác (" + str(r.get("asset_code")) + " - " + str(r.get("title_vi")) + ", khác nội dung/SHA-256)."
+                    : "Mã minh chứng '" + rawDisplayCode + "' đã được sử dụng cho một tài liệu bảo mật khác trong đợt này.";
+                result.put("valid", false);
+                result.put("status", "CONFLICT_DIFFERENT_DOCUMENT");
+                result.put("http_status", 409);
+                result.put("message", msg);
+                return result;
+            }
+            matchedSameDocElsewhere = true;
+        }
+
+        try {
+            List<Map<String, Object>> legacyRows = evidenceJdbcTemplate.queryForList(
+                "SELECT ID, f_id, ma_mc, ten_mc, path " +
+                "FROM dbo.TBL_MINHCHUNG WITH (NOLOCK) " +
+                "WHERE kd_id = ? AND doituong_kd = ? AND UPPER(LTRIM(RTRIM(ma_mc))) = UPPER(?) " +
+                "  AND (IsDeleted IS NULL OR IsDeleted = 0)",
+                kdId, doituongKd, rawDisplayCode
+            );
+            for (Map<String, Object> m : legacyRows) {
+                if (linkedLegacyIds.contains(toInt(m.get("ID")))) continue;
+                if (toInt(m.get("f_id")) == frameId) {
+                    result.put("valid", false);
+                    result.put("status", "DUPLICATE_IN_FRAME");
+                    result.put("http_status", 409);
+                    result.put("message", "Mã minh chứng '" + rawDisplayCode + "' đã tồn tại ở tiêu chí này trong danh sách minh chứng MOET.");
+                    return result;
+                }
+                File lf = resolveLegacyPhysicalFile(str(m.get("path")));
+                String legacyHash = (lf != null && lf.exists() && lf.isFile()) ? computeFileSha256(lf) : "";
+                if (!targetHash.isBlank() && !legacyHash.isBlank() && targetHash.equalsIgnoreCase(legacyHash)) {
+                    matchedSameDocElsewhere = true;
+                } else {
+                    result.put("valid", false);
+                    result.put("status", "CONFLICT_DIFFERENT_DOCUMENT");
+                    result.put("http_status", 409);
+                    result.put("message", "Mã minh chứng '" + rawDisplayCode + "' đã được dùng cho minh chứng MOET khác ('" + str(m.get("ten_mc")) + "').");
+                    return result;
+                }
+            }
+        } catch (Exception ignored) {}
+
+        result.put("valid", true);
+        result.put("http_status", 200);
+        if (matchedSameDocElsewhere) {
+            result.put("status", "SAME_DOCUMENT_REUSE");
+            result.put("message", "Mã hợp lệ: cùng tài liệu (khớp SHA-256) đã dùng ở tiêu chí khác — cho phép tham chiếu chéo.");
+        } else {
+            result.put("status", "AVAILABLE");
+            result.put("message", "Mã hợp lệ và chưa được sử dụng trong đợt kiểm định này.");
+        }
+        return result;
+    }
+
+    public JSONObject promoteAndLinkLegacyProof(
+            VaultCallerContext caller,
+            int mcId,
+            int targetKdId,
+            String targetDoituongKd,
+            int targetFrameId,
+            String displayCode,
+            String displayTitle,
+            String notes,
+            String visibilityScope) throws Exception {
+        String formatError = DynamicCodeGenerator.validateDisplayCode(displayCode);
+        if (formatError != null) {
+            throw new VaultAccessException(400, formatError);
+        }
+
+        // Attach LEGACY_IMPORT tag if present
+        List<Integer> tagIds = new ArrayList<>();
+        try {
+            List<Integer> ids = jdbcTemplate.queryForList(
+                "SELECT tag_id FROM dbo.document_tags WITH (NOLOCK) WHERE tag_code IN ('LEGACY_IMPORT')",
+                Integer.class
+            );
+            tagIds.addAll(ids);
+        } catch (Exception ignored) {}
+
+        JSONObject promoteRes = promoteLegacyProofWithResult(caller, mcId, visibilityScope, tagIds, "COPY", true);
+        String assetUuid = promoteRes.getString("asset_uuid");
+        String assetCode = promoteRes.optString("asset_code", "");
+        boolean deduplicated = promoteRes.optBoolean("deduplicated", false);
+
+        JSONObject link = linkAssetToCycle(caller, assetUuid, targetKdId, targetDoituongKd, targetFrameId, displayCode, displayTitle, null, notes);
+
+        JSONObject out = new JSONObject();
+        out.put("asset_uuid", assetUuid);
+        out.put("asset_code", assetCode);
+        out.put("deduplicated", deduplicated);
+        out.put("link", link);
+        return out;
+    }
+
+    Map<Integer, JSONObject> loadLinkedLegacyMcIdMap() {
+        Map<Integer, JSONObject> map = new HashMap<>();
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT cl.legacy_mc_id, CAST(cl.asset_uuid AS VARCHAR(36)) AS asset_uuid, a.asset_code " +
+                "FROM dbo.evidence_cycle_links cl WITH (NOLOCK) " +
+                "INNER JOIN dbo.evidence_vault_assets a WITH (NOLOCK) ON a.asset_uuid = cl.asset_uuid " +
+                "WHERE cl.is_deleted = 0 AND a.is_deleted = 0 AND cl.legacy_mc_id IS NOT NULL"
+            );
+            for (Map<String, Object> r : rows) {
+                Integer legacyId = toNullableInt(r.get("legacy_mc_id"));
+                if (legacyId != null) {
+                    JSONObject o = new JSONObject();
+                    o.put("asset_uuid", str(r.get("asset_uuid")));
+                    o.put("asset_code", str(r.get("asset_code")));
+                    map.put(legacyId, o);
+                }
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
+    List<LegacyMetadataParser.OrgRecord> loadActiveOrgRecords() {
+        List<LegacyMetadataParser.OrgRecord> out = new ArrayList<>();
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT id, ten, maDonVi, tenVietTat FROM dbo.orgs WITH (NOLOCK) WHERE isDeleted IS NULL OR isDeleted = 0"
+            );
+            for (Map<String, Object> r : rows) {
+                out.add(new LegacyMetadataParser.OrgRecord(
+                    str(r.get("id")),
+                    str(r.get("ten")),
+                    str(r.get("maDonVi")),
+                    str(r.get("tenVietTat"))
+                ));
+            }
+        } catch (Exception ignored) {}
+        return out;
     }
 
     // -------------------------------------------------------------------------
@@ -1415,9 +1997,10 @@ public class EvidenceVaultService {
         return result;
     }
 
-    private JSONObject copyFileIntoVault(
+    JSONObject copyOrLinkFileIntoVault(
             String assetUuid, File srcFile, String originalName, int versionNo,
-            String variantType, String translationStatus, String changeNote, VaultCallerContext caller) throws Exception {
+            String variantType, String translationStatus, String changeNote,
+            String storageMode, String precomputedSha256, VaultCallerContext caller) throws Exception {
 
         String ext = extractExtension(originalName != null && !originalName.isBlank() ? originalName : srcFile.getName());
         String mimeType = detectMimeType(srcFile, null);
@@ -1451,9 +2034,24 @@ public class EvidenceVaultService {
         String storagePath = Config.homePath + "/" + relSub;
         File destFile = new File(Config.homeDir + "/" + relSub);
         if (!destFile.getParentFile().exists()) destFile.getParentFile().mkdirs();
-        Files.copy(srcFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
 
-        String hashHex = computeFileSha256(destFile);
+        String actualMode = "COPY";
+        if ("HARDLINK".equalsIgnoreCase(storageMode)) {
+            try {
+                if (destFile.exists()) destFile.delete();
+                Files.createLink(destFile.toPath(), srcFile.toPath());
+                actualMode = "HARDLINK";
+            } catch (Exception e) {
+                Files.copy(srcFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                actualMode = "COPY";
+            }
+        } else {
+            Files.copy(srcFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+
+        String hashHex = (precomputedSha256 != null && !precomputedSha256.isBlank())
+                ? precomputedSha256.trim().toLowerCase(Locale.ROOT)
+                : computeFileSha256(destFile);
 
         jdbcTemplate.update(
             "UPDATE dbo.evidence_vault_files SET storage_path = ?, sha256_hash = ? WHERE file_id = ?",
@@ -1464,7 +2062,14 @@ public class EvidenceVaultService {
         out.put("file_id", fileId);
         out.put("storage_path", storagePath);
         out.put("sha256_hash", hashHex);
+        out.put("storage_mode", actualMode);
         return out;
+    }
+
+    private JSONObject copyFileIntoVault(
+            String assetUuid, File srcFile, String originalName, int versionNo,
+            String variantType, String translationStatus, String changeNote, VaultCallerContext caller) throws Exception {
+        return copyOrLinkFileIntoVault(assetUuid, srcFile, originalName, versionNo, variantType, translationStatus, changeNote, "COPY", null, caller);
     }
 
     private Map<String, Object> findAssetRow(String assetUuid) {
@@ -1511,14 +2116,22 @@ public class EvidenceVaultService {
         return out;
     }
 
-    private void replaceTags(String assetUuid, List<Integer> tagIds) {
+    void replaceTags(String assetUuid, List<Integer> tagIds) {
         jdbcTemplate.update("DELETE FROM dbo.evidence_vault_tag_map WHERE asset_uuid = ?", assetUuid);
+        appendTags(assetUuid, tagIds);
+    }
+
+    void appendTags(String assetUuid, List<Integer> tagIds) {
         if (tagIds == null || tagIds.isEmpty()) return;
         Set<Integer> unique = new HashSet<>(tagIds);
         for (Integer tagId : unique) {
             if (tagId != null && tagId > 0) {
                 try {
-                    jdbcTemplate.update("INSERT INTO dbo.evidence_vault_tag_map (asset_uuid, tag_id) VALUES (?, ?)", assetUuid, tagId);
+                    jdbcTemplate.update(
+                        "IF NOT EXISTS (SELECT 1 FROM dbo.evidence_vault_tag_map WHERE asset_uuid = ? AND tag_id = ?) " +
+                        "INSERT INTO dbo.evidence_vault_tag_map (asset_uuid, tag_id) VALUES (?, ?)",
+                        assetUuid, tagId, assetUuid, tagId
+                    );
                 } catch (Exception ignored) {}
             }
         }
@@ -1613,9 +2226,20 @@ public class EvidenceVaultService {
         return evidenceJdbcTemplate.queryForList(sql, Integer.class, rootFrameId);
     }
 
-    private String generateNextAssetCode() {
+    String generateNextAssetCode() {
         int year = LocalDate.now().getYear();
         String prefix = "EV-" + year + "-";
+        try {
+            Long seq = jdbcTemplate.queryForObject(
+                "SELECT NEXT VALUE FOR dbo.seq_evidence_vault_asset_code",
+                Long.class
+            );
+            if (seq != null && seq > 0) {
+                return String.format("%s%04d", prefix, seq);
+            }
+        } catch (Exception ignored) {
+            // Fall back to COUNT(*)-based sequence when DB sequence is unavailable
+        }
         Integer count = jdbcTemplate.queryForObject(
             "SELECT COUNT(*) FROM dbo.evidence_vault_assets WHERE asset_code LIKE ?",
             Integer.class, prefix + "%"
@@ -1633,7 +2257,7 @@ public class EvidenceVaultService {
         }
     }
 
-    private void writeAudit(String assetUuid, String action, VaultCallerContext caller, String details) {
+    void writeAudit(String assetUuid, String action, VaultCallerContext caller, String details) {
         try {
             jdbcTemplate.update(
                 "INSERT INTO dbo.evidence_vault_audit_logs (asset_uuid, action, actor_id, actor_name, details) VALUES (?, ?, ?, ?, ?)",
@@ -1651,7 +2275,7 @@ public class EvidenceVaultService {
         return new File(abs);
     }
 
-    private File resolveLegacyPhysicalFile(String rawPath) {
+    File resolveLegacyPhysicalFile(String rawPath) {
         if (rawPath == null || rawPath.isBlank()) return null;
         String abs = rawPath.startsWith(Config.homePath)
                 ? rawPath.replaceFirst(Config.homePath, Config.homeDir)
@@ -1720,7 +2344,7 @@ public class EvidenceVaultService {
         }
     }
 
-    private String computeFileSha256(File file) {
+    String computeFileSha256(File file) {
         if (file == null || !file.exists() || !file.isFile()) return "";
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");

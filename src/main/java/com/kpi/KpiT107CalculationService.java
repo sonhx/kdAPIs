@@ -19,7 +19,11 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * KpiT107CalculationService - Automated Calculation Service for KPI T1.07
@@ -42,6 +46,11 @@ public class KpiT107CalculationService {
     private static final int DEFAULT_KPI_ID = 10;
     private static final int DEFAULT_CYCLE_ID = 6;
     private static final double DEFAULT_TARGET = 3.5;
+
+    private static final Pattern EXPLICIT_TERM_CODE_PATTERN = Pattern.compile("(?i)^TERM_(\\d{4})-(\\d{4})_HK([1-3])$");
+    private static final Pattern COMPACT_SEM_CODE_PATTERN = Pattern.compile("^(\\d{4})([1-3])$");
+    private static final Pattern SEMESTER_TEXT_PATTERN = Pattern.compile("(?i)(?:Học\\s*kỳ|Kỳ|HK)\\s*([1-3])");
+    private static final Pattern YEAR_RANGE_TEXT_PATTERN = Pattern.compile("(\\d{4})\\s*[-–/]\\s*(\\d{4})");
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -114,24 +123,32 @@ public class KpiT107CalculationService {
 
             Integer resolvedTargetPeriodId = (targetPeriodId != null && targetPeriodId > 0) ? targetPeriodId : null;
             String resolvedTargetPeriodCode = cleanTargetCode;
+            LocalDate targetStartDate = null;
+            LocalDate targetEndDate = null;
             if (isTargetedPeriod) {
                 try {
-                    if (resolvedTargetPeriodId != null && resolvedTargetPeriodCode == null) {
+                    if (resolvedTargetPeriodId != null) {
                         List<Map<String, Object>> pRows = jdbcTemplate.queryForList(
-                            "SELECT TOP 1 period_id, period_code FROM dbo.period_instances WITH (NOLOCK) WHERE period_id = ?",
+                            "SELECT TOP 1 period_id, period_code, start_date, end_date FROM dbo.period_instances WITH (NOLOCK) WHERE period_id = ?",
                             resolvedTargetPeriodId
                         );
-                        if (!pRows.isEmpty() && pRows.get(0).get("period_code") != null) {
-                            resolvedTargetPeriodCode = pRows.get(0).get("period_code").toString().trim();
+                        if (!pRows.isEmpty()) {
+                            if (resolvedTargetPeriodCode == null && pRows.get(0).get("period_code") != null) {
+                                resolvedTargetPeriodCode = pRows.get(0).get("period_code").toString().trim();
+                            }
+                            targetStartDate = toLocalDate(pRows.get(0).get("start_date"));
+                            targetEndDate = toLocalDate(pRows.get(0).get("end_date"));
                         }
-                    } else if (resolvedTargetPeriodCode != null && resolvedTargetPeriodId == null) {
+                    } else if (resolvedTargetPeriodCode != null) {
                         List<Map<String, Object>> pRows = jdbcTemplate.queryForList(
-                            "SELECT TOP 1 period_id, period_code FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?",
+                            "SELECT TOP 1 period_id, period_code, start_date, end_date FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?",
                             cycleId, resolvedTargetPeriodCode
                         );
                         if (!pRows.isEmpty()) {
                             resolvedTargetPeriodId = StudentSurveyKpiSupport.toInt(pRows.get(0).get("period_id"), 0);
                             if (resolvedTargetPeriodId <= 0) resolvedTargetPeriodId = null;
+                            targetStartDate = toLocalDate(pRows.get(0).get("start_date"));
+                            targetEndDate = toLocalDate(pRows.get(0).get("end_date"));
                         }
                     }
                 } catch (Exception exTarget) {
@@ -185,8 +202,12 @@ public class KpiT107CalculationService {
                         && (endTime == null || !endTime.before(refDate));
 
                     if (isTargetedPeriod) {
-                        PeriodResolution periodRes = support.resolvePeriodForCampaign(cRow, cycleId, refDate, KPI_CODE);
+                        PeriodResolution periodRes = resolveCampaignPeriodStrict(
+                            cRow, cycleId, targetStartDate, targetEndDate, resolvedTargetPeriodId, resolvedTargetPeriodCode
+                        );
                         if (periodRes == null || periodRes.periodId <= 0) {
+                            log.debug("T1.07 targeted sync ({}): skipping campaign {} (no valid period match)",
+                                    resolvedTargetPeriodCode, campaignId);
                             continue;
                         }
                         boolean matchesId = resolvedTargetPeriodId != null && periodRes.periodId == resolvedTargetPeriodId;
@@ -195,7 +216,18 @@ public class KpiT107CalculationService {
                                 || (!resolvedTargetKey.isEmpty() && resolvedTargetKey.equals(KpiPeriodValidationHelper.canonicalKey(periodRes.periodCode)))
                         );
                         if (!matchesId && !matchesCode) {
+                            log.debug("T1.07 targeted sync ({}): skipping campaign {} (belongs to {})",
+                                    resolvedTargetPeriodCode, campaignId, periodRes.periodCode);
                             continue;
+                        }
+
+                        if (isOpen && surveySyncScheduler != null && syncedSurveyIds.add(surveyId)) {
+                            try {
+                                log.info("Syncing latest responses for open survey {} (targeted campaign {})...", surveyId, campaignId);
+                                surveySyncScheduler.syncSurveyDetailsById(surveyId);
+                            } catch (Exception ex) {
+                                log.warn("Notice syncing responses from Slink API for survey {}: {}", surveyId, ex.getMessage());
+                            }
                         }
 
                         CampaignCalculationResult calcRes = calculateCampaignAllLikertScores(surveyId, campaignId, targetQuestions);
@@ -229,6 +261,8 @@ public class KpiT107CalculationService {
                                 pObj.put("period_code", pCode);
                                 pObj.put("actual_value", avgScore);
                                 pObj.put("total_respondents", totalResp);
+                                pObj.put("campaign_count", 1);
+                                pObj.put("campaign_ids", new JSONArray(List.of(campaignId)));
                                 pObj.put("notes", String.format(
                                     "Tự động tính từ Khảo sát SV về CTĐT (%s): %d phản hồi, điểm TB %.2f/5.0 (1 đợt)",
                                     pCode, totalResp, avgScore
@@ -239,6 +273,12 @@ public class KpiT107CalculationService {
                         }
                     }
 
+                    PeriodResolution periodRes = resolveCampaignPeriodStrict(cRow, cycleId, null, null, null, null);
+                    if (periodRes == null || periodRes.periodId <= 0) {
+                        log.warn("Could not resolve valid cycle period for T1.07 campaign {} ({}). Skipping.", campaignId, campaignTitle);
+                        continue;
+                    }
+
                     if (isOpen && surveySyncScheduler != null && syncedSurveyIds.add(surveyId)) {
                         try {
                             log.info("Syncing latest responses for open survey {} (campaign {})...", surveyId, campaignId);
@@ -246,12 +286,6 @@ public class KpiT107CalculationService {
                         } catch (Exception ex) {
                             log.warn("Notice syncing responses from Slink API for survey {}: {}", surveyId, ex.getMessage());
                         }
-                    }
-
-                    PeriodResolution periodRes = support.resolvePeriodForCampaign(cRow, cycleId, refDate, KPI_CODE);
-                    if (periodRes == null || periodRes.periodId <= 0) {
-                        log.warn("Could not resolve period for T1.07 campaign {} ({})", campaignId, campaignTitle);
-                        continue;
                     }
 
                     CampaignCalculationResult calcRes = calculateCampaignAllLikertScores(surveyId, campaignId, targetQuestions);
@@ -275,7 +309,7 @@ public class KpiT107CalculationService {
                 result.put("period_code", resolvedTargetPeriodCode != null ? resolvedTargetPeriodCode : JSONObject.NULL);
                 result.put("processed_periods", processedPeriods);
                 result.put("total_periods_updated", 0);
-                result.put("message", String.format("Không tìm thấy dữ liệu khảo sát S-Link của KPI T1.07 cho chu kỳ %s.", label));
+                result.put("message", String.format("Không tìm thấy đợt khảo sát S-Link hợp lệ của KPI T1.07 cho chu kỳ %s.", label));
                 return result;
             }
 
@@ -425,11 +459,18 @@ public class KpiT107CalculationService {
                     upsertDetailRecord(periodId, periodCode, cr);
                 }
 
+                JSONArray campaignIdsArr = new JSONArray();
+                for (CampaignItemResult cr : pData.campaignResults) {
+                    campaignIdsArr.put(cr.campaignId);
+                }
+
                 JSONObject pObj = new JSONObject();
                 pObj.put("period_id", periodId);
                 pObj.put("period_code", periodCode);
                 pObj.put("actual_value", actualValue);
                 pObj.put("total_respondents", totalResp);
+                pObj.put("campaign_count", pData.campaignResults.size());
+                pObj.put("campaign_ids", campaignIdsArr);
                 pObj.put("notes", notes);
                 processedPeriods.put(pObj);
             }
@@ -789,6 +830,111 @@ public class KpiT107CalculationService {
         } catch (Exception e) {
             log.warn("Error upserting T1.07 detail record for campaign {}: {}", cr.campaignId, e.getMessage());
         }
+    }
+
+    /**
+     * Strictly resolves which cycle (TERM_YYYY-YYYY_HKx) a survey campaign ("Đợt") belongs to.
+     *
+     * Rules (never falls back to current wall-clock date):
+     * 1. Explicit semester + academic year metadata (semester_code / semester_name / title):
+     *    delegate to StudentSurveyKpiSupport.resolvePeriodForCampaign(..., null, KPI_CODE).
+     * 2. No explicit semester metadata, but start_time or end_time present:
+     *    - When targeted with [targetStartDate, targetEndDate]: match only if the campaign's
+     *      reference date (start_time, or end_time if start_time is null) lies inside
+     *      [targetStartDate, targetEndDate].
+     *    - Otherwise: lookup dbo.period_instances WHERE cycle_id = ? AND ? BETWEEN start_date AND end_date
+     *      using the campaign's own date; if absent, delegate with the campaign's own date.
+     * 3. Neither explicit semester metadata nor start_time/end_time: return null and warn
+     *    so dateless campaigns are never misattributed to the wrong cycle.
+     */
+    PeriodResolution resolveCampaignPeriodStrict(Map<String, Object> cRow,
+                                                 int cycleId,
+                                                 LocalDate targetStartDate,
+                                                 LocalDate targetEndDate,
+                                                 Integer targetPeriodId,
+                                                 String targetPeriodCode) {
+        if (cRow == null) return null;
+        String campaignId = cRow.get("id") != null ? cRow.get("id").toString() : "";
+        String semCode = cRow.get("semester_code") != null ? cRow.get("semester_code").toString().trim() : "";
+        String semName = cRow.get("semester_name") != null ? cRow.get("semester_name").toString().trim() : "";
+        String title = cRow.get("title") != null ? cRow.get("title").toString().trim() : "";
+        Timestamp startTime = (Timestamp) cRow.get("start_time");
+        Timestamp endTime = (Timestamp) cRow.get("end_time");
+
+        // Rule 1: Explicit semester + academic year metadata takes precedence
+        if (hasExplicitSemesterMetadata(semCode, semName, title)) {
+            return support.resolvePeriodForCampaign(cRow, cycleId, null, KPI_CODE);
+        }
+
+        // Rule 2: Date-only campaign — must rely strictly on the campaign's own start_time / end_time
+        LocalDate campStart = toLocalDate(startTime);
+        LocalDate campEnd = toLocalDate(endTime);
+        LocalDate campRefDate = campStart != null ? campStart : campEnd;
+        if (campRefDate == null) {
+            // Rule 3: No explicit semester metadata and no dates -> skip safely
+            log.warn("Skipping T1.07 campaign {} ({}) without semester metadata or start/end dates.", campaignId, title);
+            return null;
+        }
+
+        boolean hasTargetRange = targetStartDate != null && targetEndDate != null;
+        if (hasTargetRange) {
+            boolean insideTarget = !campRefDate.isBefore(targetStartDate) && !campRefDate.isAfter(targetEndDate);
+            if (!insideTarget) {
+                return null;
+            }
+            if (targetPeriodId != null && targetPeriodId > 0 && targetPeriodCode != null) {
+                return new PeriodResolution(targetPeriodId, targetPeriodCode);
+            }
+        }
+
+        // Non-targeted (or targeted without resolved targetId/code): match period_instances by campaign's own date
+        try {
+            List<Map<String, Object>> pRows = jdbcTemplate.queryForList(
+                "SELECT TOP 1 period_id, period_code FROM dbo.period_instances WITH (NOLOCK) " +
+                "WHERE cycle_id = ? AND ? BETWEEN start_date AND end_date ORDER BY start_date DESC",
+                cycleId, java.sql.Date.valueOf(campRefDate)
+            );
+            if (!pRows.isEmpty()) {
+                int pId = StudentSurveyKpiSupport.toInt(pRows.get(0).get("period_id"), 0);
+                String pCode = pRows.get(0).get("period_code") != null ? pRows.get(0).get("period_code").toString().trim() : null;
+                if (pId > 0 && pCode != null && !pCode.isEmpty()) {
+                    return new PeriodResolution(pId, pCode);
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("Notice resolving period_instances by campaign date {} for {}: {}", campRefDate, campaignId, ex.getMessage());
+        }
+
+        Date fallbackCampDate = java.util.Date.from(campRefDate.atStartOfDay(ZoneId.systemDefault()).toInstant());
+        return support.resolvePeriodForCampaign(cRow, cycleId, fallbackCampDate, KPI_CODE);
+    }
+
+    static boolean hasExplicitSemesterMetadata(String semCode, String semName, String title) {
+        if (semCode != null && !semCode.isEmpty()) {
+            if (EXPLICIT_TERM_CODE_PATTERN.matcher(semCode).matches()
+                || COMPACT_SEM_CODE_PATTERN.matcher(semCode).matches()) {
+                return true;
+            }
+        }
+        String combined = String.format("%s %s %s",
+            title != null ? title : "",
+            semName != null ? semName : "",
+            semCode != null ? semCode : "");
+        return SEMESTER_TEXT_PATTERN.matcher(combined).find()
+            && YEAR_RANGE_TEXT_PATTERN.matcher(combined).find();
+    }
+
+    private static LocalDate toLocalDate(Object dateObj) {
+        if (dateObj == null) return null;
+        if (dateObj instanceof LocalDate) return (LocalDate) dateObj;
+        if (dateObj instanceof java.sql.Date) return ((java.sql.Date) dateObj).toLocalDate();
+        if (dateObj instanceof Timestamp) return ((Timestamp) dateObj).toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        if (dateObj instanceof Date) return ((Date) dateObj).toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        try {
+            String s = dateObj.toString().trim();
+            if (s.length() >= 10) return LocalDate.parse(s.substring(0, 10));
+        } catch (Exception ignored) {}
+        return null;
     }
 
     static String normalizeRowKey(String text) {

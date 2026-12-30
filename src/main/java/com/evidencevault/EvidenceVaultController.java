@@ -40,6 +40,9 @@ public class EvidenceVaultController {
     @Autowired
     private EvidenceVaultService vaultService;
 
+    @Autowired
+    private LegacyEvidenceMigrationService migrationService;
+
     private ResponseEntity<String> unauthorized() {
         JSONObject j = new JSONObject();
         j.put("code", 401);
@@ -72,6 +75,7 @@ public class EvidenceVaultController {
             @RequestParam(name = "tagIds", required = false) String tagIdsParam,
             @RequestParam(name = "tagMode", required = false, defaultValue = "AND") String tagMode,
             @RequestParam(name = "hasEnglish", required = false) Boolean hasEnglish,
+            @RequestParam(name = "sortBy", required = false, defaultValue = "newest") String sortBy,
             @RequestParam(name = "page", required = false, defaultValue = "1") int page,
             @RequestParam(name = "pageSize", required = false, defaultValue = "20") int pageSize) {
         try {
@@ -79,7 +83,7 @@ public class EvidenceVaultController {
             if (caller == null) return unauthorized();
 
             List<Integer> tagIds = parseTagIds(tagIdsParam);
-            JSONObject data = vaultService.listAssets(caller, keyword, categoryCode, visibilityScope, status, tagIds, tagMode, hasEnglish, page, pageSize);
+            JSONObject data = vaultService.listAssets(caller, keyword, categoryCode, visibilityScope, status, tagIds, tagMode, hasEnglish, sortBy, page, pageSize);
             JSONObject capabilities = new JSONObject();
             capabilities.put("is_ttkt_or_admin", caller.isTtktOrAdmin());
             capabilities.put("org_id", caller.getOrgId());
@@ -459,6 +463,189 @@ public class EvidenceVaultController {
             JSONObject out = new JSONObject();
             out.put("links", map);
             return jsonOk(out);
+        } catch (Exception e) {
+            return jsonError(500, e.getMessage());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. LEGACY CYCLES, SEARCH, VERIFY & 1-CLICK PROMOTE-AND-LINK
+    // -------------------------------------------------------------------------
+    @GetMapping("/legacy/cycles")
+    public ResponseEntity<String> listLegacyCycles(HttpServletRequest request) {
+        try {
+            VaultCallerContext caller = authHelper.resolveCaller(request, null);
+            if (caller == null) return unauthorized();
+            JSONObject out = new JSONObject();
+            out.put("cycles", vaultService.listLegacyCycles());
+            return jsonOk(out);
+        } catch (Exception e) {
+            return jsonError(500, "Lỗi tải danh sách đợt kiểm định cũ: " + e.getMessage());
+        }
+    }
+
+    @GetMapping("/legacy/search")
+    public ResponseEntity<String> searchLegacy(
+            HttpServletRequest request,
+            @RequestParam(name = "keyword", required = false) String keyword,
+            @RequestParam(name = "kdId", required = false) Integer kdId,
+            @RequestParam(name = "onlyUnlinked", required = false, defaultValue = "true") boolean onlyUnlinked,
+            @RequestParam(name = "page", required = false, defaultValue = "1") int page,
+            @RequestParam(name = "pageSize", required = false, defaultValue = "20") int pageSize) {
+        try {
+            VaultCallerContext caller = authHelper.resolveCaller(request, null);
+            if (caller == null) return unauthorized();
+            return jsonOk(vaultService.searchLegacyProofs(caller, keyword, kdId, onlyUnlinked, page, pageSize));
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            return jsonError(500, "Lỗi tìm minh chứng đợt cũ: " + e.getMessage());
+        }
+    }
+
+    @GetMapping("/legacy/verify-code")
+    public ResponseEntity<String> verifyLegacyCode(
+            HttpServletRequest request,
+            @RequestParam("mcId") int mcId,
+            @RequestParam("kdId") int kdId,
+            @RequestParam(name = "doituongKd", required = false, defaultValue = "") String doituongKd,
+            @RequestParam("frameId") int frameId,
+            @RequestParam("displayCode") String displayCode) {
+        try {
+            VaultCallerContext caller = authHelper.resolveCaller(request, null);
+            if (caller == null) return unauthorized();
+            return jsonOk(vaultService.verifyDisplayCodeForLegacy(caller, mcId, kdId, doituongKd, frameId, displayCode));
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            return jsonError(500, e.getMessage());
+        }
+    }
+
+    @PostMapping("/legacy/promote-and-link")
+    public ResponseEntity<String> promoteAndLinkLegacy(HttpServletRequest request, @RequestBody String sReq) {
+        try {
+            JSONObject body = new JSONObject(sReq);
+            VaultCallerContext caller = authHelper.resolveCaller(request, body.optString("session_id", null));
+            if (caller == null) return unauthorized();
+
+            int mcId = body.getInt("mc_id");
+            int kdId = body.getInt("kd_id");
+            String doituongKd = body.getString("doituong_kd");
+            int frameId = body.getInt("frame_id");
+            String displayCode = body.getString("display_code");
+            String displayTitle = body.optString("display_title", null);
+            String notes = body.optString("notes", null);
+            String visibilityScope = body.optString("visibility_scope", null);
+
+            JSONObject result = vaultService.promoteAndLinkLegacyProof(
+                caller, mcId, kdId, doituongKd, frameId, displayCode, displayTitle, notes, visibilityScope
+            );
+            JSONObject out = new JSONObject();
+            out.put("data", result);
+            out.put("description", result.optBoolean("deduplicated", false)
+                ? "Đã tái sử dụng tài sản trùng SHA-256 trong Kho và gán vào tiêu chí thành công"
+                : "Đã đẩy vào Kho dùng chung và gán vào tiêu chí thành công");
+            return jsonOk(out);
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            return jsonError(500, "Lỗi đẩy và gán minh chứng cũ: " + e.getMessage());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. SERVER-SIDE LEGACY AUDIT (DRY-RUN) & RESUMABLE BACKFILL JOBS
+    // -------------------------------------------------------------------------
+    @PostMapping("/legacy/audit")
+    public ResponseEntity<String> startLegacyAudit(HttpServletRequest request, @RequestBody(required = false) String sReq) {
+        try {
+            JSONObject body = (sReq != null && !sReq.isBlank()) ? new JSONObject(sReq) : new JSONObject();
+            VaultCallerContext caller = authHelper.resolveCaller(request, body.optString("session_id", null));
+            if (caller == null) return unauthorized();
+
+            List<Integer> kdIds = new ArrayList<>();
+            JSONArray kdArr = body.optJSONArray("kd_ids");
+            if (kdArr != null) {
+                for (int i = 0; i < kdArr.length(); i++) {
+                    int v = kdArr.optInt(i, -1);
+                    if (v > 0) kdIds.add(v);
+                }
+            }
+            JSONObject job = migrationService.startAuditJob(caller, kdIds);
+            JSONObject out = new JSONObject();
+            out.put("job", job);
+            out.put("description", "Đã bắt đầu kiểm toán dữ liệu cũ (chỉ đọc) trên máy chủ");
+            return jsonOk(out);
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            return jsonError(500, "Lỗi khởi chạy kiểm toán: " + e.getMessage());
+        }
+    }
+
+    @PostMapping("/legacy/backfill")
+    public ResponseEntity<String> startLegacyBackfill(HttpServletRequest request, @RequestBody(required = false) String sReq) {
+        try {
+            JSONObject body = (sReq != null && !sReq.isBlank()) ? new JSONObject(sReq) : new JSONObject();
+            VaultCallerContext caller = authHelper.resolveCaller(request, body.optString("session_id", null));
+            if (caller == null) return unauthorized();
+
+            JSONObject job = migrationService.startBackfillJob(caller, body);
+            JSONObject out = new JSONObject();
+            out.put("job", job);
+            out.put("description", "Đã bắt đầu tác vụ nạp dữ liệu cũ (chống trùng SHA-256) trên máy chủ");
+            return jsonOk(out);
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            return jsonError(500, "Lỗi khởi chạy di trú: " + e.getMessage());
+        }
+    }
+
+    @GetMapping("/legacy/jobs")
+    public ResponseEntity<String> listLegacyJobs(
+            HttpServletRequest request,
+            @RequestParam(name = "limit", required = false, defaultValue = "20") int limit) {
+        try {
+            VaultCallerContext caller = authHelper.resolveCaller(request, null);
+            if (caller == null) return unauthorized();
+            JSONObject out = new JSONObject();
+            out.put("jobs", migrationService.listJobs(caller, limit));
+            return jsonOk(out);
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            return jsonError(500, "Lỗi tải danh sách tác vụ di trú: " + e.getMessage());
+        }
+    }
+
+    @GetMapping("/legacy/jobs/{jobId}")
+    public ResponseEntity<String> getLegacyJobDetail(HttpServletRequest request, @PathVariable("jobId") long jobId) {
+        try {
+            VaultCallerContext caller = authHelper.resolveCaller(request, null);
+            if (caller == null) return unauthorized();
+            JSONObject out = new JSONObject();
+            out.put("job", migrationService.getJobDetail(caller, jobId));
+            return jsonOk(out);
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
+        } catch (Exception e) {
+            return jsonError(500, e.getMessage());
+        }
+    }
+
+    @PostMapping("/legacy/jobs/{jobId}/cancel")
+    public ResponseEntity<String> cancelLegacyJob(HttpServletRequest request, @PathVariable("jobId") long jobId) {
+        try {
+            VaultCallerContext caller = authHelper.resolveCaller(request, null);
+            if (caller == null) return unauthorized();
+            return jsonOk(migrationService.cancelJob(caller, jobId));
+        } catch (EvidenceVaultService.VaultAccessException e) {
+            return jsonError(e.getStatusCode(), e.getMessage());
         } catch (Exception e) {
             return jsonError(500, e.getMessage());
         }

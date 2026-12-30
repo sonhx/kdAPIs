@@ -11,6 +11,8 @@ import java.util.Set;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,6 +21,9 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class KdExtend {
+
+    private static final Logger logger = LoggerFactory.getLogger(KdExtend.class);
+    private static final int BATCH_SIZE = 500;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -66,8 +71,8 @@ public class KdExtend {
         JSONArray jsaKds = new JSONArray();
         String sScopeClause = kd_scope == -1 ? "" : " and e.loaihinh_id = ?";
         String sTypeClause = type == null ? ""
-                : type.equals("cs") ? " where c.abbr = 'cs'"
-                        : type.equals("ct") ? " where c.abbr <> 'cs'" : " where c.abbr = ?";
+                : "cs".equals(type) ? " and f.abbr = 'cs'"
+                        : "ct".equals(type) ? " and f.abbr <> 'cs'" : " and f.abbr = ?";
 
         String sql = "SELECT a.ID, a.ghi_chu, a.FromYear, a.ToYear, a.cycle, "
                 + " a.CreatedTime, a.CreatedBy, a.CT_ID, "
@@ -80,16 +85,14 @@ public class KdExtend {
                 + " INNER JOIN DEF_LOAIHINH_KD d ON d.ID = e.loaihinh_id  "
                 + " INNER JOIN TBL_Nganh_daotao f on f.id = a.CT_ID  "
                 + " WHERE  (a.IsDeleted IS NULL OR a.IsDeleted= 0) "
-                + " and a.ID in (SELECT DISTINCT a.ID FROM [dbo].[TBL_Kiemdinh] a "
-                + " INNER JOIN TBL_Nganh_daotao c on c.ID = a.CT_ID "
-                + sTypeClause + " )"
+                + sTypeClause
                 + sScopeClause
                 + " order by a.ID asc";
-        
-        System.out.println("SQL: " + sql);
+
+        logger.debug("listKd SQL: {}", sql);
 
         List<Object> params = new ArrayList<>();
-        if (type != null && !type.equals("cs") && !type.equals("ct")) {
+        if (type != null && !"cs".equals(type) && !"ct".equals(type)) {
             params.add(type);
         }
         if (kd_scope != -1) {
@@ -99,14 +102,17 @@ public class KdExtend {
         List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, params.toArray());
 
         Set<String> creatorIds = new HashSet<>();
+        List<Integer> kdIds = new ArrayList<>(rows.size());
         for (Map<String, Object> r : rows) {
             if (r.get("CreatedBy") != null) creatorIds.add(r.get("CreatedBy").toString().trim());
+            if (r.get("ID") instanceof Number num) kdIds.add(num.intValue());
         }
         Map<String, String> creatorNames = getCreatorNames(creatorIds);
+        Map<Integer, JSONArray> ctsByKd = listCTsByKds(kdIds);
 
         for (Map<String, Object> row : rows) {
             JSONObject joKd = new JSONObject();
-            int kd_id = (int) row.get("ID");
+            int kd_id = ((Number) row.get("ID")).intValue();
             joKd.put("id", kd_id);
             joKd.put("ten", row.get("ten"));
             joKd.put("ghi_chu", row.get("ghi_chu"));
@@ -115,7 +121,7 @@ public class KdExtend {
             joKd.put("giaidoan", row.get("FromYear") + " - " + row.get("ToYear"));
             joKd.put("cycle", row.get("cycle"));
             joKd.put("cycle_id", row.get("cycle_id"));
-            joKd.put("progs", ListCTsbyKD(kd_id));
+            joKd.put("progs", ctsByKd.getOrDefault(kd_id, new JSONArray()));
             joKd.put("created_time", row.get("CreatedTime"));
 
             String cbStr = row.get("CreatedBy") != null ? row.get("CreatedBy").toString().trim() : "";
@@ -295,6 +301,34 @@ public class KdExtend {
         return jsaKds;
     }
 
+    private Map<Integer, JSONArray> listCTsByKds(List<Integer> kdIds) {
+        Map<Integer, JSONArray> result = new HashMap<>();
+        if (kdIds == null || kdIds.isEmpty()) {
+            return result;
+        }
+        for (int start = 0; start < kdIds.size(); start += BATCH_SIZE) {
+            List<Integer> batch = kdIds.subList(start, Math.min(start + BATCH_SIZE, kdIds.size()));
+            String placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
+            String sql = "SELECT a.KD_ID, b.ID, b.ten, b.abbr "
+                    + "FROM TBL_KIEMDINH_CT a "
+                    + "INNER JOIN TBL_Nganh_daotao b ON b.ID = a.CT_ID "
+                    + "WHERE a.KD_ID IN (" + placeholders + ") "
+                    + "AND (a.IsDeleted IS NULL OR a.IsDeleted = 0)";
+            List<Map<String, Object>> rows = evidenceJdbcTemplate.queryForList(sql, batch.toArray());
+            for (Map<String, Object> row : rows) {
+                Object rawKdId = row.get("KD_ID");
+                if (!(rawKdId instanceof Number kdNum)) continue;
+                int kdId = kdNum.intValue();
+                JSONObject jo = new JSONObject();
+                jo.put("id", row.get("ID"));
+                jo.put("ten", row.get("ten"));
+                jo.put("abbr", row.get("abbr"));
+                result.computeIfAbsent(kdId, k -> new JSONArray()).put(jo);
+            }
+        }
+        return result;
+    }
+
     public JSONArray ListCTsbyKD(int kd_id) {
         JSONArray jsaCTs = new JSONArray();
         String sql = "SELECT b.ID, b.ten, b.abbr FROM TBL_KIEMDINH_CT a INNER JOIN TBL_Nganh_daotao b on b.ID = a.CT_ID where a.KD_ID = ? and (a.IsDeleted is null or a.IsDeleted =0)";
@@ -377,7 +411,7 @@ public class KdExtend {
         evidenceJdbcTemplate.update("UPDATE TBL_Kiemdinh SET ISCURRENT = CASE WHEN ID = ? THEN 1 ELSE 0 END, CreatedBy = ?", kd_id, createdby);
     }
 
-    @Transactional
+    @Transactional("evidenceTransactionManager")
     public int addKd(String ten, int loai_hinh_id, int FromYear, int ToYear, int ct_id, int standard_id, String ghi_chu, int createdby) {
         try {
             // check current max cycle
@@ -397,7 +431,7 @@ public class KdExtend {
             Integer newId = evidenceJdbcTemplate.queryForObject(sqlInsert, Integer.class, cycle, loai_hinh_id, FromYear, ToYear, ct_id, standard_id, ghi_chu, createdby);
             return newId != null ? newId : 0;
         } catch (Exception e) {
-            e.printStackTrace();
+            logger.error("Error adding KD", e);
             throw new RuntimeException(e);
         }
     }

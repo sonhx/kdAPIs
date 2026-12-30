@@ -223,7 +223,7 @@ class KpiT107CalculationServiceTest {
         camp.put("is_active", Boolean.FALSE);
         when(jdbcTemplate.queryForList(contains("FROM dbo.survey_campaigns WITH (NOLOCK)"), eq("S1")))
             .thenReturn(List.of(camp));
-        when(support.resolvePeriodForCampaign(eq(camp), eq(6), any(Date.class), eq("T1.07")))
+        when(support.resolvePeriodForCampaign(eq(camp), eq(6), isNull(), eq("T1.07")))
             .thenReturn(new PeriodResolution(713, "TERM_2026-2027_HK1"));
 
         String choices = new JSONArray(List.of(
@@ -252,6 +252,8 @@ class KpiT107CalculationServiceTest {
         assertEquals("TERM_2026-2027_HK1", res.getString("period_code"));
         assertEquals(4.00, res.getDouble("actual_value"), 0.001);
         assertEquals(1, res.getInt("total_periods_updated"));
+        assertEquals(1, res.getJSONArray("processed_periods").getJSONObject(0).getInt("campaign_count"));
+        assertEquals("C1", res.getJSONArray("processed_periods").getJSONObject(0).getJSONArray("campaign_ids").getString(0));
 
         verify(jdbcTemplate).update(
             contains("INSERT INTO kpi_data_points (kpi_id, period_id, actual_value"),
@@ -297,7 +299,7 @@ class KpiT107CalculationServiceTest {
         camp.put("is_active", Boolean.FALSE);
         when(jdbcTemplate.queryForList(contains("FROM dbo.survey_campaigns WITH (NOLOCK)"), eq("S1")))
             .thenReturn(List.of(camp));
-        when(support.resolvePeriodForCampaign(eq(camp), eq(6), any(Date.class), eq("T1.07")))
+        when(support.resolvePeriodForCampaign(eq(camp), eq(6), isNull(), eq("T1.07")))
             .thenReturn(new PeriodResolution(713, "TERM_2026-2027_HK1"));
 
         String choices = new JSONArray(List.of(
@@ -348,5 +350,139 @@ class KpiT107CalculationServiceTest {
         JSONObject warn = service.calculateAndSaveT107(new Date(), false, "TERM_2022-2023_HK1", null, false);
         assertEquals("WARNING", warn.getString("status"));
         assertEquals(0, warn.getInt("total_periods_updated"));
+    }
+
+    @Test
+    void calculateAndSaveT107StrictCampaignToCycleFilteringAcrossMultipleDot() {
+        when(jdbcTemplate.queryForList(contains("FROM kpi_definitions"), eq("T1.07")))
+            .thenReturn(List.of(Map.of("kpi_id", 10, "cycle_id", 6, "target", 3.5)));
+        when(jdbcTemplate.queryForList(contains("WHERE title LIKE ?"), any(SqlParameterValue.class)))
+            .thenReturn(List.of(Map.of("id", "S1", "title", "Phiếu khảo sát sinh viên về chương trình đào tạo", "is_active", false, "input_method", "")));
+
+        stubBulkQuestions(
+            "S1",
+            List.of(Map.of("id", "Q1", "block_id", "B1", "question_type", "GridSingleChoice", "content", "Đánh giá tổng thể")),
+            List.of(Map.of("question_id", "Q1", "id", "R1", "content", "Tổng thể")),
+            Collections.emptyList()
+        );
+
+        Map<String, Object> cHk2_2526 = new HashMap<>();
+        cHk2_2526.put("id", "C_HK2_2526");
+        cHk2_2526.put("survey_id", "S1");
+        cHk2_2526.put("title", "Đợt khảo sát tháng 4");
+        cHk2_2526.put("semester_code", null);
+        cHk2_2526.put("semester_name", null);
+        cHk2_2526.put("start_time", java.sql.Timestamp.valueOf("2026-04-01 00:00:00"));
+        cHk2_2526.put("end_time", java.sql.Timestamp.valueOf("2026-04-30 23:59:59"));
+        cHk2_2526.put("is_active", Boolean.FALSE);
+
+        Map<String, Object> cHk1_2627 = new HashMap<>();
+        cHk1_2627.put("id", "C_HK1_2627");
+        cHk1_2627.put("survey_id", "S1");
+        cHk1_2627.put("title", "Đợt 2026");
+        cHk1_2627.put("semester_code", "20261");
+        cHk1_2627.put("semester_name", "Học kỳ 1 Năm học 2026 - 2027");
+        cHk1_2627.put("start_time", java.sql.Timestamp.valueOf("2026-11-01 00:00:00"));
+        cHk1_2627.put("end_time", java.sql.Timestamp.valueOf("2026-11-30 23:59:59"));
+        cHk1_2627.put("is_active", Boolean.FALSE);
+
+        Map<String, Object> cDateless = new HashMap<>();
+        cDateless.put("id", "C_DATELESS");
+        cDateless.put("survey_id", "S1");
+        cDateless.put("title", "Đợt không ghi kỳ và ngày");
+        cDateless.put("semester_code", null);
+        cDateless.put("semester_name", null);
+        cDateless.put("start_time", null);
+        cDateless.put("end_time", null);
+        cDateless.put("is_active", Boolean.FALSE);
+
+        when(jdbcTemplate.queryForList(contains("FROM dbo.survey_campaigns WITH (NOLOCK)"), eq("S1")))
+            .thenReturn(List.of(cHk2_2526, cHk1_2627, cDateless));
+
+        // Explicit semester metadata resolves via support.resolvePeriodForCampaign(..., null, "T1.07")
+        when(support.resolvePeriodForCampaign(eq(cHk1_2627), eq(6), isNull(), eq("T1.07")))
+            .thenReturn(new PeriodResolution(713, "TERM_2026-2027_HK1"));
+
+        // Period instances with exact date bounds
+        when(jdbcTemplate.queryForList(contains("FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?"), eq(6), eq("TERM_2026-2027_HK1")))
+            .thenReturn(List.of(Map.of(
+                "period_id", 713,
+                "period_code", "TERM_2026-2027_HK1",
+                "start_date", java.sql.Date.valueOf("2026-09-01"),
+                "end_date", java.sql.Date.valueOf("2027-01-31")
+            )));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?"), eq(6), eq("TERM_2025-2026_HK2")))
+            .thenReturn(List.of(Map.of(
+                "period_id", 639,
+                "period_code", "TERM_2025-2026_HK2",
+                "start_date", java.sql.Date.valueOf("2026-02-01"),
+                "end_date", java.sql.Date.valueOf("2026-05-31")
+            )));
+        when(jdbcTemplate.queryForList(contains("FROM dbo.period_instances WITH (NOLOCK) WHERE cycle_id = ? AND period_code = ?"), eq(6), eq("TERM_2026-2027_HK2")))
+            .thenReturn(List.of(Map.of(
+                "period_id", 714,
+                "period_code", "TERM_2026-2027_HK2",
+                "start_date", java.sql.Date.valueOf("2027-02-01"),
+                "end_date", java.sql.Date.valueOf("2027-05-31")
+            )));
+
+        // Return campaign-specific scores by inspecting PreparedStatement parameter
+        List<String> queriedCampaignIds = new ArrayList<>();
+        when(jdbcTemplate.query(any(PreparedStatementCreator.class), any(ResultSetExtractor.class)))
+            .thenAnswer(inv -> {
+                PreparedStatementCreator psc = inv.getArgument(0);
+                ResultSetExtractor<Void> extractor = inv.getArgument(1);
+                java.sql.Connection con = mock(java.sql.Connection.class);
+                java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+                String[] boundCid = new String[1];
+                when(con.prepareStatement(anyString())).thenReturn(ps);
+                doAnswer(a -> { boundCid[0] = a.getArgument(1); return null; }).when(ps).setString(eq(1), anyString());
+                psc.createPreparedStatement(con);
+                queriedCampaignIds.add(boundCid[0]);
+
+                String scoreLabel = "C_HK1_2627".equals(boundCid[0]) ? "4.5" : "3.5";
+                String choices = new JSONArray(List.of(
+                    Map.of("idHang", "RAW1", "textHang", "Tổng thể", "textCot", scoreLabel)
+                )).toString();
+                ResultSet rs = mock(ResultSet.class);
+                int[] idx = new int[]{-1};
+                when(rs.next()).thenAnswer(n -> ++idx[0] < 1);
+                when(rs.getString("response_id")).thenReturn("RESP_" + boundCid[0]);
+                when(rs.getString("question_id")).thenReturn("Q1");
+                when(rs.getString("choices")).thenReturn(choices);
+                return extractor.extractData(rs);
+            });
+
+        when(jdbcTemplate.queryForList(contains("FROM kpi_data_points WITH (NOLOCK) WHERE kpi_id = ? AND period_id = ? AND department_id IS NULL"), eq(10), anyInt()))
+            .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForObject(contains("SELECT TOP 1 data_id FROM kpi_data_points"), eq(Integer.class), eq(10), anyInt()))
+            .thenReturn(901);
+        when(jdbcTemplate.queryForList(contains("FROM kpi_assignments WITH (NOLOCK) WHERE kpi_id = ? AND department_id IS NOT NULL"), eq(String.class), eq(10)))
+            .thenReturn(Collections.emptyList());
+        when(jdbcTemplate.queryForObject(contains("FROM dbo.kpi_t107_survey_details"), eq(Integer.class), anyInt(), anyString()))
+            .thenReturn(0);
+
+        // 1) Normal cycle sync for TERM_2026-2027_HK1 -> ONLY C_HK1_2627
+        queriedCampaignIds.clear();
+        JSONObject resHk1 = service.calculateAndSaveT107(new Date(), false, "TERM_2026-2027_HK1", null, false);
+        assertEquals("SUCCESS", resHk1.getString("status"));
+        assertEquals(4.50, resHk1.getDouble("actual_value"), 0.001);
+        assertEquals(List.of("C_HK1_2627"), queriedCampaignIds);
+        assertEquals("C_HK1_2627", resHk1.getJSONArray("processed_periods").getJSONObject(0).getJSONArray("campaign_ids").getString(0));
+
+        // 2) Hồi tố sync for TERM_2025-2026_HK2 -> ONLY C_HK2_2526 (matched by date window 2026-02-01..2026-05-31)
+        queriedCampaignIds.clear();
+        JSONObject resHk2 = service.calculateAndSaveT107(new Date(), false, "TERM_2025-2026_HK2", null, false);
+        assertEquals("SUCCESS", resHk2.getString("status"));
+        assertEquals(3.50, resHk2.getDouble("actual_value"), 0.001);
+        assertEquals(List.of("C_HK2_2526"), queriedCampaignIds);
+        assertEquals("C_HK2_2526", resHk2.getJSONArray("processed_periods").getJSONObject(0).getJSONArray("campaign_ids").getString(0));
+
+        // 3) Sync for TERM_2026-2027_HK2 (no valid Đợt) -> WARNING & zero campaigns queried
+        queriedCampaignIds.clear();
+        JSONObject resEmpty = service.calculateAndSaveT107(new Date(), false, "TERM_2026-2027_HK2", null, false);
+        assertEquals("WARNING", resEmpty.getString("status"));
+        assertEquals(0, resEmpty.getInt("total_periods_updated"));
+        assertTrue(queriedCampaignIds.isEmpty());
     }
 }

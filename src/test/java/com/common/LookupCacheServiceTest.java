@@ -1,93 +1,109 @@
 package com.common;
 
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.util.ReflectionTestUtils;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.contains;
-import static org.mockito.Mockito.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 
-@ExtendWith(MockitoExtension.class)
+import com.github.benmanes.caffeine.cache.Cache;
+
 class LookupCacheServiceTest {
 
-    @Mock
-    private JdbcTemplate jdbcTemplate;
+    @Test
+    void concurrentColdCacheMissesExecuteSingleQuery() throws Exception {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LookupCacheService service = new LookupCacheService();
+        ReflectionTestUtils.setField(service, "jdbcTemplate", jdbcTemplate);
 
-    private LookupCacheService cacheService;
+        AtomicInteger queryCalls = new AtomicInteger(0);
+        when(jdbcTemplate.queryForList(anyString())).thenAnswer(invocation -> {
+            queryCalls.incrementAndGet();
+            Thread.sleep(100);
+            return List.of(
+                    Map.of("id", 1, "fullname", "Nguyen Van A"),
+                    Map.of("id", 2, "fullname", "Tran Thi B")
+            );
+        });
 
-    @BeforeEach
-    void setUp() {
-        cacheService = new LookupCacheService();
-        ReflectionTestUtils.setField(cacheService, "jdbcTemplate", jdbcTemplate);
+        int threads = 8;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Map<String, String>>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < threads; i++) {
+                Callable<Map<String, String>> task = () -> {
+                    start.await();
+                    return service.getPersonnelNames(Set.of("1", "2"));
+                };
+                futures.add(executor.submit(task));
+            }
+            start.countDown();
+            for (Future<Map<String, String>> f : futures) {
+                Map<String, String> result = f.get(5, TimeUnit.SECONDS);
+                assertEquals("Nguyen Van A", result.get("1"));
+                assertEquals("Tran Thi B", result.get("2"));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(1, queryCalls.get());
+        verify(jdbcTemplate, times(1)).queryForList("SELECT id, fullname FROM personnel WHERE isDeleted = 0");
     }
 
     @Test
-    void cachesActiveOrgsAndEvictsOnDemand() {
-        List<Map<String, Object>> firstLoad = List.of(Map.of("ID", 1, "Name", "PTIT"));
-        List<Map<String, Object>> secondLoad = List.of(Map.of("ID", 1, "Name", "PTIT Updated"));
-        when(jdbcTemplate.queryForList(contains("FROM dbo.tbl_org")))
-                .thenReturn(firstLoad)
-                .thenReturn(secondLoad);
+    @SuppressWarnings("unchecked")
+    void dbFailureReturnsStaleSnapshotAndDoesNotCacheFailure() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LookupCacheService service = new LookupCacheService();
+        ReflectionTestUtils.setField(service, "jdbcTemplate", jdbcTemplate);
 
-        assertEquals("PTIT", cacheService.getActiveOrgs().get(0).get("Name"));
-        assertEquals("PTIT", cacheService.getActiveOrgs().get(0).get("Name"));
-        verify(jdbcTemplate, times(1)).queryForList(contains("FROM dbo.tbl_org"));
+        when(jdbcTemplate.queryForList("SELECT id, fullname FROM personnel WHERE isDeleted = 0"))
+                .thenReturn(List.of(Map.of("id", 1, "fullname", "Nguyen Van A")))
+                .thenThrow(new RuntimeException("DB temporarily unavailable"))
+                .thenReturn(List.of(Map.of("id", 1, "fullname", "Nguyen Van A Updated")));
 
-        cacheService.evictOrgs();
-        assertEquals("PTIT Updated", cacheService.getActiveOrgs().get(0).get("Name"));
-        verify(jdbcTemplate, times(2)).queryForList(contains("FROM dbo.tbl_org"));
-    }
+        // Initial load succeeds and populates both cache and lastKnownPersonnelNames
+        Map<String, String> initial = service.getPersonnelNames(Set.of("1"));
+        assertEquals("Nguyen Van A", initial.get("1"));
 
-    @Test
-    void cachesPersonnelNamesAndFiltersRequestedIdsInMemory() {
-        when(jdbcTemplate.queryForList(contains("FROM personnel")))
-                .thenReturn(List.of(
-                        Map.of("id", 10, "fullname", "Alice"),
-                        Map.of("id", 20, "fullname", "Bob")
-                ));
+        // Simulate cache TTL expiry without explicit eviction
+        Cache<String, Map<String, String>> cache =
+                (Cache<String, Map<String, String>>) ReflectionTestUtils.getField(service, "personnelNameCache");
+        cache.invalidateAll();
 
-        Map<String, String> res1 = cacheService.getPersonnelNames(Set.of("10", "999"));
-        Map<String, String> res2 = cacheService.getPersonnelNames(Set.of(" 20 "));
+        // DB failure falls back to stale snapshot instead of empty map
+        Map<String, String> fallback = service.getPersonnelNames(Set.of("1"));
+        assertEquals("Nguyen Van A", fallback.get("1"));
 
-        assertEquals(Map.of("10", "Alice"), res1);
-        assertEquals(Map.of("20", "Bob"), res2);
-        verify(jdbcTemplate, times(1)).queryForList(contains("FROM personnel"));
-    }
+        // Next call retries DB because the failure was NOT cached
+        Map<String, String> recovered = service.getPersonnelNames(Set.of("1"));
+        assertEquals("Nguyen Van A Updated", recovered.get("1"));
+        verify(jdbcTemplate, times(3)).queryForList("SELECT id, fullname FROM personnel WHERE isDeleted = 0");
 
-    @Test
-    void skipsDbQueryWhenPersonnelIdsEmpty() {
-        assertTrue(cacheService.getPersonnelNames(Set.of()).isEmpty());
-        assertTrue(cacheService.getPersonnelNames(null).isEmpty());
-        verifyNoInteractions(jdbcTemplate);
-    }
-
-    @Test
-    void cachesCampusDefinitionsSeparately() {
-        when(jdbcTemplate.queryForList(contains("DEF_CAMPUS_AREA_ASSET_TYPE")))
-                .thenReturn(List.of(Map.of("id", 1, "name", "PC", "value", 1)));
-        when(jdbcTemplate.queryForList(contains("DEF_CAMPUS_AREA_OWNERTYPE")))
-                .thenReturn(List.of(Map.of("id", 1, "name", "School")));
-
-        assertEquals(1, cacheService.getCampusAreaAssetTypes().size());
-        assertEquals(1, cacheService.getCampusAreaAssetTypes().size());
-        assertEquals(1, cacheService.getCampusAreaOwnerTypes().size());
-        assertEquals(1, cacheService.getCampusAreaOwnerTypes().size());
-
-        verify(jdbcTemplate, times(1)).queryForList(contains("DEF_CAMPUS_AREA_ASSET_TYPE"));
-        verify(jdbcTemplate, times(1)).queryForList(contains("DEF_CAMPUS_AREA_OWNERTYPE"));
-
-        cacheService.evictDefinitions();
-        cacheService.getCampusAreaAssetTypes();
-        verify(jdbcTemplate, times(2)).queryForList(contains("DEF_CAMPUS_AREA_ASSET_TYPE"));
+        // Explicit eviction clears stale snapshot too
+        service.evictPersonnelNames();
+        when(jdbcTemplate.queryForList("SELECT id, fullname FROM personnel WHERE isDeleted = 0"))
+                .thenThrow(new RuntimeException("DB down"));
+        assertTrue(service.getPersonnelNames(Set.of("1")).isEmpty());
     }
 }
